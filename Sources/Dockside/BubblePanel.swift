@@ -50,6 +50,35 @@ final class BubblePanel: NSPanel {
         /// The reading that stands for the account when only one fits.
         var lead: UsageReading? { weekly ?? fiveHour }
         var readings: [UsageReading] { [fiveHour, weekly].compactMap { $0 } }
+
+        var icon: AccountIcon? {
+            switch provider {
+            case .claude: return .claude
+            case .codex: return .codex
+            case .gemini: return .antigravity
+            case .feed: return lead?.isAnthropicFeedAccount == true ? .claude : nil
+            }
+        }
+
+        var iconSuffix: String {
+            guard case .feed = provider, icon == .claude, let initial = name.first else { return "" }
+            return "(\(initial.uppercased()))"
+        }
+    }
+
+    fileprivate enum AccountIcon: String, CaseIterable {
+        case claude, codex, antigravity
+
+        static let images: [Self: NSImage] = Dictionary(uniqueKeysWithValues: allCases.compactMap { icon in
+            let fileExtension = icon == .claude ? "svg" : "png"
+            #if SWIFT_PACKAGE
+            let bundle = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main : Bundle.module
+            #else
+            let bundle = Bundle.main
+            #endif
+            let url = bundle.url(forResource: icon.rawValue, withExtension: fileExtension, subdirectory: "AccountIcons")
+            return url.flatMap { NSImage(contentsOf: $0) }.map { (icon, $0) }
+        })
     }
 
     fileprivate static func baseName(_ reading: UsageReading) -> String {
@@ -278,9 +307,12 @@ final class BubblePanel: NSPanel {
         usageDisplayTimer = nil
         guard isVisible else { return }
         let now = Date()
-        let reset = readings.filter { $0.isCurrent(at: now) }.compactMap(\.resetsAt).min()
-        guard let reset else { return }
-        usageDisplayTimer = Timer.scheduledTimer(withTimeInterval: min(60, reset.timeIntervalSince(now)),
+        let windowRefresh = readings.filter { $0.isCurrent(at: now) }.compactMap(\.resetsAt).min()
+            .map { min(60, $0.timeIntervalSince(now)) }
+        let bankedExpiry = readings.lazy.flatMap { $0.bankedResets ?? [] }.map(\.expiresAt)
+            .filter { $0 > now }.min()?.timeIntervalSince(now)
+        guard let interval = [windowRefresh, bankedExpiry].compactMap({ $0 }).min() else { return }
+        usageDisplayTimer = Timer.scheduledTimer(withTimeInterval: interval,
                                                  repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshUsageDisplay() }
         }
@@ -370,12 +402,20 @@ private final class BubbleView: NSView {
 
     func refreshUsageDisplay() {
         let now = Date()
-        setAccessibilityValue((meters.readings + meters.fableReadings).map { reading in
+        let usage = (meters.readings + meters.fableReadings).map { reading in
             let used = reading.isCurrent(at: now) ? reading.percentageText(at: now) + " used" : "unavailable"
             let detail = [reading.resetLine(at: now).map { "resets in \($0)" }, reading.verdictLine(at: now)]
                 .compactMap { $0 }
             return ([reading.label + " " + used] + detail).joined(separator: ", ")
-        }.joined(separator: ". "))
+        }
+        let banked = BubblePanel.groups(meters.readings).compactMap { group -> String? in
+            guard let resets = group.lead?.availableResets(at: now), !resets.isEmpty else { return nil }
+            let count = resets.count
+            let noun = count == 1 ? "reset" : "resets"
+            let dates = resets.map(\.expiryDateText).formatted(.list(type: .and))
+            return "\(group.name): \(count) banked \(noun), expiring \(dates)"
+        }
+        setAccessibilityValue((usage + banked).joined(separator: ". "))
         meters.needsDisplay = true
     }
 
@@ -446,15 +486,19 @@ private final class UsageMetersView: NSView {
             let reset = group.readings.compactMap { $0.compactReset(at: now) }.joined(separator: " · ")
             let resetWidth = reset.isEmpty ? 0 : ceil(textSize(reset, font: resetFont).width)
             let nameWidth = max(0, layout.columnWidth - resetWidth - (resetWidth > 0 ? 4 : 0))
-            drawText(group.name, in: NSRect(x: x, y: 35.5 * s, width: nameWidth, height: headerHeight),
-                     font: nameFont, color: palette.primary)
+            let accountRect = NSRect(x: x, y: 35.5 * s, width: nameWidth, height: headerHeight)
+            let drawnNameWidth = drawAccountLabel(group, in: accountRect, font: nameFont, color: palette.primary)
             if resetWidth > 0 {
                 drawText(reset, in: NSRect(x: end - resetWidth, y: 35.5 * s,
                                            width: resetWidth, height: headerHeight - baselineShift),
                          font: resetFont, color: palette.resetText, alignment: .right)
             }
-
             if let lead = group.lead {
+                let count = lead.availableResets(at: now).count
+                if count > 0 {
+                    drawBankedResetBadge(count: count, after: x + drawnNameWidth, before: end - resetWidth,
+                                         scale: s, color: palette.provider(group.provider))
+                }
                 let bar = NSRect(x: x, y: 14 * s, width: barWidth, height: 10.5 * s)
                 let percentX = bar.maxX + 4 * s
                 let percentage = NSRect(x: percentX, y: 11.5 * s, width: end - percentX, height: 16 * s)
@@ -473,6 +517,50 @@ private final class UsageMetersView: NSView {
                                     radius: roundsUsageBars ? bar.height / 2 : 0, lit: violet, ghost: palette.ghost(violet))
             }
         }
+    }
+
+    @discardableResult
+    private func drawAccountLabel(_ group: BubblePanel.UsageGroup, in rect: NSRect, font: NSFont,
+                                  color: NSColor, centered: Bool = false) -> CGFloat {
+        let suffix = group.iconSuffix
+        let suffixWidth = suffix.isEmpty ? 0 : ceil(textSize(suffix, font: font).width)
+        let gap = suffix.isEmpty ? 0 : 2.5
+        let iconHeight = min(rect.height, font.pointSize + 1)
+        if let icon = group.icon, let image = BubblePanel.AccountIcon.images[icon] {
+            let iconWidth = iconHeight * image.size.width / image.size.height
+            let width = iconWidth + gap + suffixWidth
+            if width <= rect.width {
+                let x = centered ? rect.midX - width / 2 : rect.minX
+                let iconRect = NSRect(x: x, y: rect.midY - iconHeight / 2, width: iconWidth, height: iconHeight)
+                image.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
+                           respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+                if !suffix.isEmpty {
+                    let suffixRect = NSRect(x: iconRect.maxX + gap, y: rect.minY,
+                                            width: suffixWidth, height: rect.height)
+                    drawText(suffix, in: suffixRect, font: font, color: color)
+                }
+                return ceil(width)
+            }
+        }
+        let name = centered && theme == .material ? group.name.uppercased() : group.name
+        drawText(name, in: rect, font: font, color: color, alignment: centered ? .center : .left)
+        return ceil(textSize(name, font: font).width)
+    }
+
+    private func drawBankedResetBadge(count: Int, after nameEnd: CGFloat, before resetStart: CGFloat,
+                                      scale: CGFloat, color: NSColor) {
+        let label = "↻\(count)"
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5 * scale, weight: .semibold)
+        let size = textSize(label, font: font)
+        let gap = 4 * scale
+        let badge = NSRect(x: nameEnd + gap, y: 37 * scale,
+                           width: ceil(size.width) + 6 * scale, height: ceil(size.height))
+        guard badge.maxX + gap <= resetStart, bounds.contains(badge) else { return }
+        let radius = badge.height / 2
+        color.setFill()
+        NSBezierPath(roundedRect: badge, xRadius: radius, yRadius: radius).fill()
+        let ink: NSColor = DocksidePalette.luminance(color) > 0.179 ? .black : .white
+        drawText(label, in: badge, font: font, color: ink, alignment: .center)
     }
 
     private var roundsUsageBars: Bool { theme == .glass || theme == .ticks }
@@ -588,9 +676,8 @@ private final class UsageMetersView: NSView {
         for (index, group) in groups.enumerated() {
             let cellX = layout.inset + CGFloat(index) * (layout.meterWidth + layout.gap)
             let cell = NSRect(x: cellX, y: 0, width: layout.meterWidth, height: height)
-            let name = theme == .material ? group.name.uppercased() : group.name
-            drawText(name, in: NSRect(x: cell.minX, y: nameY, width: cell.width, height: nameHeight),
-                     font: nameFont, color: palette.primary, alignment: .center)
+            drawAccountLabel(group, in: NSRect(x: cell.minX, y: nameY, width: cell.width, height: nameHeight),
+                             font: nameFont, color: palette.primary, centered: true)
 
             // "64 72": five-hour in its tint, weekly beside it; a single window is one number.
             let tint = palette.fiveHour(group.provider)
@@ -766,7 +853,17 @@ private final class UsageMetersView: NSView {
 private final class HoverCardPanel: NSPanel {
     private static let width: CGFloat = 260
     fileprivate static let rowHeight: CGFloat = 48
+    fileprivate static let bankedResetLineHeight: CGFloat = 16
+    fileprivate static let bankedResetFont = NSFont.systemFont(ofSize: 11)
     private let cardView: HoverCardView
+
+    fileprivate static func bankedResetLines(after index: Int, in readings: [UsageReading], at now: Date) -> [String] {
+        let reading = readings[index]
+        if let account = reading.account, index + 1 < readings.count, readings[index + 1].account == account {
+            return []
+        }
+        return reading.availableResets(at: now).map(\.expiryLine)
+    }
 
     init() {
         let cardView = HoverCardView()
@@ -785,14 +882,16 @@ private final class HoverCardPanel: NSPanel {
         orderOut(nil)
     }
 
-    func size(for readings: [UsageReading]) -> NSSize {
+    func size(for readings: [UsageReading], at now: Date = Date()) -> NSSize {
         let fonts = BubblePanel.meterFonts(nameSize: 12, percentSize: 13)
-        let now = Date()
         let naturalWidth = readings.map {
             BubblePanel.meterTitleLineWidth($0, at: now, fonts: fonts)
         }.max() ?? 0
-        return NSSize(width: max(Self.width, ceil(naturalWidth) + 36),
-                      height: 24 + Self.rowHeight * CGFloat(max(1, readings.count)))
+        let resetLines = readings.indices.flatMap { Self.bankedResetLines(after: $0, in: readings, at: now) }
+        let resetWidth = resetLines.map { textSize($0, font: Self.bankedResetFont).width }.max() ?? 0
+        return NSSize(width: max(Self.width, ceil(max(naturalWidth, resetWidth)) + 36),
+                      height: 24 + Self.rowHeight * CGFloat(max(1, readings.count))
+                          + Self.bankedResetLineHeight * CGFloat(resetLines.count))
     }
 
     func update(_ readings: [UsageReading]) { cardView.update(readings) }
@@ -868,8 +967,8 @@ private final class HoverCardRowsView: NSView {
         let palette = docksidePalette
         let now = Date()
 
+        var top = bounds.maxY - padding
         for (index, reading) in readings.enumerated() {
-            let top = bounds.maxY - padding - CGFloat(index) * rowHeight
             let lineY = top - fonts.lineHeight
             meterFillColor(for: reading, palette: palette).setFill()
             NSBezierPath(roundedRect: NSRect(x: padding, y: lineY + 4, width: 6, height: 6),
@@ -888,11 +987,19 @@ private final class HoverCardRowsView: NSView {
                                     width: bounds.width - padding * 2, height: 14),
                          font: NSFont.systemFont(ofSize: 11), color: palette.secondary)
             }
+            top -= rowHeight
+            for line in HoverCardPanel.bankedResetLines(after: index, in: readings, at: now) {
+                let height = HoverCardPanel.bankedResetLineHeight
+                top -= height
+                drawText(line, in: NSRect(x: padding + 12, y: top, width: bounds.width - padding * 2 - 12,
+                                          height: height),
+                         font: HoverCardPanel.bankedResetFont, color: palette.secondary)
+            }
             if index + 1 < readings.count {
                 let divider = NSBezierPath()
                 divider.lineWidth = 0.5
-                divider.move(to: NSPoint(x: padding, y: top - rowHeight))
-                divider.line(to: NSPoint(x: bounds.maxX - padding, y: top - rowHeight))
+                divider.move(to: NSPoint(x: padding, y: top))
+                divider.line(to: NSPoint(x: bounds.maxX - padding, y: top))
                 palette.border.setStroke()
                 divider.stroke()
             }

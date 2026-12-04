@@ -473,8 +473,11 @@ struct FableHoverCheck {
                     assert(ink(rep, tint, x, 14.75, 23.75) > 20, "Missing hero fill for \(header): \(context)")
                     assert(ink(rep, primary, caretX, 8.5, 11.75) > 15, "Missing caret for \(header): \(context)")
                     assert(ink(rep, primary, caretX, 24.75, 25.75) > 0, "Missing needle overhang: \(context)")
-                    let headerX = x.lowerBound...(x.lowerBound + 48 * s)
-                    assert(ink(rep, primary, headerX, 36, 47.75) > 20, "Missing uniform header for \(header): \(context)")
+                    let headerX = x.lowerBound...(x.lowerBound + 18 * s)
+                    let columns = Int(headerX.upperBound * CGFloat(scale)) - Int(headerX.lowerBound * CGFloat(scale))
+                    let headerPixels = columns * rows(36 * s, 47.75 * s, height: height).count
+                    assert(headerPixels - ink(rep, hex(canvas), headerX, 36, 47.75) > 20,
+                           "Missing account mark for \(header): \(context)")
                     assert(ink(rep, violet, x, 6.75, 13.5) == 0, "Fable entered the needle gutter: \(context)")
                     // Style A: the pace needle's cleared gutter leaves 1pt of backdrop on each side.
                     let clearL = (paceX - 1.75 * s)...(paceX - 1.25 * s), clearR = (paceX + 1.25 * s)...(paceX + 1.75 * s)
@@ -596,4 +599,5 @@ for source in "$repo_root"/Sources/Dockside/*.swift; do
 done
 
 swiftc -module-cache-path "$temp_dir/modules" -parse-as-library "$temp_dir/FableHoverCheck.swift" "${source_files[@]}" -o "$temp_dir/check"
+cp -R "$repo_root/Sources/Dockside/AccountIcons" "$temp_dir/"
 "$temp_dir/check"

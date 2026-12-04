@@ -20,6 +20,7 @@ The full-size weekly bar has a notch every 10%. The line and arrow mark expected
 
 - **Claude** 5-hour and weekly usage, each with a pace line showing whether you are ahead or behind, and a countdown to reset. Plans with no 5-hour limit show only the weekly meter.
 - **Codex** usage from an optional feed you point it at (see below). Without a feed that meter is simply not shown.
+- The normal and compact bubbles use the Claude, Codex, and Antigravity marks. Hover and VoiceOver give the full account names.
 - Hover for 0.3 seconds for details, such as "14% under pace".
 
 ### System stats
@@ -109,9 +110,12 @@ Dockside reads the feed once a minute. The shape it expects:
 ```
 
 - `name` is matched exactly against the accounts you asked for; other accounts are ignored. `state` must be `ok` for the reading to count.
+- A feed account with `"maker": "Anthropic"` shows the Claude mark followed by the account's initial in parentheses. Other custom accounts show their names.
 - `at` is when the numbers were taken. `used` is a whole-number percent. `resetsAt` is when the window resets. Dates are ISO 8601.
 - Each account uses its `5 hours` and `week` windows, shown as `<name> 5h` and `<name>`.
 - An optional `Fable` window is a second weekly number for that model. It shows as `<name> Fable` in the hover card only, after the weekly row, and never in the bubble row.
+- An account can include `resets`, an array of `{ "kind": "full", "title": "Full reset", "expiresAt": "2026-12-12T20:00:00Z" }` entries sorted by UTC expiry.
+- The badge shows the count of unexpired resets (for example, `↻2`) when it fits in the normal bubble. The hover card lists local expiry dates in every visible stage, and VoiceOver reads the count and dates.
 
 To show more than one account, and to set the order:
 

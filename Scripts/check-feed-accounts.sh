@@ -309,6 +309,40 @@ struct FeedAccountsCheck {
         assert(!UsageClient.feedCoversAntigravity(url: feedURL, names: ["Codex", "Gemini Work"]))
         print("agy usage -> skipped when the configured feed covers Gemini or Antigravity")
 
+        let codexWindows = """
+        {"name":"Codex","state":"ok","at":"2026-12-04T16:00:00Z","windows":[
+          {"label":"5 hours","used":42,"resetsAt":"2026-12-04T21:00:00Z"},
+          {"label":"week","used":61,"resetsAt":"2026-12-08T20:00:00Z"}]
+        """
+        func codexReadings(resetField: String) -> [UsageReading] {
+            UsageClient.feedReadings(from: accounts("{\"accounts\":[\(codexWindows)\(resetField)}]}"), names: ["Codex"])
+        }
+        let withoutResets = codexReadings(resetField: "")
+        assert(describe(withoutResets) == "Codex 5h=42 Codex=61")
+        assert(withoutResets.allSatisfy { $0.bankedResets == nil && $0.availableResets(at: now).isEmpty })
+        assert(codexReadings(resetField: ",\"resets\":true") == withoutResets)
+        let emptyResets = codexReadings(resetField: ",\"resets\":[]")
+        assert(emptyResets.allSatisfy { $0.bankedResets == [] && $0.availableResets(at: now).isEmpty })
+
+        let withResets = codexReadings(resetField: """
+        ,"resets":[
+          {"kind":"full","title":"Full reset","expiresAt":"2026-12-01T20:00:00Z"},
+          false,
+          {"kind":"full","title":"Full reset","expiresAt":"2026-12-12T20:00:00Z"},
+          {"kind":"full","title":"Full reset","expiresAt":"invalid"},
+          {"kind":"full","title":"Full reset","expiresAt":"2026-12-25T20:00:00.000Z"}]
+        """)
+        let expiries = [UsageDate.parse("2026-12-12T20:00:00Z")!, UsageDate.parse("2026-12-25T20:00:00Z")!]
+        assert(describe(withResets) == describe(withoutResets))
+        for reading in withResets {
+            assert(reading.bankedResets?.count == 3)
+            let available = reading.availableResets(at: now)
+            assert(available.map(\.expiresAt) == expiries)
+            assert(available.map(\.kind) == ["full", "full"] && available.map(\.title) == ["Full reset", "Full reset"])
+            assert(reading.availableResets(at: expiries[0]).map(\.expiresAt) == [expiries[1]])
+            assert(reading.availableResets(at: expiries[1]).isEmpty)
+        }
+        print("Banked resets -> 2 available (Dec 12 and Dec 25); malformed, absent and empty values preserve windows")
         print("Feed account checks passed")
     }
 }

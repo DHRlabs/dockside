@@ -2,6 +2,30 @@ import Darwin
 import Foundation
 import os
 
+struct BankedReset: Decodable, Equatable {
+    let kind: String
+    let title: String
+    let expiresAt: Date
+
+    private enum CodingKeys: String, CodingKey { case kind, title, expiresAt }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try container.decode(String.self, forKey: .kind)
+        title = try container.decode(String.self, forKey: .title)
+        let expiry = try container.decode(String.self, forKey: .expiresAt)
+        guard let date = UsageDate.parse(expiry) else {
+            throw DecodingError.dataCorruptedError(forKey: .expiresAt, in: container,
+                                                   debugDescription: "Expected an ISO 8601 expiry date")
+        }
+        expiresAt = date
+    }
+
+    var expiryDateText: String { expiresAt.formatted(.dateTime.month(.abbreviated).day()) }
+
+    var expiryLine: String { "\(title) · expires \(expiryDateText)" }
+}
+
 struct UsageReading: Equatable {
     enum Provider: Equatable {
         case claude
@@ -24,10 +48,14 @@ struct UsageReading: Equatable {
     let account: String?
     /// True for the reading an account's weekly window made, the one meter a Fable sub-bar can sit under.
     let isWeekly: Bool
+    /// The account's banked resets, when supplied by the feed.
+    let bankedResets: [BankedReset]?
+    let isAnthropicFeedAccount: Bool
 
     init(label: String, provider: Provider, duration: TimeInterval?, used: Double?,
          resetsAt: Date?, observedAt: Date?, stateIsOK: Bool, hoverOnly: Bool = false,
-         account: String? = nil, isWeekly: Bool = false) {
+         account: String? = nil, isWeekly: Bool = false, bankedResets: [BankedReset]? = nil,
+         isAnthropicFeedAccount: Bool = false) {
         self.label = label
         self.provider = provider
         self.duration = duration
@@ -38,6 +66,12 @@ struct UsageReading: Equatable {
         self.hoverOnly = hoverOnly
         self.account = account
         self.isWeekly = isWeekly
+        self.bankedResets = bankedResets
+        self.isAnthropicFeedAccount = isAnthropicFeedAccount
+    }
+
+    func availableResets(at now: Date) -> [BankedReset] {
+        (bankedResets ?? []).filter { $0.expiresAt > now }
     }
 
     /// An identified account with no duration has an empty placeholder.
@@ -101,9 +135,11 @@ struct UsageReading: Equatable {
     }
 
     static func empty(_ label: String, provider: Provider, duration: TimeInterval? = nil,
-                      account: String? = nil) -> UsageReading {
+                      account: String? = nil, bankedResets: [BankedReset]? = nil,
+                      isAnthropicFeedAccount: Bool = false) -> UsageReading {
         UsageReading(label: label, provider: provider, duration: duration, used: nil,
-                     resetsAt: nil, observedAt: nil, stateIsOK: false, account: account)
+                     resetsAt: nil, observedAt: nil, stateIsOK: false, account: account, bankedResets: bankedResets,
+                     isAnthropicFeedAccount: isAnthropicFeedAccount)
     }
 }
 
@@ -467,6 +503,7 @@ private enum UsageClient {
         guard let account else {
             return [UsageReading.empty(name, provider: provider, account: accountID)]
         }
+        let isAnthropic = account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
         let observedAt = UsageDate.parse(account.at)
         let windows = (account.windows ?? []).compactMap { window -> (FeedWindow, TimeInterval, Int)? in
             switch window.label {
@@ -489,13 +526,15 @@ private enum UsageClient {
                          duration: duration, used: window.used,
                          resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
                          stateIsOK: account.state == "ok", hoverOnly: order == 2,
-                         account: accountID, isWeekly: order == 1)
+                         account: accountID, isWeekly: order == 1, bankedResets: account.resets,
+                         isAnthropicFeedAccount: isAnthropic)
         }
         // A Fable window never takes the place of a reading the account would show
         // without it: with no five-hour and no weekly window the account keeps its
         // one empty meter, and the Fable row follows it in the hover card only.
         guard rows.contains(where: { !$0.hoverOnly }) else {
-            return [UsageReading.empty(name, provider: provider, account: accountID)] + rows
+            return [UsageReading.empty(name, provider: provider, account: accountID, bankedResets: account.resets,
+                                       isAnthropicFeedAccount: isAnthropic)] + rows
         }
         return rows
     }
@@ -575,6 +614,7 @@ private struct UsageElement<Value: Decodable>: Decodable {
 
 struct FeedAccount: Decodable {
     let name: String?
+    let maker: String?
     let state: String?
     let at: String?
     /// Optional "#RRGGBB" meter color for accounts other than Codex.
@@ -582,18 +622,22 @@ struct FeedAccount: Decodable {
     /// never keeps the rest of the feed from decoding.
     let color: String?
     let windows: [FeedWindow]?
+    let resets: [BankedReset]?
 
     private enum CodingKeys: String, CodingKey {
-        case name, state, at, color, windows
+        case name, maker, state, at, color, windows, resets
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decodeIfPresent(String.self, forKey: .name)
+        maker = try? container.decodeIfPresent(String.self, forKey: .maker)
         state = try container.decodeIfPresent(String.self, forKey: .state)
         at = try container.decodeIfPresent(String.self, forKey: .at)
         color = try? container.decodeIfPresent(String.self, forKey: .color)
         windows = (try? container.decodeIfPresent([UsageElement<FeedWindow>].self, forKey: .windows))?
+            .compactMap(\.value)
+        resets = (try? container.decodeIfPresent([UsageElement<BankedReset>].self, forKey: .resets))?
             .compactMap(\.value)
     }
 }

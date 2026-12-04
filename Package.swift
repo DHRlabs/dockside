@@ -5,6 +5,6 @@ let package = Package(
     name: "Dockside",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "Dockside", path: "Sources/Dockside")
+        .executableTarget(name: "Dockside", path: "Sources/Dockside", resources: [.copy("AccountIcons")])
     ]
 )
