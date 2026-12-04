@@ -479,58 +479,39 @@ struct FableHoverCheck {
                     assert(headerPixels - ink(rep, hex(canvas), headerX, 36, 47.75) > 20,
                            "Missing account mark for \(header): \(context)")
                     assert(ink(rep, violet, x, 6.75, 13.5) == 0, "Fable entered the needle gutter: \(context)")
-                    // Style A: the pace needle's cleared gutter leaves 1pt of backdrop on each side.
-                    let clearL = (paceX - 1.75 * s)...(paceX - 1.25 * s), clearR = (paceX + 1.25 * s)...(paceX + 1.75 * s)
-                    for side in [clearL, clearR] {
-                        assert(ink(rep, hex(canvas), side, 16, 22) > 0, "Pace gutter not cleared: \(header) \(context)")
-                        assert(ink(rep, tint, side, 16, 22) == 0, "Fill leaked into the pace gutter: \(header) \(context)")
+                    for index in 1..<10 {
+                        let notch = x.lowerBound + barW * CGFloat(index) / 10
+                        guard abs(notch - paceX) > 2 * s else { continue }
+                        assert(ink(rep, hex(canvas), (notch - 0.25 * s)...(notch + 0.25 * s), 16, 22) > 0,
+                               "Missing weekly notch \(index): \(header) \(context)")
                     }
-                    // Ten chunky blocks: the farthest block gap from the needle shows the backdrop.
-                    let blockW = (barW - 1.4 * s * 9) / 10
-                    let gaps = (0..<9).map { x.lowerBound + CGFloat($0 + 1) * (blockW + 1.4 * s) - 0.7 * s }
-                    let gapX = gaps.max { abs($0 - paceX) < abs($1 - paceX) }!
-                    assert(ink(rep, hex(canvas), (gapX - 0.25 * s)...(gapX + 0.25 * s), 16, 22) > 0,
-                           "Weekly blocks have no gap: \(header) \(context)")
                 }
-                // Quantized partial block: Claude 68% fills six blocks, a seventh at 0.8 alpha, then ghosts.
-                do {
-                    let tint = DocksidePalette.rgb(0xE07850)
-                    let ghost = DocksidePalette.mix(canvas, tint, 0.22)
-                    let partial = hex(DocksidePalette.mix(ghost, tint, 0.8))
-                    let blockW = (barW - 1.4 * s * 9) / 10
-                    let midY = rows(19.25 * s, 19.25 * s, height: height).lowerBound
-                    func block(_ i: Int) -> String {
-                        pixel(stacked.rep, Int(((claude.lowerBound + CGFloat(i) * (blockW + 1.4 * s) + blockW / 2)
-                                                * CGFloat(scale)).rounded()), midY)
-                    }
-                    assert(near(block(0), "#E07850") && near(block(3), "#E07850"), "Full blocks \(block(0)) \(block(3)): \(context)")
-                    let blockAlpha = fraction(block(6), from: block(9), to: "#E07850")
-                    assert(abs(blockAlpha - 0.8) < 0.1, "Partial block alpha \(blockAlpha) (\(block(6)) vs \(partial)): \(context)")
-                    let ghostMix = fraction(block(9), from: hex(canvas), to: "#E07850")
-                    assert(ghostMix > 0.15 && ghostMix < 0.35, "Ghost block \(block(9)) mix \(ghostMix): \(context)")
+                func sample(_ x: CGFloat, _ y: CGFloat) -> String {
+                    let column = Int((claude.lowerBound + x * s) * CGFloat(scale))
+                    let row = rows(y * s, y * s, height: height).lowerBound
+                    return pixel(stacked.rep, column, row)
                 }
-                // Ten slanted 5h ticks on the Claude rider (18% -> one full, one 0.8 partial, rest ghost).
+                // Weekly usage is 68%, ahead of the 4/7 pace line.
+                let overshoot = hex(DocksidePalette.mix(DocksidePalette.rgb(0xE07850), .white, 0.28))
+                assert(near(sample(44, 19), "#E07850"), "Weekly fill before pace: \(context)")
+                assert(near(sample(53.5, 19), overshoot), "Weekly overshoot: \(context)")
+                let ghost = sample(76, 19)
+                assert(near(sample(55, 19), ghost), "Weekly fill extends beyond 68%: \(context)")
+                let ghostMix = fraction(ghost, from: hex(canvas), to: "#E07850")
+                assert(ghostMix > 0.15 && ghostMix < 0.35, "Weekly ghost track: \(context)")
                 do {
-                    let tint = DocksidePalette.rgb(0xFFB89D)
-                    let ghost = DocksidePalette.mix(canvas, tint, 0.22)
-                    let partial = hex(DocksidePalette.mix(ghost, tint, 0.8))
-                    let pitch = 5 * s, tickW = max(1.2 * s, pitch - 2 * s)
-                    let paceX = claude.lowerBound + 50 * s * CGFloat(stackedBubble[0].pace(at: now)!)
-                    let row = rows(30.8 * s, 30.8 * s, height: height).lowerBound
-                    func tick(_ i: Int) -> String {
-                        pixel(stacked.rep, Int(((claude.lowerBound + CGFloat(i) * pitch + 0.5 * s + tickW / 2)
-                                                * CGFloat(scale)).rounded()), row)
-                    }
-                    assert(near(tick(0), "#FFB89D"), "Rider tick 0 \(tick(0)): \(context)")
-                    let tickAlpha = fraction(tick(1), from: tick(9), to: "#FFB89D")
-                    assert(abs(tickAlpha - 0.8) < 0.1, "Rider partial tick alpha \(tickAlpha) (\(tick(1)) vs \(partial)): \(context)")
-                    let tickGhost = fraction(tick(9), from: hex(canvas), to: "#FFB89D")
-                    assert(tickGhost > 0.15 && tickGhost < 0.35 && near(tick(5), tick(9)), "Rider ghost ticks \(tickGhost): \(context)")
-                    for i in 1..<10 {
-                        let gapX = claude.lowerBound + CGFloat(i) * pitch - 0.5 * s
-                        guard abs(gapX - paceX) > 2 * s else { continue }
-                        assert(near(pixel(stacked.rep, Int((gapX * CGFloat(scale)).rounded()), row), hex(canvas)),
-                               "Rider tick \(i) has no gap: \(context)")
+                    // At 18%, the second five-hour block fills 80% of its width.
+                    let riderGhost = sample(47, 30.8)
+                    assert(near(sample(2, 30.8), "#FFB89D") && near(sample(7, 30.8), "#FFB89D"),
+                           "Rider full and partial blocks: \(context)")
+                    assert(near(sample(8.55, 30.8), riderGhost), "Rider partial block boundary: \(context)")
+                    let ghostMix = fraction(riderGhost, from: hex(canvas), to: "#FFB89D")
+                    assert(ghostMix > 0.15 && ghostMix < 0.35, "Rider ghost blocks: \(context)")
+                    let pace = 50 * CGFloat(stackedBubble[0].pace(at: now)!)
+                    for index in 1..<10 {
+                        let gap = CGFloat(index) * 5 - 0.55
+                        guard abs(gap - pace) > 2 else { continue }
+                        assert(near(sample(gap, 30.8), hex(canvas)), "Rider gap \(index): \(context)")
                     }
                     // The 5h percentage sits left-aligned 6pt past the 50pt rider.
                     let first = (claude.lowerBound + 50 * s + 5.5 * s)...(claude.lowerBound + 50 * s + 11 * s)
@@ -553,7 +534,7 @@ struct FableHoverCheck {
         let x = lightBubble.layout.inset
         assert(count(lightBubble.rep, hex(nearLimit), x: (x + 84)...(x + 122), y: 11.5...27.5, height: 50) > 20,
                "Hero percentage must use the accessible text tint")
-        print("m. Uniform headers and Style A heroes (10 chunky blocks, partial alpha, cleared pace gutter) and 10 slanted 5h ticks at 48/50/58pt, caret, Fable clearance, light text contrast passed")
+        print("m. Style C ruler, overshoot, slanted mini-blocks, pace arrow, Fable clearance and light text contrast passed")
 
         // j. Sample bubble for the designer, when a path is given.
         if let path = ProcessInfo.processInfo.environment["DOCKSIDE_SUBBAR_PNG"] {
