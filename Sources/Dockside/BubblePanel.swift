@@ -56,13 +56,8 @@ final class BubblePanel: NSPanel {
             case .claude: return .claude
             case .codex: return .codex
             case .gemini: return .antigravity
-            case .feed: return lead?.isAnthropicFeedAccount == true ? .claude : nil
+            case .feed: return nil
             }
-        }
-
-        var iconSuffix: String {
-            guard case .feed = provider, icon == .claude, let initial = name.first else { return "" }
-            return "(\(initial.uppercased()))"
         }
     }
 
@@ -475,7 +470,7 @@ private final class UsageMetersView: NSView {
         let nameFont = NSFont.systemFont(ofSize: 11.5 * s, weight: .semibold)
         let resetFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
         let headerHeight = 12.5 * s
-        let baselineShift = nameFont.ascender - resetFont.ascender
+        let resetHeight = headerHeight - (nameFont.ascender - resetFont.ascender)
 
         for (index, group) in groups.enumerated() {
             let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
@@ -485,20 +480,26 @@ private final class UsageMetersView: NSView {
             }
             let reset = group.readings.compactMap { $0.compactReset(at: now) }.joined(separator: " · ")
             let resetWidth = reset.isEmpty ? 0 : ceil(textSize(reset, font: resetFont).width)
-            let nameWidth = max(0, layout.columnWidth - resetWidth - (resetWidth > 0 ? 4 : 0))
+            let available = max(0, layout.columnWidth - resetWidth - (resetWidth > 0 ? 4 : 0))
+            let count = group.lead?.availableResets(at: now).count ?? 0
+            let banked = count > 0 ? "↻\(count)" : ""
+            let bankedWidth = banked.isEmpty ? 0 : ceil(textSize(banked, font: resetFont).width)
+            let gap = 4 * s
+            let showsBanked = bankedWidth > 0 && bankedWidth + gap < available
+            let nameWidth = showsBanked ? available - bankedWidth - gap : available
             let accountRect = NSRect(x: x, y: 35.5 * s, width: nameWidth, height: headerHeight)
             let drawnNameWidth = drawAccountLabel(group, in: accountRect, font: nameFont, color: palette.primary)
+            if showsBanked {
+                drawText(banked, in: NSRect(x: x + drawnNameWidth + gap, y: accountRect.minY,
+                                            width: bankedWidth, height: resetHeight),
+                         font: resetFont, color: palette.resetText)
+            }
             if resetWidth > 0 {
-                drawText(reset, in: NSRect(x: end - resetWidth, y: 35.5 * s,
-                                           width: resetWidth, height: headerHeight - baselineShift),
+                drawText(reset, in: NSRect(x: end - resetWidth, y: accountRect.minY,
+                                           width: resetWidth, height: resetHeight),
                          font: resetFont, color: palette.resetText, alignment: .right)
             }
             if let lead = group.lead {
-                let count = lead.availableResets(at: now).count
-                if count > 0 {
-                    drawBankedResetBadge(count: count, after: x + drawnNameWidth, before: end - resetWidth,
-                                         scale: s, color: palette.provider(group.provider))
-                }
                 let bar = NSRect(x: x, y: 14 * s, width: barWidth, height: 10.5 * s)
                 let percentX = bar.maxX + 4 * s
                 let percentage = NSRect(x: percentX, y: 11.5 * s, width: end - percentX, height: 16 * s)
@@ -522,45 +523,21 @@ private final class UsageMetersView: NSView {
     @discardableResult
     private func drawAccountLabel(_ group: BubblePanel.UsageGroup, in rect: NSRect, font: NSFont,
                                   color: NSColor, centered: Bool = false) -> CGFloat {
-        let suffix = group.iconSuffix
-        let suffixWidth = suffix.isEmpty ? 0 : ceil(textSize(suffix, font: font).width)
-        let gap = suffix.isEmpty ? 0 : 2.5
-        let iconHeight = min(rect.height, font.pointSize + 1)
         if let icon = group.icon, let image = BubblePanel.AccountIcon.images[icon] {
+            let scale = BubblePanel.scale(bounds.height)
+            let iconHeight = min(rect.height - 2 * scale, font.pointSize)
             let iconWidth = iconHeight * image.size.width / image.size.height
-            let width = iconWidth + gap + suffixWidth
-            if width <= rect.width {
-                let x = centered ? rect.midX - width / 2 : rect.minX
-                let iconRect = NSRect(x: x, y: rect.midY - iconHeight / 2, width: iconWidth, height: iconHeight)
+            if iconWidth <= rect.width {
+                let x = centered ? rect.midX - iconWidth / 2 : rect.minX
+                let top = min(rect.midY + iconHeight / 2, bounds.maxY - 4 * scale)
+                let iconRect = NSRect(x: x, y: top - iconHeight, width: iconWidth, height: iconHeight)
                 image.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
                            respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
-                if !suffix.isEmpty {
-                    let suffixRect = NSRect(x: iconRect.maxX + gap, y: rect.minY,
-                                            width: suffixWidth, height: rect.height)
-                    drawText(suffix, in: suffixRect, font: font, color: color)
-                }
-                return ceil(width)
+                return ceil(iconWidth)
             }
         }
-        let name = centered && theme == .material ? group.name.uppercased() : group.name
-        drawText(name, in: rect, font: font, color: color, alignment: centered ? .center : .left)
-        return ceil(textSize(name, font: font).width)
-    }
-
-    private func drawBankedResetBadge(count: Int, after nameEnd: CGFloat, before resetStart: CGFloat,
-                                      scale: CGFloat, color: NSColor) {
-        let label = "↻\(count)"
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5 * scale, weight: .semibold)
-        let size = textSize(label, font: font)
-        let gap = 4 * scale
-        let badge = NSRect(x: nameEnd + gap, y: 37 * scale,
-                           width: ceil(size.width) + 6 * scale, height: ceil(size.height))
-        guard badge.maxX + gap <= resetStart, bounds.contains(badge) else { return }
-        let radius = badge.height / 2
-        color.setFill()
-        NSBezierPath(roundedRect: badge, xRadius: radius, yRadius: radius).fill()
-        let ink: NSColor = DocksidePalette.luminance(color) > 0.179 ? .black : .white
-        drawText(label, in: badge, font: font, color: ink, alignment: .center)
+        drawText(group.name, in: rect, font: font, color: color, alignment: centered ? .center : .left)
+        return min(rect.width, ceil(textSize(group.name, font: font).width))
     }
 
     private var roundsUsageBars: Bool { theme == .glass || theme == .ticks }

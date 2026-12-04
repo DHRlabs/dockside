@@ -226,9 +226,9 @@ struct CompactLayoutCheck {
                 assert(hasInk(usage, usage.bounds), "\(theme) \(stage) blanked the usage bubble")
             }
             checkCockpit(theme: theme)
-            checkBankedResetBadge(theme: theme)
+            checkBankedResetCount(theme: theme)
         }
-        checkAccountIcons()
+        checkAccountHeaders()
 
         // History is driven by sample time, including the 60-second boundary and clock resets.
         let now = Date()
@@ -296,10 +296,10 @@ struct CompactLayoutCheck {
             assert(StripLayout.side(location: low, gap: 8, buttons: [desktop]).buttons.isEmpty)
             assert(StripLayout.side(location: high, gap: 8, buttons: [desktop]).buttons == [desktop])
         }
-        print("Dock ladders with and without desktop, four grouped accounts at 48/50/58pt, compact and pinched cells, never above the Dock, account icons, banked reset badge and hover, hysteresis, backing pixels, hover clamping, glass corners, cockpit colors and disjoint bands, RAM colors and captions, retained stats and text alignment passed")
+        print("Dock ladders with and without desktop, four grouped accounts at 48/50/58pt, compact and pinched cells, never above the Dock, account headers, banked reset count and hover, hysteresis, backing pixels, hover clamping, glass corners, cockpit colors and disjoint bands, RAM colors and captions, retained stats and text alignment passed")
     }
 
-    @MainActor private static func checkAccountIcons() {
+    @MainActor private static func checkAccountHeaders() {
         let accounts = try! JSONDecoder().decode([FeedAccount].self, from: Data("""
         [{"name":"Team","maker":"Anthropic","state":"unavailable","color":"#267A54"},
          {"name":"Work","maker":42}]
@@ -307,8 +307,7 @@ struct CompactLayoutCheck {
         let readings = [UsageReading.empty("Claude", provider: .claude)]
             + UsageClient.feedReadings(from: accounts, names: ["Team", "Codex", "Gemini", "Work"])
         let groups = BubblePanel.groups(readings)
-        assert(groups.map(\.icon) == [.claude, .claude, .codex, .antigravity, nil])
-        assert(groups.map(\.iconSuffix) == ["", "(T)", "", "", ""])
+        assert(groups.map(\.icon) == [.claude, nil, .codex, .antigravity, nil])
         assert(groups[1].provider == .feed(colorHex: "#267A54"))
         let panel = BubblePanel()
         panel.update(readings)
@@ -335,7 +334,7 @@ struct CompactLayoutCheck {
                 }
                 let claude = DocksidePalette.rgb(0xD97757)
                 assert(containsColor(claude, in: rendered, region: header(0), minimumAlpha: 0.9))
-                assert(containsColor(claude, in: rendered, region: header(1), minimumAlpha: 0.9))
+                assert(!containsColor(claude, in: rendered, region: header(1), minimumAlpha: 0.9))
                 assert(containsColor(palette.primary, in: rendered, region: header(1), minimumAlpha: 0.9))
                 let codex = pixels(of: rendered, region: header(2), minimumAlpha: 0.9)
                 assert(codex.contains { $0.blueComponent - $0.redComponent > 0.3 })
@@ -343,6 +342,12 @@ struct CompactLayoutCheck {
                 assert(antigravity.contains { $0.greenComponent - $0.redComponent > 0.2 })
                 assert(antigravity.contains { $0.redComponent - $0.greenComponent > 0.2 })
                 assert(containsColor(palette.primary, in: rendered, region: header(4), minimumAlpha: 0.9))
+                for index in [0, 2, 3] {
+                    let cell = header(index)
+                    let top = NSRect(x: cell.minX, y: height - 4, width: cell.width, height: 4)
+                    assert(pixels(of: rendered, region: top, minimumAlpha: 0.04).isEmpty,
+                           "Provider mark is too high in \(stage), dark=\(dark), index=\(index)")
+                }
                 assert(bubble.accessibilityValue() as? String
                        == "Claude unavailable. Team unavailable. Codex unavailable. Gemini unavailable. Work unavailable")
             }
@@ -350,7 +355,7 @@ struct CompactLayoutCheck {
         panel.stop()
     }
 
-    @MainActor private static func checkBankedResetBadge(theme: DocksideTheme) {
+    @MainActor private static func checkBankedResetCount(theme: DocksideTheme) {
         let resets = try! JSONDecoder().decode([BankedReset].self, from: Data("""
         [{"kind":"full","title":"Full reset","expiresAt":"2099-12-12T20:00:00Z"},
          {"kind":"full","title":"Full reset","expiresAt":"2099-12-25T20:00:00Z"}]
@@ -370,7 +375,7 @@ struct CompactLayoutCheck {
         view.theme = theme
         for dark in [true, false] {
             view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let color = DocksidePalette(dark: dark).provider(.codex)
+            let color = DocksidePalette(dark: dark).resetText
             for height: CGFloat in [48, 50, 58] {
                 let layout = BubblePanel.normalLayout(height: height, count: 1)
                 let s = BubblePanel.scale(height)
@@ -378,19 +383,20 @@ struct CompactLayoutCheck {
                 view.readings = readings(nil)
                 let plain = render(view)
                 view.readings = readings(resets)
-                let badged = render(view)
+                let withCount = render(view)
                 let icon = BubblePanel.AccountIcon.images[.codex]!
-                let nameWidth = ceil(min(12.5 * s, 11.5 * s + 1) * icon.size.width / icon.size.height)
-                let timerWidth = ceil(textSize("3h · 5d", font: .systemFont(ofSize: 9.5 * s, weight: .medium)).width)
+                let nameWidth = ceil(10.5 * s * icon.size.width / icon.size.height)
+                let font = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
+                let timerWidth = ceil(textSize("3h · 5d", font: font).width)
                 let left = layout.inset + nameWidth + 2 * s
                 let right = layout.inset + layout.columnWidth - timerWidth - 2 * s
-                let bottom = 36.5 * s
-                let badgeBand = NSRect(x: left, y: bottom, width: right - left, height: height - bottom)
-                assert(pixels(of: plain, region: badgeBand, minimumAlpha: 0.04).isEmpty)
-                assert(containsColor(color, in: badged, region: badgeBand, minimumAlpha: 0.9),
-                       "Badge missing in \(theme) at \(height)pt, dark=\(dark)")
-                let expected = ResetBadgeCheckView(frame: view.bounds)
-                expected.origin = NSPoint(x: layout.inset + nameWidth + 4 * s, y: 37 * s)
+                let bottom = 35.5 * s
+                let countBand = NSRect(x: left, y: bottom, width: right - left, height: height - bottom)
+                assert(pixels(of: plain, region: countBand, minimumAlpha: 0.04).isEmpty)
+                assert(containsColor(color, in: withCount, region: countBand, minimumAlpha: 0.9),
+                       "Reset count missing in \(theme) at \(height)pt, dark=\(dark)")
+                let expected = ResetCountCheckView(frame: view.bounds)
+                expected.origin = NSPoint(x: layout.inset + nameWidth + 4 * s, y: bottom)
                 expected.scale = s
                 expected.color = color
                 let glyph = CTLineCreateWithAttributedString(NSAttributedString(string: "↻", attributes: [.font: expected.font]))
@@ -399,18 +405,15 @@ struct CompactLayoutCheck {
                 assert(runs.count == 1 && CTRunGetGlyphCount(runs[0]) == 1)
                 CTRunGetGlyphs(runs[0], CFRange(location: 0, length: 1), &glyphID)
                 assert(glyphID != 0, "Reset symbol missing from the font in \(theme)")
-                let expectedBadge = render(expected)
-                let ink: NSColor = DocksidePalette.luminance(color) > 0.179 ? .black : .white
-                assert(containsColor(ink, in: badged, region: badgeBand, minimumAlpha: 0.9))
-                assert(pixels(of: badged, region: badgeBand, minimumAlpha: 0.04)
-                       == pixels(of: expectedBadge, region: badgeBand, minimumAlpha: 0.04),
+                assert(pixels(of: withCount, region: countBand, minimumAlpha: 0.04)
+                       == pixels(of: expected, region: countBand, minimumAlpha: 0.04),
                        "Expected ↻2 in \(theme) at \(height)pt, dark=\(dark)")
                 let unchanged = [NSRect(x: 0, y: 0, width: layout.width, height: bottom),
                                  NSRect(x: 0, y: bottom, width: left, height: height - bottom),
                                  NSRect(x: right, y: bottom, width: layout.width - right, height: height - bottom)]
                 for region in unchanged {
                     assert(pixels(of: plain, region: region, minimumAlpha: 0.04)
-                           == pixels(of: badged, region: region, minimumAlpha: 0.04), "Badge overlapped usage ink")
+                           == pixels(of: withCount, region: region, minimumAlpha: 0.04), "Reset count overlapped usage ink")
                 }
             }
         }
@@ -441,9 +444,21 @@ struct CompactLayoutCheck {
             let stagedReadings = readings(resets, name: name)
             panel.update(stagedReadings)
             let context = "\(theme) \(stage) \(name)"
-            if stage != .normal || name != "Codex" {
+            if stage != .normal {
                 assert(!plain.isEmpty && pixels(of: meters, minimumAlpha: 0.04) == plain,
-                       "Reset badge changed a bubble without room: \(context)")
+                       "Reset count changed a compact bubble: \(context)")
+            } else if name != "Codex" {
+                let layout = BubblePanel.normalLayout(height: 50, count: 1)
+                let expected = ResetCountCheckView(frame: meters.bounds)
+                expected.color = meters.docksidePalette.resetText
+                let timerWidth = ceil(textSize("3h · 5d", font: expected.font).width)
+                let countWidth = ceil(textSize("↻2", font: expected.font).width)
+                let right = layout.inset + layout.columnWidth - timerWidth - 4
+                expected.origin = NSPoint(x: right - countWidth, y: 35.5)
+                let countBand = NSRect(x: right - countWidth, y: 35.5, width: countWidth, height: 14.5)
+                let expectedInk = pixels(of: expected, region: countBand, minimumAlpha: 0.04)
+                assert(!expectedInk.isEmpty && pixels(of: meters, region: countBand, minimumAlpha: 0.04) == expectedInk,
+                       "Long account name displaced the reset count: \(context)")
             }
             assert(bubble.accessibilityValue() as? String == "\(plainValue). \(name): 2 banked resets, expiring \(spokenDates)",
                    "Missing or duplicate reset accessibility summary: \(context)")
@@ -626,20 +641,19 @@ private final class HeroTextCheckView: NSView {
     }
 }
 
-private final class ResetBadgeCheckView: NSView {
+private final class ResetCountCheckView: NSView {
     var origin = NSPoint.zero
     var scale: CGFloat = 1
     var color = NSColor.clear
-    var font: NSFont { .monospacedDigitSystemFont(ofSize: 9.5 * scale, weight: .semibold) }
+    var font: NSFont { .systemFont(ofSize: 9.5 * scale, weight: .medium) }
 
     override func draw(_ dirtyRect: NSRect) {
         let title = "↻2"
-        let size = textSize(title, font: font)
-        let rect = NSRect(origin: origin, size: NSSize(width: ceil(size.width) + 6 * scale, height: ceil(size.height)))
-        color.setFill()
-        NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
-        let ink: NSColor = DocksidePalette.luminance(color) > 0.179 ? .black : .white
-        drawText(title, in: rect, font: font, color: ink, alignment: .center)
+        let nameFont = NSFont.systemFont(ofSize: 11.5 * scale, weight: .semibold)
+        let height = 12.5 * scale - (nameFont.ascender - font.ascender)
+        let width = ceil(textSize(title, font: font).width)
+        drawText(title, in: NSRect(origin: origin, size: NSSize(width: width, height: height)), font: font,
+                 color: color)
     }
 }
 
