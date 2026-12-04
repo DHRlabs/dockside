@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 
 struct UsageReading: Equatable {
     enum Provider: Equatable {
@@ -91,10 +93,13 @@ final class UsagePoller {
     private let onReadings: ([UsageReading]) -> Void
     private var claudeTimer: Timer?
     private var feedTimer: Timer?
+    private var antigravityTimer: Timer?
     private var claudeTask: Task<Void, Never>?
     private var feedTask: Task<Void, Never>?
+    private var antigravityTask: Task<Void, Never>?
     private var claudeReadings: [UsageReading]
     private var feedReadings: [UsageReading] = []
+    private var antigravityReadings: [UsageReading] = []
     private var lastPublished: [UsageReading]?
 
     private static let emptyClaude = [
@@ -110,17 +115,22 @@ final class UsagePoller {
         publish()
         fetchClaude()
         fetchFeed()
+        fetchAntigravity()
     }
 
     func stop() {
         claudeTimer?.invalidate()
         feedTimer?.invalidate()
+        antigravityTimer?.invalidate()
         claudeTimer = nil
         feedTimer = nil
+        antigravityTimer = nil
         claudeTask?.cancel()
         feedTask?.cancel()
+        antigravityTask?.cancel()
         claudeTask = nil
         feedTask = nil
+        antigravityTask = nil
     }
 
     private func fetchClaude() {
@@ -168,8 +178,28 @@ final class UsagePoller {
         }
     }
 
+    private func fetchAntigravity() {
+        guard antigravityTask == nil else { return }
+        antigravityTask = Task {
+            let result = await UsageClient.fetchAntigravity()
+            guard !Task.isCancelled else { return }
+            antigravityTask = nil
+            if case .readings(let readings) = result {
+                antigravityReadings = readings
+            }
+            antigravityTimer?.invalidate()
+            antigravityTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.fetchAntigravity() }
+            }
+            publish()
+        }
+    }
+
     private func publish() {
-        let readings = claudeReadings + feedReadings
+        if !antigravityReadings.isEmpty && UsageClient.feedCoversAntigravity {
+            antigravityReadings = []
+        }
+        let readings = claudeReadings + feedReadings + antigravityReadings
         guard lastPublished != readings else { return }
         lastPublished = readings
         onReadings(readings)
@@ -177,7 +207,7 @@ final class UsagePoller {
 }
 
 private enum UsageClient {
-    enum ClaudeResult {
+    enum ReadResult {
         case readings([UsageReading])
         case unavailable
     }
@@ -223,7 +253,7 @@ private enum UsageClient {
     /// Account key of the main Claude readings; feed accounts are keyed "feed:<name>".
     static let claudeAccount = "claude"
 
-    static func fetchClaude() async -> ClaudeResult {
+    static func fetchClaude() async -> ReadResult {
         let scan = await Task.detached(priority: .utility) {
             ClaudeDesktopUsageCache().read()
         }.value
@@ -275,6 +305,127 @@ private enum UsageClient {
 
     static func feedReadings(from accounts: [FeedAccount], names: [String]) -> [UsageReading] {
         names.flatMap { readings(from: accounts, name: $0) }
+    }
+
+    static var feedCoversAntigravity: Bool {
+        feedCoversAntigravity(url: feedURL, names: feedAccountNames)
+    }
+
+    static func feedCoversAntigravity(url: URL?, names: [String]) -> Bool {
+        url != nil && names.contains { ["gemini", "antigravity"].contains($0.lowercased()) }
+    }
+
+    static func fetchAntigravity() async -> ReadResult {
+        guard !feedCoversAntigravity, !Task.isCancelled else { return .unavailable }
+        let run = OSAllocatedUnfairLock(initialState: AntigravityRun())
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .utility) { () -> ReadResult in
+                guard !run.withLock({ $0.cancelled }), let path = antigravityPath(),
+                      let output = await antigravityOutput(at: path, run: run) else { return .unavailable }
+                return parseAntigravity(output, now: Date())
+            }.value
+        } onCancel: {
+            // stop() can run during app termination, before the worker resumes.
+            run.withLock { state in
+                state.cancelled = true
+                state.terminate()
+            }
+        }
+    }
+
+    private struct AntigravityRun {
+        var process: Process?
+        var cancelled = false
+
+        mutating func terminate() {
+            if let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            process = nil
+        }
+    }
+
+    private static func antigravityPath() -> String? {
+        let files = FileManager.default
+        return [files.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path,
+                "/opt/homebrew/bin/agy", "/usr/local/bin/agy"].first { path in
+            guard files.isExecutableFile(atPath: path) else { return false }
+            let target = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            return (try? target.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+        }
+    }
+
+    private static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<AntigravityRun>) async -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["usage", "--json"]
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        let descriptor = pipe.fileHandleForReading.fileDescriptor
+        // A stalled writer must leave the task free to check its deadline and cancellation.
+        guard fcntl(descriptor, F_SETFL, O_NONBLOCK) != -1 else { return nil }
+
+        let deadline = ContinuousClock.now + .seconds(15)
+        let launched = run.withLock { state in
+            guard !state.cancelled, (try? process.run()) != nil else { return false }
+            state.process = process
+            return true
+        }
+        guard launched else { return nil }
+        defer {
+            run.withLock { $0.terminate() }
+            process.waitUntilExit()
+        }
+
+        var output = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var stdoutOpen = true
+        while !run.withLock({ $0.cancelled }) && ContinuousClock.now < deadline {
+            if stdoutOpen {
+                let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
+                if count > 0 {
+                    guard output.count + count <= 256 * 1024 else { return nil }
+                    output.append(contentsOf: buffer.prefix(count))
+                    continue
+                }
+                if count == 0 {
+                    stdoutOpen = false
+                } else if errno != EAGAIN && errno != EINTR {
+                    return nil
+                }
+            }
+            if !stdoutOpen && !process.isRunning {
+                return process.terminationStatus == 0 ? output : nil
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return nil
+    }
+
+    static func parseAntigravity(_ output: Data, now: Date) -> ReadResult {
+        guard let usage = try? JSONDecoder().decode(AntigravityUsage.self, from: output),
+              usage.status == "SUCCESS" else { return .unavailable }
+        let buckets = usage.command.data.groups.compactMap(\.value).flatMap { group in
+            let isGemini = group.name?.lowercased().contains("gemini") == true
+            return group.buckets.compactMap(\.value).filter { bucket in
+                isGemini || bucket.id?.lowercased().contains("gemini") == true
+            }
+        }
+        let windows: [(name: String, label: String, duration: TimeInterval, isWeekly: Bool)] = [
+            ("5h", "Gemini 5h", 5 * 3600, false),
+            ("weekly", "Gemini", 7 * 86400, true)
+        ]
+        let readings = windows.compactMap { window in
+            buckets.lazy.filter { $0.window == window.name }.compactMap { bucket -> UsageReading? in
+                let remaining = bucket.remainingFraction
+                guard remaining.isFinite, (0...1).contains(remaining),
+                      let resetsAt = UsageDate.parse(bucket.resetTime) else { return nil }
+                return UsageReading(label: window.label, provider: .gemini, duration: window.duration,
+                                    used: (1 - remaining) * 100, resetsAt: resetsAt, observedAt: now,
+                                    stateIsOK: true, account: "gemini", isWeekly: window.isWeekly)
+            }.first
+        }
+        return readings.isEmpty ? .unavailable : .readings(readings)
     }
 
     private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {
@@ -344,18 +495,49 @@ enum UsageDate {
     }
 }
 
+private struct AntigravityUsage: Decodable {
+    let status: String
+    let command: Command
+
+    struct Command: Decodable {
+        let data: Payload
+    }
+
+    struct Payload: Decodable {
+        let groups: [UsageElement<Group>]
+    }
+
+    struct Group: Decodable {
+        let name: String?
+        let buckets: [UsageElement<Bucket>]
+    }
+
+    struct Bucket: Decodable {
+        let id: String?
+        let window: String
+        let remainingFraction: Double
+        let resetTime: String
+
+        private enum CodingKeys: String, CodingKey {
+            case id, window
+            case remainingFraction = "remaining_fraction"
+            case resetTime = "reset_time"
+        }
+    }
+}
+
 private struct UsageFeed: Decodable {
     let accounts: [FeedAccount]?
     private enum CodingKeys: String, CodingKey { case accounts }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        accounts = try container.decodeIfPresent([FeedElement<FeedAccount>].self, forKey: .accounts)?
+        accounts = try container.decodeIfPresent([UsageElement<FeedAccount>].self, forKey: .accounts)?
             .compactMap(\.value)
     }
 }
 
-private struct FeedElement<Value: Decodable>: Decodable {
+private struct UsageElement<Value: Decodable>: Decodable {
     let value: Value?
 
     init(from decoder: Decoder) {
@@ -383,7 +565,7 @@ struct FeedAccount: Decodable {
         state = try container.decodeIfPresent(String.self, forKey: .state)
         at = try container.decodeIfPresent(String.self, forKey: .at)
         color = try? container.decodeIfPresent(String.self, forKey: .color)
-        windows = (try? container.decodeIfPresent([FeedElement<FeedWindow>].self, forKey: .windows))?
+        windows = (try? container.decodeIfPresent([UsageElement<FeedWindow>].self, forKey: .windows))?
             .compactMap(\.value)
     }
 }

@@ -31,6 +31,26 @@ private let sample = """
    {"label":"week","used":3,"resetsAt":"2099-11-20T20:00:00Z"}]}]}
 """
 
+private let antigravitySample = """
+{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.286947, "reset_time": "2026-12-08T07:21:12Z"},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.662023, "reset_time": "2026-12-04T18:48:27Z"}
+          ]
+        }
+      ]
+    }
+  }
+}
+"""
+
 private func accounts(_ json: String) -> [FeedAccount] {
     (try! JSONDecoder().decode(UsageFeed.self, from: Data(json.utf8)).accounts) ?? []
 }
@@ -153,6 +173,48 @@ struct FeedAccountsCheck {
         assert(UsageClient.validatedFeedURL("http://:value@example.invalid/feed") == nil)
         assert(UsageClient.validatedFeedURL("file:///tmp/feed") == nil)
         print("Gemini and Antigravity colors, isolated malformed windows, bounded percentages and URL validation passed")
+
+        let now = UsageDate.parse("2026-12-04T17:00:00Z")!
+        func localReadings(_ json: String) -> [UsageReading] {
+            switch UsageClient.parseAntigravity(Data(json.utf8), now: now) {
+            case .readings(let readings): return readings
+            case .unavailable: return []
+            }
+        }
+        let gemini = localReadings(antigravitySample)
+        assert(gemini.map(\.label) == ["Gemini 5h", "Gemini"])
+        assert(gemini.map { $0.percentageText(at: now) } == ["34%", "71%"])
+        assert(abs(gemini[0].used! - 33.7977) < 0.00001 && abs(gemini[1].used! - 71.3053) < 0.00001)
+        assert(gemini.map(\.isWeekly) == [false, true])
+        assert(gemini.map(\.duration) == [5 * 3600, 7 * 86400])
+        assert(gemini.map(\.resetsAt) == [UsageDate.parse("2026-12-04T18:48:27Z"), UsageDate.parse("2026-12-08T07:21:12Z")])
+        assert(gemini.allSatisfy { $0.observedAt == now && $0.stateIsOK && $0.account == "gemini" })
+        assert(gemini.allSatisfy { $0.provider == .gemini && hex($0) == "#CF52FF" && hex($0, dark: false) == "#AA1FE0" })
+        print("agy usage -> Gemini 5h=34% Gemini=71%; neon purple #CF52FF (dark) #AA1FE0 (light)")
+
+        assert(localReadings(antigravitySample.replacingOccurrences(of: "Gemini Models", with: "Other Models")) == gemini)
+        assert(localReadings(antigravitySample.replacingOccurrences(of: "gemini-", with: "model-")) == gemini)
+        assert(localReadings(antigravitySample.replacingOccurrences(of: "0.286947", with: "1.01")) == [gemini[0]])
+        assert(localReadings(antigravitySample.replacingOccurrences(of: "0.662023", with: "-0.01")) == [gemini[1]])
+        assert(localReadings(antigravitySample.replacingOccurrences(of: "0.286947", with: "true")) == [gemini[0]])
+        assert(localReadings(antigravitySample.replacingOccurrences(of: "2026-12-08T07:21:12Z", with: "invalid")) == [gemini[0]])
+        let noValidBuckets = antigravitySample.replacingOccurrences(of: "0.286947", with: "1.01")
+            .replacingOccurrences(of: "0.662023", with: "-0.01")
+        for rejected in [noValidBuckets, antigravitySample.replacingOccurrences(of: "SUCCESS", with: "ERROR")] {
+            guard case .unavailable = UsageClient.parseAntigravity(Data(rejected.utf8), now: now) else {
+                fatalError("Invalid agy JSON should be unavailable")
+            }
+        }
+        print("agy usage -> Gemini bucket IDs and group names matched; malformed buckets, out-of-range fractions and non-SUCCESS rejected")
+
+        let feedURL = UsageClient.validatedFeedURL("https://example.invalid/feed")!
+        for setting in ["Codex, Gemini", " aNtIgRaViTy "] {
+            let names = UsageClient.accountNames(from: setting)
+            assert(UsageClient.feedCoversAntigravity(url: feedURL, names: names))
+            assert(!UsageClient.feedCoversAntigravity(url: nil, names: names))
+        }
+        assert(!UsageClient.feedCoversAntigravity(url: feedURL, names: ["Codex", "Gemini Work"]))
+        print("agy usage -> skipped when the configured feed covers Gemini or Antigravity")
 
         print("Feed account checks passed")
     }
