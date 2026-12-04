@@ -482,23 +482,25 @@ private final class UsageMetersView: NSView {
         let share = reading.share(at: now)
         let color = meterFillColor(for: reading, palette: palette)
         let paceX = reading.pace(at: now).map { bar.minX + bar.width * $0 }
-        // Style A: ten chunky blocks, each 10% of the week, with the pace needle's gutter cleared.
-        let count = 10
-        let gap = 1.4 * s
-        let blockWidth = (bar.width - gap * CGFloat(count - 1)) / CGFloat(count)
-        let radius = roundsUsageBars ? 2 * s : 0
-        let gutter = paceX.map { [NSRect(x: $0 - 2 * s, y: bar.minY, width: 4 * s, height: bar.height)] } ?? []
-        CockpitDraw.clipping(out: gutter, within: bar) {
-            for i in 0..<count {
-                let block = NSRect(x: bar.minX + CGFloat(i) * (blockWidth + gap), y: bar.minY,
-                                   width: blockWidth, height: bar.height)
-                let path = NSBezierPath(roundedRect: block, xRadius: radius, yRadius: radius)
+        let notches = (1..<10).map { index in
+            let width = (index == 5 ? 1.8 : 1.15) * s
+            let center = bar.minX + bar.width * CGFloat(index) / 10
+            return NSRect(x: center - width / 2, y: bar.minY, width: width, height: bar.height)
+        }
+        CockpitDraw.clipping(out: notches, within: bar) {
+            CockpitDraw.clipping(to: bar, radius: roundsUsageBars ? 2.5 * s : 0) {
                 palette.ghost(color).setFill()
-                path.fill()
-                let cov = min(1, max(0, (share ?? 0) * Double(count) - Double(i)))
-                if cov > 0 {
-                    color.withAlphaComponent(cov >= 1 ? 1 : CGFloat(max(0.35, cov))).setFill()
-                    path.fill()
+                bar.fill()
+                if let paceX, share != nil {
+                    color.withAlphaComponent(palette.dark ? 0.36 : 0.28).setFill()
+                    NSRect(x: bar.minX, y: bar.minY, width: paceX - bar.minX, height: bar.height).fill()
+                }
+                let fillWidth = bar.width * (share ?? 0)
+                color.setFill()
+                NSRect(x: bar.minX, y: bar.minY, width: fillWidth, height: bar.height).fill()
+                if let paceX, bar.minX + fillWidth > paceX {
+                    DocksidePalette.mix(color, .white, 0.28).setFill()
+                    NSRect(x: paceX, y: bar.minY, width: bar.minX + fillWidth - paceX, height: bar.height).fill()
                 }
             }
         }
@@ -528,23 +530,14 @@ private final class UsageMetersView: NSView {
         NSGraphicsContext.current?.cgContext.concatenate(
             CGAffineTransform(a: 1, b: 0, c: slant, d: 1, tx: -slant * bar.midY, ty: 0)
         )
-        // Style A: ten slanted thin ticks.
         let share = reading.share(at: now) ?? 0
-        let count = 10
-        let pitch = bar.width / CGFloat(count)
-        let tickWidth = max(1.2 * s, pitch - 2.0 * s)
-        let radius = roundsUsageBars ? 1 * s : 0
-        for i in 0..<count {
-            let tick = NSRect(x: bar.minX + CGFloat(i) * pitch + 0.5 * s, y: bar.minY,
-                              width: tickWidth, height: bar.height)
-            let path = NSBezierPath(roundedRect: tick, xRadius: radius, yRadius: radius)
-            palette.ghost(color).setFill()
-            path.fill()
-            let cov = min(1, max(0, share * Double(count) - Double(i)))
-            if cov > 0 {
-                color.withAlphaComponent(cov >= 1 ? 1 : CGFloat(max(0.35, cov))).setFill()
-                path.fill()
-            }
+        let pitch = bar.width / 10
+        for index in 0..<10 {
+            let block = NSRect(x: bar.minX + CGFloat(index) * pitch, y: bar.minY,
+                               width: pitch - 1.1 * s, height: bar.height)
+            let fraction = min(1, max(0, share * 10 - Double(index)))
+            CockpitDraw.fillBar(block, fraction: fraction, radius: roundsUsageBars ? s : 0,
+                                lit: color, ghost: palette.ghost(color))
         }
         if let pace = reading.pace(at: now) {
             let x = bar.minX + bar.width * pace

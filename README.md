@@ -16,6 +16,8 @@ It is a native macOS app. No menu bar icon, no Dock icon, no windows to manage.
 
 <img src="docs/usage.png" alt="AI usage meters" width="520">
 
+The full-size weekly bar has a notch every 10%. The line and arrow mark expected pace. Usage beyond the line appears brighter. Slanted mini-blocks show five-hour usage.
+
 - **Claude** 5-hour and weekly usage, each with a pace line showing whether you are ahead or behind, and a countdown to reset. Plans with no 5-hour limit show only the weekly meter.
 - **Codex** usage from an optional feed you point it at (see below). Without a feed that meter is simply not shown.
 - Hover for 0.3 seconds for details, such as "14% under pace".
