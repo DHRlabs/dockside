@@ -182,13 +182,14 @@ struct DockLocation: Equatable {
 
     var plateY: CGFloat { max(screenFrame.minY, frame.minY - 5) }
 
+    func snapped(_ coordinate: CGFloat) -> CGFloat {
+        (coordinate * backingScale).rounded() / backingScale
+    }
+
     func snapped(_ rect: CGRect) -> CGRect {
-        func pixel(_ coordinate: CGFloat) -> CGFloat {
-            (coordinate * backingScale).rounded() / backingScale
-        }
-        let x = pixel(rect.minX)
-        let y = pixel(rect.minY)
-        return CGRect(x: x, y: y, width: pixel(rect.maxX) - x, height: pixel(rect.maxY) - y)
+        let x = snapped(rect.minX)
+        let y = snapped(rect.minY)
+        return CGRect(x: x, y: y, width: snapped(rect.maxX) - x, height: snapped(rect.maxY) - y)
     }
 
     func hoverFrame(size: CGSize, x: CGFloat, above y: CGFloat) -> CGRect {

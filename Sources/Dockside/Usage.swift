@@ -40,6 +40,13 @@ struct UsageReading: Equatable {
         self.isWeekly = isWeekly
     }
 
+    /// An identified account with no duration has an empty placeholder.
+    var isFiveHour: Bool {
+        guard !isWeekly else { return false }
+        if let duration { return duration == 5 * 3600 }
+        return account == nil && label.hasSuffix(" 5h")
+    }
+
     func isCurrent(at now: Date = Date()) -> Bool {
         guard stateIsOK, let used, used.isFinite, let resetsAt, resetsAt > now,
               observedAt != nil else { return false }
@@ -74,6 +81,17 @@ struct UsageReading: Equatable {
         return "\(remainder)m"
     }
 
+    /// The reset countdown in its largest unit only: "3d", "2h", "47m".
+    func compactReset(at now: Date = Date()) -> String? {
+        guard isCurrent(at: now), let resetsAt else { return nil }
+        let remaining = resetsAt.timeIntervalSince(now)
+        guard remaining > 0 else { return nil }
+        let minutes = max(1, Int(remaining / 60))
+        if minutes >= 24 * 60 { return "\(minutes / (24 * 60))d" }
+        if minutes >= 60 { return "\(minutes / 60)h" }
+        return "\(minutes)m"
+    }
+
     func verdictLine(at now: Date = Date()) -> String? {
         guard isCurrent(at: now), let used, let pace = pace(at: now) else { return nil }
         let delta = Int(abs((used - pace * 100).rounded()))
@@ -82,9 +100,10 @@ struct UsageReading: Equatable {
         return "\(delta)% \(direction) pace"
     }
 
-    static func empty(_ label: String, provider: Provider, duration: TimeInterval? = nil) -> UsageReading {
+    static func empty(_ label: String, provider: Provider, duration: TimeInterval? = nil,
+                      account: String? = nil) -> UsageReading {
         UsageReading(label: label, provider: provider, duration: duration, used: nil,
-                     resetsAt: nil, observedAt: nil, stateIsOK: false)
+                     resetsAt: nil, observedAt: nil, stateIsOK: false, account: account)
     }
 }
 
@@ -103,7 +122,7 @@ final class UsagePoller {
     private var lastPublished: [UsageReading]?
 
     private static let emptyClaude = [
-        UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400)
+        UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400, account: UsageClient.claudeAccount)
     ]
 
     init(onReadings: @escaping ([UsageReading]) -> Void) {
@@ -258,18 +277,22 @@ private enum UsageClient {
             ClaudeDesktopUsageCache().read()
         }.value
         guard let cached = scan.reading else { return .unavailable }
+        return .readings(claudeReadings(from: cached.response, observedAt: cached.savedAt))
+    }
+
+    fileprivate static func claudeReadings(from response: ClaudeResponse, observedAt: Date) -> [UsageReading] {
         // Accounts without a five-hour limit (Max) send no five_hour window; show no 5h meter for them.
         var readings: [UsageReading] = []
-        if let fiveHour = cached.response.fiveHour {
+        if let fiveHour = response.fiveHour {
             readings.append(claudeReading(fiveHour, label: "Claude 5h",
-                                          duration: 5 * 3600, observedAt: cached.savedAt))
+                                          duration: 5 * 3600, observedAt: observedAt))
         }
-        readings.append(claudeReading(cached.response.sevenDay, label: "Claude",
-                                      duration: 7 * 86400, observedAt: cached.savedAt, isWeekly: true))
-        if let fable = fableReading(from: cached.response.limits, observedAt: cached.savedAt) {
+        readings.append(claudeReading(response.sevenDay, label: "Claude",
+                                      duration: 7 * 86400, observedAt: observedAt, isWeekly: true))
+        if let fable = fableReading(from: response.limits, observedAt: observedAt) {
             readings.append(fable)
         }
-        return .readings(readings)
+        return readings
     }
 
     /// The weekly limit scoped to Fable, when the payload carries one with a number and a date.
@@ -297,9 +320,13 @@ private enum UsageClient {
     }
 
     static func accountNames(from text: String?) -> [String] {
-        let names = (text ?? "").split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        var names: [String] = []
+        for entry in (text ?? "").split(separator: ",") {
+            let name = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty, !names.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                names.append(name)
+            }
+        }
         return names.isEmpty ? ["Codex"] : names
     }
 
@@ -430,6 +457,7 @@ private enum UsageClient {
 
     private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {
         let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
+        let accountID = "feed:\(name)"
         let provider: UsageReading.Provider
         switch (account?.name ?? name).lowercased() {
         case "codex": provider = .codex
@@ -437,7 +465,7 @@ private enum UsageClient {
         default: provider = .feed(colorHex: account?.color)
         }
         guard let account else {
-            return [UsageReading.empty(name, provider: provider)]
+            return [UsageReading.empty(name, provider: provider, account: accountID)]
         }
         let observedAt = UsageDate.parse(account.at)
         let windows = (account.windows ?? []).compactMap { window -> (FeedWindow, TimeInterval, Int)? in
@@ -461,13 +489,13 @@ private enum UsageClient {
                          duration: duration, used: window.used,
                          resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
                          stateIsOK: account.state == "ok", hoverOnly: order == 2,
-                         account: "feed:\(name)", isWeekly: order == 1)
+                         account: accountID, isWeekly: order == 1)
         }
         // A Fable window never takes the place of a reading the account would show
         // without it: with no five-hour and no weekly window the account keeps its
         // one empty meter, and the Fable row follows it in the hover card only.
         guard rows.contains(where: { !$0.hoverOnly }) else {
-            return [UsageReading.empty(name, provider: provider)] + rows
+            return [UsageReading.empty(name, provider: provider, account: accountID)] + rows
         }
         return rows
     }
@@ -476,7 +504,7 @@ private enum UsageClient {
         _ window: ClaudeWindow?, label: String, duration: TimeInterval, observedAt: Date,
         isWeekly: Bool = false
     ) -> UsageReading {
-        guard let window else { return .empty(label, provider: .claude, duration: duration) }
+        guard let window else { return .empty(label, provider: .claude, duration: duration, account: claudeAccount) }
         return UsageReading(label: label, provider: .claude, duration: duration,
                             used: window.utilization, resetsAt: UsageDate.parse(window.resetsAt),
                             observedAt: observedAt, stateIsOK: true,

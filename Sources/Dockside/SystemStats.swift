@@ -180,6 +180,21 @@ enum MemoryDrag: Int {
     }
 }
 
+/// What the RAM status pill announces. Compression shows even when kernel pressure says normal.
+enum MemoryStatus: Int {
+    case normal, compressed, tight, drag, high
+
+    var label: String {
+        switch self {
+        case .normal: "RAM"
+        case .compressed: "COMP"
+        case .tight: "TIGHT"
+        case .drag: "DRAG"
+        case .high: "HIGH"
+        }
+    }
+}
+
 struct MemoryGauge {
     static let wall = 0.72
     static let wallPercent = 85.0
@@ -190,6 +205,29 @@ struct MemoryGauge {
     var swap: UInt64 { reading?.swapUsedBytes ?? 0 }
     var activity: SwapActivity { SwapActivity(bytesPerSecond: reading?.swapWriteBytesPerSec) }
     var drag: MemoryDrag { MemoryDrag(reading) }
+    var showsHeadroom: Bool { (percent ?? Self.wallPercent) < Self.wallPercent && headroom != nil }
+    var showsOverflow: Bool {
+        guard let percent, percent >= Self.wallPercent else { return false }
+        return swap > 0 && (activity != .cold || drag != .normal)
+    }
+    var parkedSwap: UInt64? { swap > 0 && activity == .cold && !showsOverflow ? swap : nil }
+    var swapRate: Double? {
+        guard activity != .cold, (percent ?? 0) < Self.wallPercent || showsOverflow else { return nil }
+        return reading?.swapWriteBytesPerSec
+    }
+    var compressed: UInt64 { reading?.compressedBytes ?? 0 }
+    /// 20%+ of physical RAM is compressed.
+    var heavilyCompressed: Bool { physical > 0 && compressed >= physical / 5 }
+    /// 10%+ of physical RAM is compressed, enough to caption the size.
+    var showsCompressedSize: Bool { physical > 0 && compressed >= physical / 10 }
+    var status: MemoryStatus {
+        switch drag {
+        case .tight: .tight
+        case .drag: .drag
+        case .high: .high
+        case .normal: heavilyCompressed ? .compressed : .normal
+        }
+    }
 
     var physicalEnd: Double { Self.wall * min(1, (percent ?? 0) / Self.wallPercent) }
     var squeezeStart: Double {
@@ -204,8 +242,7 @@ struct MemoryGauge {
     var readout: String {
         guard let percent else { return "--" }
         if percent < Self.wallPercent { return headroom.map(Self.shortGB) ?? "--" }
-        guard let used = reading?.swapUsedBytes else { return "--" }
-        return used > 0 ? "+" + Self.shortGB(used) : "FULL"
+        return showsOverflow ? "+" + Self.shortGB(swap) : "FULL"
     }
 
     static func shortGB(_ bytes: UInt64) -> String {

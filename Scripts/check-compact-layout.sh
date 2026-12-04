@@ -19,38 +19,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct CompactLayoutCheck {
     @MainActor static func main() {
+        // Four accounts, seven readings: Claude and Work have a five-hour and a weekly window,
+        // Codex only a weekly one, Gemini both. The bubble groups them by account.
         let readings = [
             UsageReading.empty("Claude 5h", provider: .claude),
             UsageReading.empty("Claude", provider: .claude),
             UsageReading.empty("Work 5h", provider: .feed(colorHex: nil)),
-            UsageReading.empty("A very long Work account label", provider: .feed(colorHex: nil)),
+            UsageReading.empty("Work", provider: .feed(colorHex: nil)),
             UsageReading.empty("Codex", provider: .codex),
+            UsageReading.empty("Gemini 5h", provider: .gemini),
             UsageReading.empty("Gemini", provider: .gemini)
         ]
-        let height: CGFloat = 58
-        let widths = BubblePanel.meterWidths(height: height, readings: readings)
-        let normal = BubblePanel.normalMinimum(height: height, count: 6, meterWidth: widths.readableMinimum)
-        let fit = BubblePanel.meterLayout(height: height, available: normal, count: 6,
-                                        naturalMeterWidth: widths.natural, minimumMeterWidth: widths.readableMinimum)!
-        let fonts = BubblePanel.fittedMeterFonts(height: height, readings: readings, meterWidth: fit.meterWidth)
-        let longest = readings.map { ceil(textSize($0.label, font: fonts.name).width) }.max()!
-        assert(longest + ceil(textSize("100%", font: fonts.percent).width) + fonts.gap <= fit.meterWidth + 0.001)
-        assert(fit.width <= normal)
+        let groups = BubblePanel.groups(readings)
+        assert(groups.map(\.name) == ["Claude", "Work", "Codex", "Gemini"], "\(groups.map(\.name))")
+        assert(groups.map { $0.fiveHour != nil } == [true, true, false, true])
+        assert(groups.map { $0.weekly != nil } == [true, true, true, true])
+        assert(groups[2].weekly?.label == "Codex" && groups[2].fiveHour == nil)
+        // An account with only a five-hour reading keeps it in the five-hour slot.
+        let only = BubblePanel.groups([UsageReading.empty("Solo 5h", provider: .claude)])
+        assert(only.count == 1 && only[0].fiveHour != nil && only[0].weekly == nil && only[0].name == "Solo")
+        // Keys are the account when there is one, so a name that merely ends in " 5h" stays apart.
+        let keyed = BubblePanel.groups([
+            UsageReading(label: "Work", provider: .claude, duration: 7 * 86400, used: 1, resetsAt: nil,
+                         observedAt: nil, stateIsOK: false, account: "feed:Work", isWeekly: true),
+            UsageReading(label: "Work 5h", provider: .claude, duration: 7 * 86400, used: 1, resetsAt: nil,
+                         observedAt: nil, stateIsOK: false, account: "feed:Work 5h", isWeekly: true)
+        ])
+        assert(keyed.map(\.name) == ["Work", "Work 5h"])
+        assert(keyed.allSatisfy { $0.weekly != nil && $0.fiveHour == nil })
 
-        let compact = BubblePanel.compactMeterLayout(available: 250, count: 6)!
-        assert(compact.meterWidth == 34 && compact.gap == 6 && compact.width == 250)
-        assert(BubblePanel.compactMeterLayout(available: 249, count: 6) == nil)
-        for (count, cap) in [(1, 216), (2, 216), (3, 216), (4, 216), (5, 268), (6, 320), (7, 372)] {
-            let layout = BubblePanel.compactMeterLayout(available: 1000, count: count)!
-            assert(layout.width == CGFloat(cap))
-            if count >= 4 { assert(layout.meterWidth == 44) }
+        // Normal geometry, from the spec at 48, 50 and 58 points.
+        for (height, column, inset, gap, total): (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) in
+            [(48, 91, 12.5, 10.5, 420.5), (50, 92, 13, 11, 427), (58, 107, 15, 13, 497)] {
+            let layout = BubblePanel.normalLayout(height: height, count: 4)
+            assert(layout.columnWidth == column && layout.inset == inset && layout.gap == gap && layout.width == total,
+                   "\(height)pt: \(layout)")
+            let s = BubblePanel.scale(height)
+            let bar = (60 * s).rounded(), toPercent = (4 * s).rounded()
+            assert(layout.columnWidth - bar - toPercent >= 28, "\(height)pt percent column")
         }
+        let normal = BubblePanel.normalMinimum(height: 58, count: groups.count)
+        assert(normal == 497)
 
+        let compact = BubblePanel.compactMeterLayout(available: 194, count: 4)!
+        assert(BubblePanel.compactMinimum(count: 4) == 194)
+        assert(compact.meterWidth == 40 && compact.gap == 6 && compact.width == 194)
+        assert(BubblePanel.compactMeterLayout(available: 193, count: 4) == nil)
+        for (count, cap) in [(1, 216), (2, 216), (3, 216), (4, 224), (5, 278), (6, 332), (7, 386)] {
+            let layout = BubblePanel.compactMeterLayout(available: 1000, count: count)!
+            assert(layout.width == CGFloat(cap), "\(count): \(layout.width)")
+            if count >= 4 { assert(layout.meterWidth == 46) }
+        }
+        assert(BubblePanel.barsWidth(count: 4) == 58)
+
+        let height: CGFloat = 58
         func left(_ width: CGFloat, _ previous: DockStage? = nil) -> DockStage {
             BubblePanel.stage(available: width, previous: previous, height: height, readings: readings)
         }
         let leftStages: [(CGFloat, DockStage, DockStage)] = [
-            (normal, .normal, .compact), (250, .compact, .pinchedPlus), (118, .pinchedPlus, .pinched),
+            (normal, .normal, .compact), (194, .compact, .pinchedPlus), (103, .pinchedPlus, .pinched),
             (48, .pinched, .micro), (28, .micro, .hidden)
         ]
         for (minimum, wider, narrower) in leftStages {
@@ -59,12 +86,62 @@ struct CompactLayoutCheck {
             assert(left(minimum + 5.99, narrower) == narrower)
             assert(left(minimum + 6, narrower) == wider)
         }
+        // Never above the Dock: whatever the room, the chosen stage's own minimum fits it.
+        for width in stride(from: CGFloat(0), through: 700, by: 1) {
+            let stage = left(width)
+            let needed: CGFloat
+            switch stage {
+            case .normal: needed = normal
+            case .compact: needed = 194
+            case .pinchedPlus: needed = 103
+            case .pinched: needed = 48
+            case .micro: needed = 28
+            default: needed = 0
+            }
+            assert(needed <= width, "\(stage) needs \(needed) in \(width)")
+        }
 
         let desktop = DockButton(provider: "com.example", providerSession: UUID().uuidString,
                                  buttonID: "com.example.desktop", presentation: .desktopStrip,
                                  label: "Show Desktop", tooltip: "", enabled: true, toggled: false,
                                  symbol: nil, registrationOrder: 0)
         _ = NSApplication.shared
+        // At 2x, 50.26pt becomes 50.5pt. A 427pt gap must choose compact, while a
+        // 431pt gap must draw the full normal layout at exactly its measured size.
+        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(427, .compact, 224), (431, .normal, 431)] {
+            let dock = DockLocation(frame: NSRect(x: available + 12, y: 4, width: 400, height: 50.26),
+                                    orientation: .bottom, screenFrame: NSRect(x: 0, y: 0, width: 1200, height: 800),
+                                    backingScale: 2)
+            let placement = BubblePanel.placement(at: dock, previous: nil, readings: readings)
+            let view = UsageMetersView(frame: NSRect(origin: .zero, size: placement.frame.size))
+            view.readings = readings
+            view.stage = placement.stage
+            assert(hasInk(view, view.bounds), "Fractional Dock height blanked the four-account bubble")
+            assert(view.stage == stage && view.bounds.size == NSSize(width: width, height: 50.5),
+                   "\(available)pt: expected \(stage) at \(width)×50.5, got \(view.stage) at \(view.bounds.size)")
+            let drawingWidth = stage == .normal
+                ? BubblePanel.normalMinimum(height: view.bounds.height, count: groups.count)
+                : BubblePanel.compactMeterLayout(available: view.bounds.width, count: groups.count)!.width
+            assert(drawingWidth == placement.frame.width && view.bounds.height == placement.frame.height)
+        }
+        do {
+            let now = Date()
+            let view = UsageMetersView(frame: NSRect(x: 0, y: 0, width: 103, height: 50))
+            view.readings = readings
+            view.readings[0] = UsageReading(label: "Claude 5h", provider: .claude, duration: 5 * 3600,
+                                            used: 100, resetsAt: now.addingTimeInterval(3600),
+                                            observedAt: now, stateIsOK: true)
+            view.now = now
+            view.stage = .pinchedPlus
+            view.theme = .ticks
+            view.appearance = NSAppearance(named: .darkAqua)
+            let region = NSRect(x: 5, y: 25, width: 38, height: 17)
+            let expected = HeroTextCheckView(frame: view.bounds)
+            assert(ceil(textSize("100%", font: expected.font).width) <= region.width)
+            let glyphs = pixels(of: expected, region: region, minimumAlpha: 0.04)
+            assert(!glyphs.isEmpty && pixels(of: view, region: region, minimumAlpha: 0.04) == glyphs,
+                   "Pinched+ hero did not draw the complete 100%")
+        }
         let statsView = SystemStatsView(frame: .zero)
         statsView.appearance = NSAppearance(named: .darkAqua)
         assert(DocksideTheme.allCases == [.material, .glass, .pixel, .ticks])
@@ -82,6 +159,10 @@ struct CompactLayoutCheck {
         }
         for theme in DocksideTheme.allCases {
             statsView.setTheme(theme)
+            // One proportional width in every theme: 4.62x normal, 3.96x compact.
+            assert(abs(statsView.width(for: 50, compact: false) - 231) < 0.001)
+            assert(abs(statsView.width(for: 58, compact: false) - 267.96) < 0.001)
+            assert(abs(statsView.width(for: 50, compact: true) - 198) < 0.001)
             for (height, pinchedPlus): (CGFloat, CGFloat) in [(58, 120), (48, 110)] {
                 let normal = statsView.width(for: height, compact: false)
                 let compact = statsView.width(for: height, compact: true)
@@ -135,6 +216,103 @@ struct CompactLayoutCheck {
                 assert(containsColor(palette.swap(.grinding), in: statsView), "\(theme) \(stage) lost active swap")
             }
         }
+        // The cockpit, rendered: colors, no flat white, and three disjoint bands per cell.
+        for theme in DocksideTheme.allCases {
+            for dark in [true, false] {
+                let palette = DocksidePalette(dark: dark)
+                let view = SystemStatsView(frame: .zero)
+                view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                view.setTheme(theme)
+                view.setTemperatureUnit(.fahrenheit)
+                view.frame = NSRect(x: 0, y: 0, width: view.width(for: 50, compact: false), height: 50)
+                view.setStage(.normal, location: nil)
+                let gib: UInt64 = 1 << 30
+                view.update(SystemStatsReading(cpuPercent: 42, gpuPercent: 63, memoryPercent: 78,
+                                               temperatureCelsius: 52, swapUsedBytes: 14 * gib,
+                                               physicalMemoryBytes: 40 * gib, memoryUsedBytes: 31 * gib,
+                                               compressedBytes: UInt64(11.7 * Double(gib)),
+                                               swapWriteBytesPerSec: 0, memoryPressureLevel: .normal))
+                let name = "\(theme) \(dark ? "dark" : "light")"
+                let width = view.bounds.width
+                let cpu = NSRect(x: 0, y: 0, width: width * 0.208, height: 50)
+                let gpu = NSRect(x: width * 0.208, y: 0, width: width * 0.208, height: 50)
+                let ram = NSRect(x: width * 0.416, y: 0, width: width * 0.359, height: 50)
+                let temp = NSRect(x: width * 0.775, y: 0, width: width * 0.225, height: 50)
+                assert(abs(cpu.width - 48) < 0.2 && abs(ram.width - 83) < 0.2 && abs(temp.width - 52) < 0.2)
+                assert(containsColor(palette.cpu, in: view, region: cpu), "\(name) lost CPU cyan-teal")
+                assert(containsColor(palette.gpu, in: view, region: gpu), "\(name) lost GPU cobalt")
+                assert(containsColor(palette.ramPhysical, in: view, region: ram), "\(name) lost RAM coral")
+                assert(containsColor(palette.ramCompressed, in: view, region: ram), "\(name) lost compressed violet")
+                assert(containsColor(palette.swap(.cold), in: view, region: ram), "\(name) lost parked indigo swap")
+                assert(containsColor(palette.thermal(52), in: view, region: temp), "\(name) lost the 52C thermal color")
+                // Lit temperature pixels are never white or gray: the bar is always colored.
+                for pixel in pixels(of: view, region: NSRect(x: temp.minX, y: 19.5, width: temp.width, height: 8)) {
+                    let spread = max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent)
+                        - min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent)
+                    assert(spread > 0.12, "\(name) TEMP bar drew a neutral pixel")
+                }
+                // Disjoint bands: nothing is drawn in the gaps between readout, instrument and label.
+                for cell in [cpu, gpu] {
+                    assert(!hasInk(view, NSRect(x: cell.minX + 1.5, y: 16.7, width: cell.width - 3, height: 0.6)),
+                           "\(name) ink between the arch and its label")
+                }
+                assert(!hasInk(view, NSRect(x: temp.minX + 1.5, y: 17.2, width: temp.width - 3, height: 2)),
+                       "\(name) ink between the TEMP bar and label")
+                assert(!hasInk(view, NSRect(x: temp.minX + 1.5, y: 27.8, width: temp.width - 3, height: 1.4)),
+                       "\(name) ink between the TEMP readout and bar")
+                assert(hasInk(view, NSRect(x: temp.minX, y: 6.5, width: temp.width, height: 10)), "\(name) TEMP label missing")
+                assert(hasInk(view, NSRect(x: temp.minX, y: 29.5, width: temp.width, height: 14.5)), "\(name) TEMP readout missing")
+                assert(hasInk(view, NSRect(x: ram.minX, y: 6.5, width: ram.width, height: 10)), "\(name) RAM pill missing")
+                assert((view.accessibilityValue() as? String)?.contains("COMP · 11.7G comp") == true)
+            }
+        }
+        // All four rail sizes reach 96% at 97C and retain the colored track without a sensor.
+        do {
+            let view = SystemStatsView(frame: .zero)
+            view.appearance = NSAppearance(named: .darkAqua)
+            let palette = DocksidePalette(dark: true)
+            for stage in [DockStage.normal, .compact, .pinched, .micro] {
+                let width: CGFloat = switch stage {
+                case .pinched: 58
+                case .micro: 24
+                default: view.width(for: 50, compact: stage == .compact)
+                }
+                view.frame = NSRect(x: 0, y: 0, width: width, height: 50)
+                view.setStage(stage, location: nil)
+                let vertical = stage == .pinched
+                let rail: NSRect = switch stage {
+                case .pinched: NSRect(x: width * 0.875 - 1.5, y: 8, width: 3, height: 24)
+                case .micro: NSRect(x: 6, y: 13.5, width: 12, height: 2)
+                default: NSRect(x: width * 0.775 + 4, y: 21.5, width: width * 0.225 - 8, height: 4)
+                }
+                func sample(_ fraction: CGFloat) -> NSRect {
+                    let x = vertical ? rail.midX : rail.minX + rail.width * fraction
+                    let y = vertical ? rail.minY + rail.height * fraction : rail.midY
+                    return NSRect(x: x - 0.1, y: y - 0.1, width: 0.2, height: 0.2)
+                }
+                view.update(SystemStatsReading(temperatureCelsius: 97))
+                assert(containsColor(palette.thermal(97), in: view, region: sample(0.91)), "\(stage) TEMP underfilled at 97C")
+                assert(!containsColor(palette.thermal(97), in: view, region: sample(0.99)),
+                       "\(stage) TEMP reached full scale at 97C")
+                view.update(SystemStatsReading())
+                let ghost = palette.ghost(palette.thermal(62.5))
+                assert(containsColor(ghost, in: view, region: sample(0.5), minimumAlpha: 0.12),
+                       "\(stage) TEMP lost its thermal ghost track without a sensor")
+            }
+        }
+        // The wall divider is a primary-colored line across the bay, above and below its pipeline.
+        do {
+            let view = SystemStatsView(frame: NSRect(x: 0, y: 0, width: 231, height: 50))
+            view.appearance = NSAppearance(named: .darkAqua)
+            view.setTheme(.ticks)
+            view.setStage(.normal, location: nil)
+            view.update(SystemStatsReading(memoryPercent: 40, physicalMemoryBytes: 40 << 30,
+                                           memoryUsedBytes: 16 << 30, swapWriteBytesPerSec: 0))
+            let wallX = 231 * 0.416 + (231 * 0.359 - 8) * MemoryGauge.wall + 4
+            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 17.6, width: 1.4, height: 1.5)), "wall misses its lower overhang")
+            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 27.9, width: 1.4, height: 1.5)), "wall misses its upper overhang")
+        }
+
         statsView.setTemperatureUnit(.fahrenheit)
         assert((statsView.accessibilityValue() as? String)?.contains("125 degrees Fahrenheit") == true)
         statsView.setTemperatureUnit(.celsius)
@@ -187,10 +365,10 @@ struct CompactLayoutCheck {
             assert(StripLayout.side(location: low, gap: 8, buttons: [desktop]).buttons.isEmpty)
             assert(StripLayout.side(location: high, gap: 8, buttons: [desktop]).buttons == [desktop])
         }
-        print("Dock ladders with and without desktop, six readable meters, hysteresis, backing pixels, hover clamping, glass corners, RAM colors and captions, retained stats and text alignment passed")
+        print("Dock ladders with and without desktop, four grouped accounts at 48/50/58pt, compact and pinched cells, never above the Dock, hysteresis, backing pixels, hover clamping, glass corners, cockpit colors and disjoint bands, RAM colors and captions, retained stats and text alignment passed")
     }
 
-    @MainActor private static func containsColor(_ expected: NSColor, in view: NSView) -> Bool {
+    @MainActor private static func render(_ view: NSView) -> NSBitmapImageRep {
         let size = view.bounds.size
         let scale = 3
         let width = Int(size.width.rounded(.up))
@@ -201,17 +379,49 @@ struct CompactLayoutCheck {
         image.size = NSSize(width: width, height: height)
         let context = NSGraphicsContext(bitmapImageRep: image)!
         view.displayIgnoringOpacity(view.bounds, in: context)
-        let target = expected.usingColorSpace(.sRGB)!
-        for y in 0..<image.pixelsHigh {
-            for x in 0..<image.pixelsWide {
+        return image
+    }
+
+    /// Pixels of a rendered view inside a rect given in view points, y up.
+    @MainActor private static func pixels(of view: NSView, region: NSRect? = nil, minimumAlpha: CGFloat = 0.9) -> [NSColor] {
+        let image = render(view)
+        let scale = CGFloat(image.pixelsWide) / image.size.width
+        let rect = region ?? view.bounds
+        let x0 = max(0, Int((rect.minX * scale).rounded(.down))), x1 = min(image.pixelsWide, Int((rect.maxX * scale).rounded(.up)))
+        let top = image.size.height
+        let y0 = max(0, Int(((top - rect.maxY) * scale).rounded(.down))), y1 = min(image.pixelsHigh, Int(((top - rect.minY) * scale).rounded(.up)))
+        var result: [NSColor] = []
+        for y in y0..<max(y0, y1) {
+            for x in x0..<max(x0, x1) {
                 guard let pixel = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-                      pixel.alphaComponent > 0.9 else { continue }
-                if abs(pixel.redComponent - target.redComponent) < 0.025
-                    && abs(pixel.greenComponent - target.greenComponent) < 0.025
-                    && abs(pixel.blueComponent - target.blueComponent) < 0.025 { return true }
+                      pixel.alphaComponent >= minimumAlpha else { continue }
+                result.append(pixel)
             }
         }
-        return false
+        return result
+    }
+
+    @MainActor private static func hasInk(_ view: NSView, _ region: NSRect) -> Bool {
+        !pixels(of: view, region: region, minimumAlpha: 0.04).isEmpty
+    }
+
+    @MainActor private static func containsColor(_ expected: NSColor, in view: NSView, region: NSRect? = nil,
+                                                 minimumAlpha: CGFloat = 0.9) -> Bool {
+        let target = expected.usingColorSpace(.sRGB)!
+        return pixels(of: view, region: region, minimumAlpha: minimumAlpha).contains { pixel in
+            abs(pixel.redComponent - target.redComponent) < 0.025
+                && abs(pixel.greenComponent - target.greenComponent) < 0.025
+                && abs(pixel.blueComponent - target.blueComponent) < 0.025
+        }
+    }
+}
+
+private final class HeroTextCheckView: NSView {
+    let font = fittedMeterFont("100%", width: 38, size: 14, weight: .bold)
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawText("100%", in: NSRect(x: 0, y: 25, width: 48, height: 17), font: font,
+                 color: DocksidePalette(dark: true).fiveHour(.claude), alignment: .center)
     }
 }
 

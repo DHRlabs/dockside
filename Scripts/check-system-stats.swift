@@ -58,15 +58,30 @@ struct SystemStatsCheck {
                                          compressedBytes: 9 * (1 << 30), swapReadBytesPerSec: 499_999,
                                          decompressionBytesPerSec: 19_999_999, memoryPressureLevel: .normal)
         var gauge = MemoryGauge(reading: reading)
-        assert(gauge.readout == "10G" && gauge.activity == .cold && gauge.drag == .normal)
+        assert(gauge.readout == "10G" && gauge.showsHeadroom && gauge.parkedSwap == reading.swapUsedBytes)
+        assert(gauge.activity == .cold && gauge.drag == .normal)
         assert(abs(gauge.swapEnd - 0.86) < 0.0001 && abs(gauge.squeezeStart - 0.72 * 75 / 85 * 0.7) < 0.0001)
         reading.memoryPercent = 85
+        reading.swapUsedBytes = 14 * (1 << 30)
+        gauge = MemoryGauge(reading: reading)
+        assert(gauge.physicalEnd == 0.72 && gauge.readout == "FULL" && gauge.drag == .normal)
+        assert(!gauge.showsHeadroom && !gauge.showsOverflow && gauge.parkedSwap == 14 * (1 << 30) && gauge.swapRate == nil)
+        reading.swapWriteBytesPerSec = 18_000_000
+        gauge = MemoryGauge(reading: reading)
+        assert(gauge.readout == "+14G" && gauge.activity == .scratching && gauge.drag == .normal)
+        assert(gauge.showsOverflow && gauge.parkedSwap == nil && gauge.swapRate == 18_000_000)
+        reading.swapWriteBytesPerSec = 0
         reading.swapReadBytesPerSec = 500_000
         gauge = MemoryGauge(reading: reading)
-        assert(gauge.physicalEnd == 0.72 && gauge.readout == "+10G" && gauge.drag == .tight)
+        assert(gauge.readout == "+14G" && gauge.activity == .cold && gauge.drag == .tight)
+        assert(gauge.showsOverflow && gauge.parkedSwap == nil && gauge.swapRate == nil)
         reading.swapUsedBytes = 0
         reading.swapReadBytesPerSec = 5_000_000
         assert(MemoryGauge(reading: reading).readout == "FULL" && MemoryDrag(reading) == .drag)
+        reading.swapWriteBytesPerSec = 18_000_000
+        assert(MemoryGauge(reading: reading).swapRate == nil)
+        reading.memoryPercent = 84
+        assert(MemoryGauge(reading: reading).swapRate == 18_000_000)
         reading.swapReadBytesPerSec = 30_000_001
         assert(MemoryDrag(reading) == .high)
         reading.swapReadBytesPerSec = nil
@@ -79,6 +94,36 @@ struct SystemStatsCheck {
         assert(MemoryDrag(reading) == .tight)
         assert([1, 2, 4, 0].map(MemoryPressureLevel.init(kernelValue:)) == [.normal, .warning, .critical, .unknown])
 
+        // COMP: heavy compression announces itself even when kernel pressure says normal, and
+        // every real pressure tier still outranks it.
+        let physical = UInt64(40 * gibibyte)
+        var comp = SystemStatsReading(memoryPercent: 78, swapUsedBytes: 0, physicalMemoryBytes: physical,
+                                      memoryUsedBytes: 31 * (1 << 30), compressedBytes: UInt64(11.7 * gibibyte),
+                                      memoryPressureLevel: .normal)
+        var status = MemoryGauge(reading: comp)
+        assert(status.drag == .normal && status.status == .compressed && status.status.label == "COMP")
+        assert(status.heavilyCompressed && status.showsCompressedSize)
+        comp.compressedBytes = physical / 5 - 1
+        status = MemoryGauge(reading: comp)
+        assert(status.status == .normal && !status.heavilyCompressed && status.showsCompressedSize)
+        comp.compressedBytes = physical / 5
+        assert(MemoryGauge(reading: comp).status == .compressed)
+        comp.compressedBytes = physical / 10 - 1
+        status = MemoryGauge(reading: comp)
+        assert(status.status == .normal && !status.showsCompressedSize)
+        comp.compressedBytes = physical / 5
+        for (level, expected, label) in [(MemoryPressureLevel.warning, MemoryStatus.drag, "DRAG"),
+                                         (.critical, .high, "HIGH")] {
+            comp.memoryPressureLevel = level
+            assert(MemoryGauge(reading: comp).status == expected && expected.label == label)
+        }
+        comp.memoryPressureLevel = .normal
+        comp.decompressionBytesPerSec = 20_000_000
+        assert(MemoryGauge(reading: comp).status == .tight && MemoryStatus.tight.label == "TIGHT")
+        comp.decompressionBytesPerSec = nil
+        comp.compressedBytes = nil
+        assert(MemoryGauge(reading: comp).status == .normal && MemoryStatus.normal.label == "RAM")
+
         assert(SystemStatsTemperature.average([45, 55, 120, .infinity]) == 50)
         assert(SystemStatsTemperature.decode(type: "sp78", bytes: [52, 128]) == 52.5)
         assert(SystemStatsTemperature.decode(type: "sp78", bytes: [0xff, 0]) == nil)
@@ -90,7 +135,7 @@ struct SystemStatsCheck {
         assert(TemperatureUnit.fahrenheit.formatted(nil) == "--°F")
         assert(TemperatureUnit.system.resolved(for: Locale(identifier: "en_US")) == .fahrenheit)
         assert(TemperatureUnit.system.resolved(for: Locale(identifier: "en_GB")) == .celsius)
-        print("Deterministic VM, GPU, swap, RAM wall and rounding, pressure, stale-metric and temperature checks passed")
+        print("Deterministic VM, GPU, swap, RAM wall and rounding, pressure, COMP status, stale-metric and temperature checks passed")
     }
 
     @MainActor static func hardwareSmoke() async {

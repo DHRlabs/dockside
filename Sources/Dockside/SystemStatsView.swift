@@ -20,11 +20,11 @@ final class SystemStatsView: NSView {
     private var stage = DockStage.normal
     private var temperatureUnit = TemperatureUnit.system.resolved()
     private var location: DockLocation?
-    private var cometTimer: Timer?
+    private var animationTimer: Timer?
     private var engagementTimer: Timer?
-    private var lastCometFrame: TimeInterval?
-    private var overloads: [Metric: (pinnedSince: TimeInterval, phase: Double)] = [:]
-    private var swapPhase = 0.0
+    private var nextEngagementAt: TimeInterval?
+    private var pinnedSince: [Metric: TimeInterval] = [:]
+    private var swapStartedAt: TimeInterval?
     private var swapHistory: [(at: Date, rate: Double?)] = []
     private let hoverPanel = MeterHoverPanel()
     private var hoveredMeter: Metric?
@@ -36,14 +36,11 @@ final class SystemStatsView: NSView {
 
     private static let engageAfter = 15.0
     private static let fullHeatAfter = 180.0
-    private static let materialCellEdges: [CGFloat] = [0, 0.23, 0.46, 0.77, 1]
-    private static let materialInset: CGFloat = 5
-    private static let materialTextGap: CGFloat = 3
-    private static let temperatureGradient = NSGradient(colors: [.systemGreen, .systemYellow, .systemRed])
-    private static let heatGradient = [false, true].map { dark in
-        let palette = DocksidePalette(dark: dark)
-        return NSGradient(colors: [palette.primary, palette.swap(.trickle), palette.swap(.scratching), palette.swap(.grinding)])
-    }
+    /// CPU, GPU, RAM bay and TEMP, left to right, at the normal and compact stages.
+    private static let cellEdges: [CGFloat] = [0, 0.208, 0.416, 0.775, 1.0]
+    private static let archTicks = 20
+    private static let thermalTicks = 15
+    private static let thermalFloor = 25.0, thermalCeiling = 100.0
     private static let swapGradient = NSGradient(starting: NSColor.white.withAlphaComponent(0.75),
                                                   ending: NSColor.white.withAlphaComponent(0))
     private var memory: MemoryGauge { MemoryGauge(reading: reading) }
@@ -72,8 +69,7 @@ final class SystemStatsView: NSView {
     }
 
     func width(for height: CGFloat, compact: Bool) -> CGFloat {
-        if theme == .pixel { return height * (compact ? 4.30 : 5.19) }
-        return height * (compact ? 3.94 : 4.59)
+        height * (compact ? 3.96 : 4.62)
     }
 
     func update(_ reading: SystemStatsReading) {
@@ -81,12 +77,11 @@ final class SystemStatsView: NSView {
         let now = ProcessInfo.processInfo.systemUptime
         for metric in [Metric.cpu, .gpu] {
             if (value(metric) ?? 0) < 99.5 {
-                overloads[metric] = nil
-            } else if overloads[metric] == nil {
-                overloads[metric] = (now, 0)
+                pinnedSince[metric] = nil
+            } else if pinnedSince[metric] == nil {
+                pinnedSince[metric] = now
             }
         }
-        if memory.activity == .cold { swapPhase = 0 }
         if let last = swapHistory.last, reading.sampledAt < last.at { swapHistory.removeAll() }
         swapHistory.append((reading.sampledAt, reading.swapWriteBytesPerSec))
         swapHistory.removeAll { reading.sampledAt.timeIntervalSince($0.at) > 60 }
@@ -159,64 +154,76 @@ final class SystemStatsView: NSView {
     func refreshGlassAppearance() { hoverPanel.refreshGlassAppearance() }
 
     func visibilityChanged(reset: Bool = false) {
-        if reset {
-            overloads.removeAll()
-            swapPhase = 0
-        }
+        if reset { pinnedSince.removeAll() }
         let visible = availableForEffects && !reset
         if !visible { dismissHover() }
         let now = ProcessInfo.processInfo.systemUptime
         let allowsMotion = visible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let active = allowsMotion && (overloads.keys.contains { heat($0, now: now) != nil } || hasActiveSwap)
-        engagementTimer?.invalidate()
-        engagementTimer = nil
-        if allowsMotion, !active, let start = overloads.values.map(\.pinnedSince).min() {
-            let timer = Timer(timeInterval: max(0.01, start + Self.engageAfter - now), repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.visibilityChanged() }
-            }
-            engagementTimer = timer
-            RunLoop.main.add(timer, forMode: .common)
+        let deadlines = allowsMotion ? pinnedSince.values.map { $0 + Self.engageAfter } : []
+        scheduleEngagement(at: deadlines.filter { $0 > now }.min(), now: now)
+        if allowsMotion && hasActiveSwap {
+            if swapStartedAt == nil { swapStartedAt = now }
+        } else {
+            swapStartedAt = nil
         }
-        let interval = 1.0 / (theme == .pixel ? 10 : 30)
-        if active && cometTimer?.timeInterval != interval {
-            cometTimer?.invalidate()
-            lastCometFrame = nil
-            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.advanceComets() }
+        let active = swapStartedAt != nil || deadlines.contains { $0 <= now }
+        if active && animationTimer == nil {
+            let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshAnimation() }
             }
-            cometTimer = timer
+            animationTimer = timer
             RunLoop.main.add(timer, forMode: .common)
         } else if !active {
-            cometTimer?.invalidate()
-            cometTimer = nil
-            lastCometFrame = nil
+            animationTimer?.invalidate()
+            animationTimer = nil
         }
         needsDisplay = true
     }
 
-    private func heat(_ metric: Metric, now: TimeInterval) -> Double? {
-        guard let overload = overloads[metric], now - overload.pinnedSince >= Self.engageAfter else { return nil }
-        return min(1, (now - overload.pinnedSince - Self.engageAfter) / Self.fullHeatAfter)
+    private func scheduleEngagement(at deadline: TimeInterval?, now: TimeInterval) {
+        guard deadline != nextEngagementAt else { return }
+        engagementTimer?.invalidate()
+        engagementTimer = nil
+        nextEngagementAt = deadline
+        guard let deadline else { return }
+        let timer = Timer(timeInterval: deadline - now, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.engagementTimer = nil
+                self.nextEngagementAt = nil
+                self.visibilityChanged()
+            }
+        }
+        engagementTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func advanceComets() {
+    private func heat(_ metric: Metric, now: TimeInterval) -> Double? {
+        guard let start = pinnedSince[metric] else { return nil }
+        let elapsed = now - (start + Self.engageAfter)
+        return elapsed >= 0 ? min(1, elapsed / Self.fullHeatAfter) : nil
+    }
+
+    private func refreshAnimation() {
         guard availableForEffects, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             visibilityChanged()
             return
         }
+        if stage == .micro {
+            needsDisplay = true
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = lastCometFrame.map { min(0.1, now - $0) } ?? 0
-        lastCometFrame = now
-        for metric in overloads.keys {
-            guard let heat = heat(metric, now: now), let phase = overloads[metric]?.phase else { continue }
-            overloads[metric]?.phase = (phase + elapsed / (2 - heat * 1.3)).truncatingRemainder(dividingBy: 1)
-            if stage != .micro { setNeedsDisplay(cell(metric)) }
+        for metric in pinnedSince.keys where heat(metric, now: now) != nil {
+            setNeedsDisplay(cell(metric))
         }
-        if hasActiveSwap, let cycle = memory.activity.cycle {
-            swapPhase = (swapPhase + elapsed / cycle).truncatingRemainder(dividingBy: 1)
-            if stage != .micro { setNeedsDisplay(cell(.ram)) }
-        }
-        if stage == .micro { needsDisplay = true }
+        if swapStartedAt != nil { setNeedsDisplay(cell(.ram)) }
+    }
+
+    private func swapPhase(_ activity: SwapActivity) -> Double? {
+        guard let start = swapStartedAt, let cycle = activity.cycle else { return nil }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        return (elapsed / cycle).truncatingRemainder(dividingBy: 1)
     }
 
     private func value(_ metric: Metric) -> Double? {
@@ -229,7 +236,18 @@ final class SystemStatsView: NSView {
     }
 
     private func fraction(_ metric: Metric) -> Double {
-        min(1, max(0, (value(metric) ?? 0) / (metric == .temperature ? SystemStatsTemperature.fullScale : 100)))
+        min(1, max(0, (value(metric) ?? 0) / 100))
+    }
+
+    private var thermalFraction: Double {
+        guard let celsius = value(.temperature) else { return 0 }
+        return min(1, max(0, (celsius - Self.thermalFloor) / (Self.thermalCeiling - Self.thermalFloor)))
+    }
+
+    private func thermalGhost(_ index: Int, palette: DocksidePalette) -> NSColor {
+        let span = Self.thermalCeiling - Self.thermalFloor
+        let midpoint = (Double(index) + 0.5) / Double(Self.thermalTicks)
+        return palette.ghost(palette.thermal(Self.thermalFloor + span * midpoint))
     }
 
     private func valueText(_ metric: Metric) -> String {
@@ -240,19 +258,19 @@ final class SystemStatsView: NSView {
         }
     }
 
-    private func color(_ metric: Metric, palette: DocksidePalette, neutral: Bool) -> NSColor {
+    /// The live accent of a metric: CPU and GPU cross-fade toward amber, orange and red once
+    /// pinned, the temperature wears its thermal hue, and RAM its coral.
+    private func accent(_ metric: Metric, palette: DocksidePalette) -> NSColor {
         switch metric {
-        case .ram: return palette.primary
+        case .ram: return palette.ramPhysical
         case .temperature:
-            guard let celsius = value(metric), !neutral || celsius >= 65 else { return palette.primary }
-            return Self.temperatureGradient?.interpolatedColor(atLocation: celsius / SystemStatsTemperature.fullScale) ?? .systemGreen
+            guard let celsius = value(metric) else { return palette.tertiary }
+            return palette.thermal(celsius)
         case .cpu, .gpu:
-            if let heat = heat(metric, now: ProcessInfo.processInfo.systemUptime) {
-                return Self.heatGradient[palette.dark ? 1 : 0]?.interpolatedColor(atLocation: max(0.34, heat))
-                    ?? palette.swap(.trickle)
-            }
-            if neutral, (value(metric) ?? 0) >= 90 { return palette.swap(.trickle) }
-            return palette.primary
+            let base = metric == .cpu ? palette.cpu : palette.gpu
+            guard let heat = heat(metric, now: ProcessInfo.processInfo.systemUptime) else { return base }
+            return DocksidePalette.ramp([base, palette.swap(.trickle), palette.swap(.scratching), palette.swap(.grinding)],
+                                        at: max(0.2, heat))
         }
     }
 
@@ -269,9 +287,8 @@ final class SystemStatsView: NSView {
             let detail: String
             if memory.activity != .cold, let rate = reading?.swapWriteBytesPerSec {
                 detail = Self.rate(rate)
-            } else if memory.drag != .normal, memory.activity == .cold, memory.physical > 0,
-                      let compressed = reading?.compressedBytes, compressed >= memory.physical / 5 {
-                detail = String(format: "%.1fG comp", Double(compressed) / 1_073_741_824)
+            } else if memory.status != .normal, memory.activity == .cold, memory.heavilyCompressed {
+                detail = String(format: "%.1fG comp", Double(memory.compressed) / 1_073_741_824)
             } else if memory.swap > 0, reading?.swapWriteBytesPerSec != nil {
                 detail = MemoryGauge.shortGB(memory.swap) + " swap idle"
             } else if let headroom = memory.headroom {
@@ -279,13 +296,14 @@ final class SystemStatsView: NSView {
             } else {
                 detail = ""
             }
-            return memory.drag == .normal ? detail : [memory.drag.label, detail].filter { !$0.isEmpty }.joined(separator: " · ")
+            return memory.status == .normal ? detail
+                : [memory.status.label, detail].filter { !$0.isEmpty }.joined(separator: " · ")
         }
     }
 
     private func cell(_ metric: Metric) -> NSRect {
-        if theme == .material, stage == .normal {
-            let edges = Self.materialCellEdges
+        if stage.rawValue >= DockStage.compact.rawValue {
+            let edges = Self.cellEdges
             let index = metric.rawValue
             return NSRect(x: bounds.width * edges[index], y: 0,
                           width: bounds.width * (edges[index + 1] - edges[index]), height: bounds.height)
@@ -304,66 +322,390 @@ final class SystemStatsView: NSView {
             }
         } else if stage.rawValue < DockStage.compact.rawValue {
             drawVerticalMeters(palette)
-        } else if theme == .material {
-            let labelFont = stage == .normal ? fittedFont(
-                Metric.temperature.label, width: materialLabelWidth(cell(.cpu).width),
-                size: min(10, bounds.height * 0.19), weight: .regular
-            ) : nil
+        } else {
             for metric in Metric.allCases where needsToDraw(cell(metric)) {
-                drawMaterial(metric, palette: palette, sharedLabelFont: labelFont)
+                drawCockpit(metric, palette: palette)
+            }
+        }
+    }
+
+    // MARK: Cockpit cells
+
+    /// Three disjoint vertical bands per cell, scaled from the 50-point Dock:
+    /// readout 29.5-44, instrument 19.5-27.5 (wall 17.5-29.5), label 6.5-16.5.
+    private func drawCockpit(_ metric: Metric, palette: DocksidePalette) {
+        let cell = cell(metric)
+        let s = min(1.25, max(0.9, cell.height / 50))
+        switch metric {
+        case .cpu, .gpu: drawGauge(metric, in: cell, scale: s, palette: palette)
+        case .ram: drawMemoryBay(in: cell, scale: s, palette: palette)
+        case .temperature: drawThermometer(in: cell, scale: s, palette: palette)
+        }
+        if theme == .material, metric != .cpu {
+            palette.border.setFill()
+            NSRect(x: cell.minX, y: 10, width: 0.5, height: max(0, cell.height - 20)).fill()
+        }
+    }
+
+    private func drawLabel(_ text: String, in cell: NSRect, scale s: CGFloat, color: NSColor,
+                           alignment: NSTextAlignment, x: CGFloat? = nil, width: CGFloat? = nil) {
+        drawText(text, in: NSRect(x: x ?? cell.minX, y: 6.5 * s, width: width ?? cell.width, height: 10 * s),
+                 font: meterFont(8 * s, .semibold), color: color, alignment: alignment)
+    }
+
+    // CPU and GPU: a 20-tick, 180-degree arch (a rail in the material theme).
+    private func drawGauge(_ metric: Metric, in cell: NSRect, scale s: CGFloat, palette: DocksidePalette) {
+        let color = accent(metric, palette: palette)
+        let fraction = fraction(metric)
+        let known = value(metric) != nil
+        let label = metric.label
+        if theme == .material {
+            let x = cell.minX + 4, w = cell.width - 8
+            drawText(valueText(metric), in: NSRect(x: x, y: 29.5 * s, width: w, height: 14.5 * s),
+                     font: fittedMeterFont("100%", width: w, size: 12 * s, weight: .semibold),
+                     color: valueColor(metric, palette: palette), alignment: .center)
+            let rail = NSRect(x: x, y: 19.5 * s, width: w, height: 8 * s)
+            CockpitDraw.drawBar(in: rail, count: Self.archTicks, fraction: known ? fraction : 0, theme: .material,
+                                lit: color, ghost: palette.ghost(color), scale: s)
+            if let head = cometHead(metric), fraction > 0 {
+                let from = max(0, head - 0.22), to = min(fraction, head)
+                if to > from {
+                    Self.swapGradient?.draw(in: NSRect(x: rail.minX + rail.width * from, y: rail.midY - 1.5,
+                                                       width: rail.width * (to - from), height: 3), angle: 180)
+                }
             }
         } else {
-            for metric in Metric.allCases where needsToDraw(cell(metric)) { drawLegacy(metric, palette: palette) }
+            let center = CGPoint(x: cell.midX, y: 0.40 * cell.height)
+            let outer = min((cell.width - 6) / 2, 0.42 * cell.height)
+            let thickness = outer * (4.5 / 21)
+            drawArch(center: center, outer: outer, thickness: thickness, fraction: known ? fraction : 0,
+                     metric: metric, color: color, palette: palette)
+            // The value sits inside the inner chord, clear of the label below the arch's base.
+            let inner = outer - thickness
+            let dy = 29 * s - center.y
+            let chord = max(8, 2 * sqrt(max(0, inner * inner - dy * dy)) - 1)
+            drawText(valueText(metric), in: NSRect(x: cell.midX - chord / 2, y: 18.5 * s, width: chord, height: 12 * s),
+                     font: fittedMeterFont("100%", width: chord, size: 10 * s, weight: .semibold),
+                     color: valueColor(metric, palette: palette), alignment: .center)
+        }
+        drawLabel(label, in: cell, scale: s, color: palette.secondary, alignment: .center)
+    }
+
+    private func drawArch(center: CGPoint, outer: CGFloat, thickness: CGFloat, fraction: Double,
+                          metric: Metric, color: NSColor, palette: DocksidePalette) {
+        guard outer > 0 else { return }
+        let count = Self.archTicks
+        let ghost = palette.ghost(color)
+        let head = cometHead(metric)
+        func point(_ position: Double, radius: CGFloat) -> CGPoint {
+            let angle = .pi * (1 - position)
+            return CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
+        }
+        func lit(_ index: Int) -> NSColor {
+            let position = (Double(index) + 0.5) / Double(count)
+            var tint = color
+            // The leading lit tick is a luminous needle tip.
+            if CockpitDraw.litAlpha(index: index + 1, count: count, fraction: fraction) == 0 {
+                tint = DocksidePalette.mix(tint, .white, 0.35)
+            }
+            if let head, position <= head, head - position < 0.2 {
+                tint = DocksidePalette.mix(tint, .white, (1 - (head - position) / 0.2) * 0.8)
+            }
+            return tint
+        }
+        switch theme {
+        case .glass:
+            func arc(_ from: Double, _ to: Double, _ stroke: NSColor) {
+                guard to > from else { return }
+                let path = NSBezierPath()
+                path.appendArc(withCenter: center, radius: outer - thickness / 2,
+                               startAngle: 180 * (1 - from), endAngle: 180 * (1 - to), clockwise: true)
+                path.lineWidth = thickness * 0.9
+                path.lineCapStyle = .round
+                stroke.setStroke()
+                path.stroke()
+            }
+            arc(0, 1, ghost)
+            arc(0, fraction, color)
+            if let head {
+                for slice in 0..<6 {
+                    let start = max(0, head - Double(6 - slice) * 0.035)
+                    let end = min(fraction, head - Double(5 - slice) * 0.035)
+                    arc(start, end, DocksidePalette.mix(color, .white, Double(slice + 1) * 0.12))
+                }
+            }
+        case .pixel:
+            let size = max(1.2, outer * 0.085)
+            for index in 0..<count {
+                let position = (Double(index) + 0.5) / Double(count)
+                let alpha = CockpitDraw.litAlpha(index: index, count: count, fraction: fraction)
+                for row in 0..<2 {
+                    let radius = outer - size * (0.8 + 1.15 * CGFloat(row))
+                    let p = point(position, radius: radius)
+                    let dot = NSRect(x: p.x - size / 2, y: p.y - size / 2, width: size, height: size)
+                    ghost.setFill()
+                    dot.fill()
+                    if alpha > 0 {
+                        lit(index).withAlphaComponent(alpha).setFill()
+                        dot.fill()
+                    }
+                }
+            }
+        case .ticks, .material:
+            let width = max(1.2, outer * 0.085)
+            for index in 0..<count {
+                let position = (Double(index) + 0.5) / Double(count)
+                CockpitDraw.roundTick(from: point(position, radius: outer - thickness), to: point(position, radius: outer),
+                                      width: width, color: ghost)
+                let alpha = CockpitDraw.litAlpha(index: index, count: count, fraction: fraction)
+                if alpha > 0 {
+                    CockpitDraw.roundTick(from: point(position, radius: outer - thickness),
+                                          to: point(position, radius: outer),
+                                          width: width, color: lit(index).withAlphaComponent(alpha))
+                }
+            }
         }
     }
 
-    private func materialLabelWidth(_ cellWidth: CGFloat) -> CGFloat {
-        max(0, (cellWidth - 2 * Self.materialInset - Self.materialTextGap) * 0.46)
-    }
+    // RAM: hero, swap rate, pipeline with wall, status pill and compressed size.
+    private func drawMemoryBay(in cell: NSRect, scale s: CGFloat, palette: DocksidePalette) {
+        let m = memory
+        let x0 = cell.minX + 4, width = cell.width - 8
+        let writing = m.activity != .cold
 
-    private func drawMaterial(_ metric: Metric, palette: DocksidePalette, sharedLabelFont: NSFont?) {
-        let cell = cell(metric)
-        let compact = stage == .compact
-        let h = cell.height
-        let x = cell.minX + Self.materialInset
-        let w = cell.width - 2 * Self.materialInset
-        let label = metric == .ram && compact ? memory.drag.label : metric.label
-        let labelColor = metric == .ram ? (memory.drag == .normal ? palette.secondary : palette.drag(memory.drag)) : palette.secondary
-        let value = valueText(metric)
-        let reference = metric == .temperature ? "100" + temperatureUnit.suffix : (metric == .ram ? "+100G" : "100%")
-        let labelWidth = compact ? w : materialLabelWidth(cell.width)
-        let valueWidth = compact ? w : w - labelWidth - Self.materialTextGap
-        let valueFont = fittedFont(reference, width: valueWidth, size: min(12, h * 0.21))
-        let labelFont = sharedLabelFont ?? fittedFont(label, width: labelWidth, size: min(10, h * 0.19), weight: .regular)
-        let labelHeight = ceil(fontHeight(labelFont)) + 1
-        let valueHeight = ceil(fontHeight(valueFont)) + 1
-        let railHeight: CGFloat = 3
-        let railY, valueY, labelY: CGFloat
-        if compact {
-            let height = railHeight + 4 + valueHeight + 2 + labelHeight
-            railY = (h - height) / 2
-            valueY = railY + railHeight + 4
-            labelY = valueY + valueHeight + 2
+        // Top row: hero on the left, swap rate or parked swap over the swap ticks on the right.
+        let hero = m.readout
+        let heroColor: NSColor
+        if hero == "--" { heroColor = palette.tertiary }
+        else if m.showsHeadroom { heroColor = palette.primary }
+        else if m.showsOverflow { heroColor = writing ? palette.swap(m.activity) : palette.status(m.status) }
+        else { heroColor = palette.ramPhysical }
+        var right: (String, NSColor)?
+        if let rate = m.swapRate {
+            right = (Self.compactRate(rate), palette.swap(m.activity))
+        } else if let parked = m.parkedSwap {
+            right = (MemoryGauge.shortGB(parked), palette.swap(.cold))
+        }
+        let smallFont = meterFont(8 * s, .semibold)
+        let gap: CGFloat = 3
+        let rightWidth = right.map { ceil(textSize($0.0, font: smallFont).width) } ?? 0
+        let freeWidth = m.showsHeadroom ? ceil(textSize("free", font: smallFont).width) : 0
+        let reserved = (rightWidth > 0 ? rightWidth + gap : 0) + (freeWidth > 0 ? freeWidth + 2 : 0)
+        let heroFont = fittedMeterFont(hero, width: max(8, width - reserved), size: 12 * s, weight: .semibold)
+        let heroWidth = ceil(textSize(hero, font: heroFont).width)
+        let topY = 29.5 * s, topHeight = 14.5 * s
+        drawText(hero, in: NSRect(x: x0, y: topY, width: heroWidth + 1, height: topHeight),
+                 font: heroFont, color: heroColor)
+        let shift = heroFont.ascender - smallFont.ascender
+        if m.showsHeadroom {
+            drawText("free", in: NSRect(x: x0 + heroWidth + 2, y: topY - shift, width: freeWidth + 1, height: topHeight),
+                     font: smallFont, color: palette.primary)
+        }
+        if let right {
+            drawText(right.0, in: NSRect(x: x0 + width - rightWidth - 1, y: topY - shift, width: rightWidth + 1, height: topHeight),
+                     font: smallFont, color: right.1, alignment: .right)
+        }
+
+        // Middle: the pipeline and its wall.
+        let band = NSRect(x: x0, y: 19.5 * s, width: width, height: 8 * s)
+        drawPipeline(in: band, scale: s, memory: m, palette: palette)
+        let wallX = band.minX + band.width * MemoryGauge.wall
+        palette.primary.setFill()
+        NSRect(x: wallX - 0.75, y: 17.5 * s, width: 1.5, height: 12 * s).fill()
+
+        // Bottom: calm "RAM" or a status pill, and the compressed size when it fits.
+        var leftWidth: CGFloat
+        if m.status == .normal {
+            let label = Metric.ram.label
+            leftWidth = ceil(textSize(label, font: smallFont).width)
+            drawLabel(label, in: cell, scale: s, color: palette.secondary, alignment: .left, x: x0, width: leftWidth + 1)
         } else {
-            railY = h * 0.48 - railHeight / 2
-            valueY = h * 0.61
-            labelY = valueY + (valueHeight - labelHeight) / 2
+            let label = m.status.label
+            let color = palette.status(m.status)
+            leftWidth = ceil(textSize(label, font: smallFont).width) + 8
+            let pill = NSRect(x: x0, y: 6.5 * s + 0.5, width: leftWidth, height: 10 * s - 1)
+            color.withAlphaComponent(0.18).setFill()
+            NSBezierPath(roundedRect: pill, xRadius: 3, yRadius: 3).fill()
+            drawText(label, in: NSRect(x: pill.minX, y: 6.5 * s, width: pill.width, height: 10 * s),
+                     font: smallFont, color: color, alignment: .center)
         }
-        drawText(label, in: NSRect(x: x, y: labelY, width: labelWidth, height: labelHeight),
-                 font: labelFont, color: labelColor, alignment: compact ? .center : .left)
-        drawText(value, in: NSRect(x: x + w - valueWidth, y: valueY, width: valueWidth, height: valueHeight),
-                 font: valueFont, color: valueColor(metric, palette: palette), alignment: compact ? .center : .right)
-        drawRail(metric, in: NSRect(x: x, y: railY, width: w, height: railHeight), palette: palette)
-        if !compact {
-            let caption = caption(metric)
-            drawText(caption, in: NSRect(x: x, y: h * 0.15, width: w, height: 12),
-                     font: fittedFont(caption, width: w, size: min(9, h * 0.18), weight: .regular),
-                     color: palette.tertiary)
+        if m.showsCompressedSize {
+            let text = MemoryGauge.shortGB(m.compressed) + " cmp"
+            let font = meterFont(7.5 * s, .regular)
+            let textWidth = ceil(textSize(text, font: font).width)
+            if leftWidth + 4 + textWidth <= width {
+                drawText(text, in: NSRect(x: x0 + width - textWidth - 1, y: 6.5 * s, width: textWidth + 1, height: 10 * s),
+                         font: font, color: m.heavilyCompressed ? palette.ramCompressed : palette.secondary,
+                         alignment: .right)
+            }
         }
-        if metric != .cpu {
-            palette.border.setFill()
-            NSRect(x: cell.minX, y: 10, width: 0.5, height: max(0, h - 20)).fill()
+    }
+
+    /// 18 physical slots (0-85% of RAM) and 6 swap slots either side of the wall at 72% of the width.
+    private func drawPipeline(in band: NSRect, scale s: CGFloat, memory m: MemoryGauge, palette: DocksidePalette) {
+        let wall = MemoryGauge.wall
+        let physicalSlots = 18, swapSlots = 6
+        let physicalWidth = band.width * wall
+        let swapX = band.minX + physicalWidth
+        let physicalPitch = physicalWidth / CGFloat(physicalSlots)
+        let swapPitch = (band.width - physicalWidth) / CGFloat(swapSlots)
+        let endSlots = m.physicalEnd / wall * Double(physicalSlots)
+        let squeezeSlots = min(endSlots, m.squeezeStart / wall * Double(physicalSlots))
+        let swapLit = min(1, max(0, (m.swapEnd - wall) / (1 - wall))) * Double(swapSlots)
+        let coral = palette.ramPhysical, violet = palette.ramCompressed, indigo = palette.swap(.cold)
+        let tier = palette.swap(m.activity)
+        let phase = swapPhase(m.activity)
+        let animating = phase != nil && swapLit > 0
+        let position = phase ?? 0
+        let pulse = animating && m.activity == .grinding
+            ? CGFloat(0.82 + 0.18 * (0.5 + 0.5 * sin(2 * .pi * position))) : 1
+        let chaser = position * (swapLit + 1.5) - 0.75
+
+        func swapColor(_ index: Int) -> NSColor {
+            guard animating else { return tier }
+            let distance = abs(Double(index) + 0.5 - chaser)
+            return DocksidePalette.mix(tier, .white, max(0, 1 - distance / 1.3) * 0.75)
         }
+
+        switch theme {
+        case .ticks, .pixel:
+            func paint(_ slot: NSRect, color: NSColor, alpha: CGFloat, double: Bool) {
+                guard alpha > 0 else { return }
+                let paint = color.withAlphaComponent(color.alphaComponent * alpha)
+                if theme == .pixel {
+                    paint.setFill()
+                    if double {
+                        let half = max(0.4, (slot.width - 0.5) / 2)
+                        NSRect(x: slot.minX, y: slot.minY, width: half, height: slot.height).fill()
+                        NSRect(x: slot.maxX - half, y: slot.minY, width: half, height: slot.height).fill()
+                    } else {
+                        slot.fill()
+                    }
+                } else if double {
+                    let thin = max(0.8, 0.9 * s)
+                    for fractionX in [0.27, 0.73] {
+                        let x = slot.minX + slot.width * CGFloat(fractionX)
+                        CockpitDraw.roundTick(from: NSPoint(x: x, y: slot.minY), to: NSPoint(x: x, y: slot.maxY),
+                                              width: thin, color: paint)
+                    }
+                } else {
+                    let x = slot.midX
+                    CockpitDraw.roundTick(from: NSPoint(x: x, y: slot.minY), to: NSPoint(x: x, y: slot.maxY),
+                                          width: min(max(1, slot.width - 1.2), 1.7 * s), color: paint)
+                }
+            }
+            func slotRect(_ x: CGFloat, _ pitch: CGFloat) -> NSRect {
+                NSRect(x: x, y: band.minY, width: max(0.5, pitch - (theme == .pixel ? 0.8 : 0)), height: band.height)
+            }
+            for index in 0..<physicalSlots {
+                let slot = slotRect(band.minX + CGFloat(index) * physicalPitch, physicalPitch)
+                paint(slot, color: palette.ghost(coral), alpha: 1, double: false)
+                let app = min(1, max(0, min(Double(index + 1), squeezeSlots) - Double(index)))
+                let compressed = min(1, max(0, min(Double(index + 1), endSlots) - max(Double(index), squeezeSlots)))
+                let covered = app + compressed
+                guard covered > 0 else { continue }
+                let alpha = CGFloat(covered >= 1 ? 1 : max(0.35, covered))
+                paint(slot, color: compressed > app ? violet : coral, alpha: alpha, double: compressed > app)
+            }
+            for index in 0..<swapSlots {
+                let slot = slotRect(swapX + CGFloat(index) * swapPitch, swapPitch)
+                paint(slot, color: palette.ghost(indigo), alpha: 1, double: false)
+                let alpha = CockpitDraw.litAlpha(index: index, count: swapSlots, fraction: swapLit / Double(swapSlots))
+                paint(slot, color: m.activity == .cold ? indigo : swapColor(index), alpha: alpha * pulse, double: false)
+            }
+        case .glass, .material:
+            let thickness = theme == .glass ? 6 * s : 4
+            let rail = NSRect(x: band.minX, y: band.midY - thickness / 2, width: band.width, height: thickness)
+            let physicalRect = NSRect(x: rail.minX, y: rail.minY, width: physicalWidth - 1.5, height: rail.height)
+            let swapRect = NSRect(x: swapX + 1.5, y: rail.minY, width: rail.width - physicalWidth - 1.5, height: rail.height)
+            func zone(_ rect: NSRect, _ body: () -> Void) {
+                if theme == .glass { CockpitDraw.clipping(toCapsule: rect, body) } else { body() }
+            }
+            zone(physicalRect) {
+                palette.ghost(coral).setFill()
+                physicalRect.fill()
+                let squeezeX = physicalRect.minX + physicalRect.width * CGFloat(squeezeSlots / Double(physicalSlots))
+                let endX = physicalRect.minX + physicalRect.width * CGFloat(endSlots / Double(physicalSlots))
+                coral.setFill()
+                NSRect(x: physicalRect.minX, y: rail.minY, width: max(0, squeezeX - physicalRect.minX), height: rail.height).fill()
+                // Compressed RAM is hatched: a 1-point stripe every 2 points reads as squeezed.
+                violet.setFill()
+                var stripe = squeezeX
+                while stripe < endX {
+                    NSRect(x: stripe, y: rail.minY, width: min(1, endX - stripe), height: rail.height).fill()
+                    stripe += 2
+                }
+            }
+            zone(swapRect) {
+                palette.ghost(indigo).setFill()
+                swapRect.fill()
+                let fillEnd = swapRect.minX + swapRect.width * CGFloat(swapLit / Double(swapSlots))
+                (m.activity == .cold ? indigo : tier).withAlphaComponent(pulse).setFill()
+                NSRect(x: swapRect.minX, y: rail.minY, width: max(0, fillEnd - swapRect.minX), height: rail.height).fill()
+                if animating {
+                    let head = swapRect.minX + swapRect.width * CGFloat(max(0, min(swapLit, chaser + 0.75)) / Double(swapSlots))
+                    NSColor.white.withAlphaComponent(0.6).setFill()
+                    NSRect(x: max(swapRect.minX, head - 2), y: rail.minY, width: min(2, fillEnd - swapRect.minX), height: rail.height).fill()
+                }
+            }
+        }
+    }
+
+    // TEMP: readout, 15-tick thermal bar from 25 to 100 degrees C, label.
+    private func drawThermometer(in cell: NSRect, scale s: CGFloat, palette: DocksidePalette) {
+        let x0 = cell.minX + 4, width = cell.width - 8
+        let celsius = reading?.temperatureCelsius
+        let thermal = celsius.map { palette.thermal($0) }
+        let top = NSRect(x: x0, y: 29.5 * s, width: width, height: 14.5 * s)
+        if theme == .pixel {
+            drawPixelTemperature(in: top, palette: palette)
+        } else {
+            let reference = "100" + temperatureUnit.suffix
+            drawText(valueText(.temperature), in: top,
+                     font: fittedMeterFont(reference, width: width, size: 12 * s, weight: .semibold),
+                     color: valueColor(.temperature, palette: palette))
+        }
+
+        let band = NSRect(x: x0, y: 19.5 * s, width: width, height: 8 * s)
+        let count = Self.thermalTicks
+        let fraction = thermalFraction
+        let pitch = band.width / CGFloat(count)
+        switch theme {
+        case .ticks:
+            for index in 0..<count {
+                let x = band.minX + (CGFloat(index) + 0.5) * pitch
+                let tick = min(max(1, pitch - 0.9), 1.7 * s)
+                CockpitDraw.roundTick(from: NSPoint(x: x, y: band.minY), to: NSPoint(x: x, y: band.maxY),
+                                      width: tick, color: thermalGhost(index, palette: palette))
+                let alpha = CockpitDraw.litAlpha(index: index, count: count, fraction: fraction)
+                if alpha > 0, let thermal {
+                    CockpitDraw.roundTick(from: NSPoint(x: x, y: band.minY), to: NSPoint(x: x, y: band.maxY),
+                                          width: tick, color: thermal.withAlphaComponent(alpha))
+                }
+            }
+        case .pixel:
+            for index in 0..<count {
+                let rect = NSRect(x: band.minX + CGFloat(index) * pitch, y: band.minY,
+                                  width: max(0.5, pitch - 0.8), height: band.height)
+                thermalGhost(index, palette: palette).setFill()
+                rect.fill()
+                let alpha = CockpitDraw.litAlpha(index: index, count: count, fraction: fraction)
+                if alpha > 0, let thermal {
+                    thermal.withAlphaComponent(alpha).setFill()
+                    rect.fill()
+                }
+            }
+        case .glass, .material:
+            let thickness = theme == .glass ? 6 * s : 4
+            let rail = NSRect(x: band.minX, y: band.midY - thickness / 2, width: band.width, height: thickness)
+            if theme == .glass {
+                CockpitDraw.clipping(toCapsule: rail) { drawRail(.temperature, in: rail, palette: palette) }
+            } else {
+                drawRail(.temperature, in: rail, palette: palette)
+            }
+        }
+        drawLabel(Metric.temperature.label, in: cell, scale: s, color: palette.secondary, alignment: .left,
+                  x: x0, width: width)
     }
 
     private func drawVerticalMeters(_ palette: DocksidePalette) {
@@ -373,9 +715,9 @@ final class SystemStatsView: NSView {
             let fullLabels = stage == .pinchedPlus
             let label: String
             if metric == .temperature, fullLabels { label = temperatureUnit.suffix }
-            else if metric == .ram, fullLabels { label = memory.drag.label }
+            else if metric == .ram, fullLabels { label = memory.status.label }
             else { label = fullLabels ? metric.label : String(metric.label.prefix(1)) }
-            let labelColor = metric == .ram && memory.drag != .normal ? palette.drag(memory.drag) : palette.secondary
+            let labelColor = metric == .ram && memory.status != .normal ? palette.status(memory.status) : palette.secondary
             let labelSize = min(fullLabels ? 8 : 7, (cell.width - 1) / (CGFloat(label.count) * 0.63))
             drawText(label, in: NSRect(x: cell.minX, y: cell.maxY - 17, width: cell.width, height: 11),
                      font: meterFont(max(5, labelSize), .medium), color: labelColor, alignment: .center)
@@ -384,6 +726,7 @@ final class SystemStatsView: NSView {
         }
     }
 
+    /// The pinched and micro rails: the same cockpit colors as the full cells, in one line.
     private func drawRail(_ metric: Metric, in rect: NSRect, palette: DocksidePalette, vertical: Bool = false) {
         func segment(_ start: Double, _ end: Double, thickness: CGFloat) -> NSRect {
             if vertical {
@@ -394,8 +737,21 @@ final class SystemStatsView: NSView {
                           width: rect.width * (end - start), height: thickness)
         }
         let thickness = vertical ? rect.width : rect.height
-        palette.track.setFill()
-        segment(0, 1, thickness: 1).fill()
+        if metric == .temperature {
+            let count = Double(Self.thermalTicks)
+            for index in 0..<Self.thermalTicks {
+                thermalGhost(index, palette: palette).setFill()
+                segment(Double(index) / count, Double(index + 1) / count, thickness: thickness).fill()
+            }
+            if let celsius = value(.temperature) {
+                palette.thermal(celsius).setFill()
+                segment(0, thermalFraction, thickness: thickness).fill()
+            }
+            return
+        }
+        let color = accent(metric, palette: palette)
+        palette.ghost(color).setFill()
+        segment(0, 1, thickness: thickness).fill()
         if metric == .ram {
             drawMemory(palette: palette, span: vertical ? rect.height : rect.width) {
                 start, end, color, notch in
@@ -403,7 +759,7 @@ final class SystemStatsView: NSView {
                 segment(start, end, thickness: notch ? thickness + 3 : thickness).fill()
             }
         } else {
-            color(metric, palette: palette, neutral: true).setFill()
+            color.setFill()
             let end = fraction(metric)
             segment(0, end, thickness: thickness).fill()
             if let head = cometHead(metric), end > 0 {
@@ -416,18 +772,18 @@ final class SystemStatsView: NSView {
         }
     }
 
-    // The same normalized RAM zones are drawn on straight rails, vertical bars and legacy arches.
+    // The same normalized RAM zones, drawn on the pinched and micro rails.
     private func drawMemory(palette: DocksidePalette, span: CGFloat,
                             draw: (Double, Double, NSColor, Bool) -> Void) {
         let memory = self.memory
-        let base = palette.primary
-        if memory.squeezeStart > 0 { draw(0, memory.squeezeStart, base, false) }
+        let coral = palette.ramPhysical, violet = palette.ramCompressed
+        if memory.squeezeStart > 0 { draw(0, memory.squeezeStart, coral, false) }
         if memory.physicalEnd > memory.squeezeStart {
-            draw(memory.squeezeStart, memory.physicalEnd, base.withAlphaComponent(0.5), false)
+            draw(memory.squeezeStart, memory.physicalEnd, violet.withAlphaComponent(0.5), false)
             let step = max(0.025, 2.6 / max(1, span))
             var band = memory.physicalEnd
             while band > memory.squeezeStart {
-                draw(max(memory.squeezeStart, band - step * 0.42), band, base, false)
+                draw(max(memory.squeezeStart, band - step * 0.42), band, violet, false)
                 band -= step
             }
         }
@@ -435,8 +791,8 @@ final class SystemStatsView: NSView {
         if memory.swapEnd > wall {
             let scratch = palette.swap(memory.activity)
             draw(wall, memory.swapEnd, scratch, false)
-            if cometTimer != nil, memory.activity != .cold {
-                let head = wall + (memory.swapEnd - wall) * swapPhase
+            if let phase = swapPhase(memory.activity) {
+                let head = wall + (memory.swapEnd - wall) * phase
                 for slice in 0..<5 {
                     let from = max(wall, head - Double(5 - slice) * 0.012)
                     let to = min(memory.swapEnd, head - Double(4 - slice) * 0.012)
@@ -451,106 +807,11 @@ final class SystemStatsView: NSView {
     }
 
     private func cometHead(_ metric: Metric) -> Double? {
-        guard cometTimer != nil, heat(metric, now: ProcessInfo.processInfo.systemUptime) != nil,
-              let phase = overloads[metric]?.phase, phase < 0.7 else { return nil }
-        return phase / 0.7 * 1.22
-    }
-
-    private func drawLegacy(_ metric: Metric, palette: DocksidePalette) {
-        let cell = cell(metric)
-        let h = cell.height
-        let w = min(cell.width - 6, h * (stage == .compact ? 0.84 : 0.92))
-        let rect = NSRect(x: cell.midX - w / 2, y: 0, width: w, height: h)
-        if metric == .temperature {
-            if theme == .pixel {
-                drawPixelTemperature(in: NSRect(x: rect.minX, y: h * 0.32, width: w, height: h * 0.35), palette: palette)
-            } else {
-                let reference = "100" + temperatureUnit.suffix
-                drawText(valueText(metric), in: NSRect(x: rect.minX, y: h * 0.49, width: w, height: h * 0.25),
-                         font: fittedFont(reference, width: w, size: min(12, h * 0.22)),
-                         color: valueColor(metric, palette: palette), alignment: .center)
-            }
-            drawRail(metric, in: NSRect(x: rect.minX, y: h * 0.32 - 2, width: w, height: 3), palette: palette)
-        } else {
-            let line = h * 0.064
-            let center = CGPoint(x: cell.midX, y: h * 0.37)
-            let radius = min((w - line) / 2, h * 0.53)
-            drawArch(metric, center: center, radius: radius, line: line, palette: palette)
-            let textWidth = min(w - 2, radius * 1.35)
-            drawText(valueText(metric), in: NSRect(x: cell.midX - textWidth / 2, y: h * 0.34,
-                                                    width: textWidth, height: h * 0.25),
-                     font: fittedFont(metric == .ram ? "+100G" : "100%", width: textWidth, size: min(12, h * 0.21)),
-                     color: valueColor(metric, palette: palette), alignment: .center)
-        }
-        let label = metric == .ram ? memory.drag.label : metric.label
-        let labelColor = metric == .ram && memory.drag != .normal ? palette.drag(memory.drag) : palette.secondary
-        drawText(label, in: NSRect(x: rect.minX, y: h * 0.11, width: w, height: h * 0.22),
-                 font: meterFont(min(10, h * 0.17), .medium), color: labelColor, alignment: .center)
-    }
-
-    private func drawArch(_ metric: Metric, center: CGPoint, radius: CGFloat, line: CGFloat, palette: DocksidePalette) {
-        guard radius > 0 else { return }
-        func point(_ position: Double, radius: CGFloat) -> CGPoint {
-            let angle = .pi * (1 - position)
-            return CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
-        }
-        func arc(_ from: Double, _ to: Double, _ color: NSColor, _ notch: Bool = false) {
-            guard to > from else { return }
-            color.setStroke()
-            if notch {
-                let stroke = NSBezierPath()
-                stroke.move(to: point(MemoryGauge.wall, radius: radius - line))
-                stroke.line(to: point(MemoryGauge.wall, radius: radius + line))
-                stroke.lineWidth = 1
-                stroke.stroke()
-            } else if theme == .glass {
-                let path = NSBezierPath()
-                path.move(to: point(from, radius: radius))
-                path.appendArc(withCenter: center, radius: radius, startAngle: 180 * (1 - from),
-                               endAngle: 180 * (1 - to), clockwise: true)
-                path.lineWidth = line
-                path.stroke()
-            } else {
-                let count = theme == .ticks ? 15 : max(11, Int(.pi * radius / (line + 0.7)))
-                for index in 0..<count {
-                    let start = Double(index) / Double(count)
-                    let end = Double(index + 1) / Double(count)
-                    let overlap = min(to, end) - max(from, start)
-                    guard overlap > 0 else { continue }
-                    let pos = (start + end) / 2
-                    let opacity = CGFloat(min(1, overlap * Double(count)))
-                    if theme == .ticks {
-                        let tick = NSBezierPath()
-                        tick.move(to: point(pos, radius: radius - line * 0.55))
-                        tick.line(to: point(pos, radius: radius + line * 0.55))
-                        tick.lineWidth = line * 0.55
-                        tick.lineCapStyle = .round
-                        color.withAlphaComponent(opacity * color.alphaComponent).setStroke()
-                        tick.stroke()
-                    } else {
-                        color.withAlphaComponent(opacity * color.alphaComponent).setFill()
-                        for row in 0..<2 {
-                            let p = point(pos, radius: radius - CGFloat(row) * line)
-                            NSRect(x: p.x - line * 0.43, y: p.y - line * 0.43, width: line * 0.86, height: line * 0.86).fill()
-                        }
-                    }
-                }
-            }
-        }
-        arc(0, 1, palette.track)
-        if metric == .ram {
-            drawMemory(palette: palette, span: .pi * radius, draw: arc)
-        } else {
-            let fill = color(metric, palette: palette, neutral: false)
-            arc(0, fraction(metric), fill)
-            if let head = cometHead(metric) {
-                for slice in 0..<6 {
-                    let start = max(0, head - Double(6 - slice) * 0.035)
-                    let end = min(fraction(metric), head - Double(5 - slice) * 0.035)
-                    arc(start, end, fill.blended(withFraction: Double(slice + 1) * 0.12, of: .white) ?? fill)
-                }
-            }
-        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard animationTimer != nil, let start = pinnedSince[metric], let heat = heat(metric, now: now) else { return nil }
+        let elapsed = now - (start + Self.engageAfter)
+        let phase = (elapsed / (2 - heat * 1.3)).truncatingRemainder(dividingBy: 1)
+        return phase < 0.7 ? phase / 0.7 * 1.22 : nil
     }
 
     private func drawPixelTemperature(in rect: NSRect, palette: DocksidePalette) {
@@ -565,7 +826,7 @@ final class SystemStatsView: NSView {
         let gridHeight = dot * 9.1
         var x = rect.midX - (dot * units + suffixWidth + 2) / 2
         let y = rect.midY - gridHeight / 2
-        let color = celsius == nil ? palette.tertiary : color(.temperature, palette: palette, neutral: false)
+        let color = accent(.temperature, palette: palette)
         color.setFill()
         for character in digits {
             for (row, bits) in (Self.dotGlyphs[character] ?? []).enumerated() {
@@ -583,14 +844,6 @@ final class SystemStatsView: NSView {
 
     private func meterFont(_ size: CGFloat, _ weight: NSFont.Weight) -> NSFont {
         .monospacedDigitSystemFont(ofSize: size, weight: weight)
-    }
-
-    private func fittedFont(_ reference: String, width: CGFloat, size: CGFloat,
-                            weight: NSFont.Weight = .medium) -> NSFont {
-        let base = meterFont(size, weight)
-        let measured = ceil(textSize(reference, font: base).width)
-        if measured <= width { return base }
-        return meterFont(max(5, size * width / max(1, measured)), weight)
     }
 
     override func mouseEntered(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil)) }
@@ -633,7 +886,7 @@ final class SystemStatsView: NSView {
         let center = stage == .micro ? bounds.midX : cell(metric).midX
         let anchor = window.convertPoint(toScreen: convert(NSPoint(x: center, y: bounds.maxY), to: nil))
         let title: String
-        let badge: (String, MemoryDrag)?
+        let badge: (String, MemoryStatus)?
         let rows: [(String, String)]
         let chart: MeterHoverPanel.Chart?
         if stage == .micro {
@@ -641,13 +894,13 @@ final class SystemStatsView: NSView {
             badge = nil
             chart = nil
             rows = Metric.allCases.map { metric in
-                (metric == .ram ? memory.drag.label : metric.label, valueText(metric))
+                (metric == .ram ? memory.status.label : metric.label, valueText(metric))
             }
         } else {
             switch metric {
             case .ram:
                 title = "MEMORY"
-                badge = (memory.drag == .normal ? "NORMAL" : memory.drag.label, memory.drag)
+                badge = (memory.status == .normal ? "NORMAL" : memory.status.label, memory.status)
                 chart = .memory(memory, swapHistory)
                 rows = [
                     ("Physical used / total", "\(Self.bytes(reading?.memoryUsedBytes)) / \(Self.bytes(reading?.physicalMemoryBytes))"),
@@ -687,6 +940,12 @@ final class SystemStatsView: NSView {
     nonisolated private static func bytes(_ value: UInt64?) -> String {
         guard let value else { return "—" }
         return String(format: "%.1f GB", Double(value) / 1_073_741_824)
+    }
+
+    /// "18M/s" or "0.8M/s", short enough for the RAM bay's top row.
+    private static func compactRate(_ value: Double) -> String {
+        let rate = value / 1_000_000
+        return String(format: rate < 10 ? "%.1fM/s" : "%.0fM/s", rate)
     }
 
     private static func rate(_ value: Double?) -> String {
@@ -753,7 +1012,7 @@ private final class MeterHoverPanel: NSPanel {
     }
     func refreshGlassAppearance() { backdrop.refreshAppearance() }
 
-    func show(title: String, badge: (String, MemoryDrag)?, rows: [(String, String)], chart: Chart?,
+    func show(title: String, badge: (String, MemoryStatus)?, rows: [(String, String)], chart: Chart?,
               at point: CGPoint, location: DockLocation) {
         card.update(title: title, badge: badge, rows: rows, chart: chart)
         let width: CGFloat = chart == nil ? (title == "SYSTEM" ? 164 : 240) : 280
@@ -768,11 +1027,11 @@ private final class MeterHoverPanel: NSPanel {
 @MainActor
 private final class StatsHoverCard: NSView {
     private var title = ""
-    private var badge: (String, MemoryDrag)?
+    private var badge: (String, MemoryStatus)?
     private var rows: [(String, String)] = []
     private var chart: MeterHoverPanel.Chart?
 
-    func update(title: String, badge: (String, MemoryDrag)?, rows: [(String, String)],
+    func update(title: String, badge: (String, MemoryStatus)?, rows: [(String, String)],
                 chart: MeterHoverPanel.Chart?) {
         self.title = title
         self.badge = badge
@@ -791,7 +1050,7 @@ private final class StatsHoverCard: NSView {
         let headerFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         drawText(title, in: NSRect(x: 14, y: y, width: width, height: 15), font: headerFont, color: palette.primary)
         if let (label, tier) = badge {
-            let color = palette.drag(tier)
+            let color = palette.status(tier)
             let badgeWidth = ceil(textSize(label, font: headerFont).width) + 12
             let box = NSRect(x: bounds.maxX - 14 - badgeWidth, y: y - 1, width: badgeWidth, height: 17)
             color.withAlphaComponent(0.10).setFill()
@@ -801,9 +1060,7 @@ private final class StatsHoverCard: NSView {
         y -= 24
         if case .memory(let memory, let history) = chart {
             drawMemorySummary(memory, in: NSRect(x: 14, y: y + 6, width: width, height: 7), palette: palette)
-            drawText("App + Wired  ·  Compressed  ·  Free  │  Swap",
-                     in: NSRect(x: 14, y: y - 10, width: width, height: 13),
-                     font: .monospacedDigitSystemFont(ofSize: 9, weight: .regular), color: palette.secondary)
+            drawLegend(in: NSRect(x: 14, y: y - 10, width: width, height: 13), palette: palette)
             y -= 25
             drawText("SWAP-OUT · 60S", in: NSRect(x: 14, y: y - 1, width: width, height: 12),
                      font: .monospacedDigitSystemFont(ofSize: 9, weight: .medium), color: palette.secondary)
@@ -826,22 +1083,35 @@ private final class StatsHoverCard: NSView {
     }
 
     private func drawMemorySummary(_ memory: MemoryGauge, in rect: NSRect, palette: DocksidePalette) {
-        // Show physical used/free to scale across the physical segment on the detailed card.
+        // The same zones as the strip: physical RAM to the wall at 85%, swap beyond it.
         let wall = MemoryGauge.wall
-        let used = wall * (memory.percent ?? 0) / 100
-        let compressed = memory.physical > 0
-            ? min(used, wall * Double(memory.reading?.compressedBytes ?? 0) / Double(memory.physical)) : 0
+        let coral = palette.ramPhysical, violet = palette.ramCompressed
         func span(_ from: Double, _ to: Double, _ color: NSColor) {
+            guard to > from else { return }
             color.setFill()
             NSRect(x: rect.minX + rect.width * from, y: rect.minY,
                    width: rect.width * (to - from), height: rect.height).fill()
         }
-        span(0, 1, palette.track)
-        span(0, used - compressed, palette.primary.withAlphaComponent(0.85))
-        span(used - compressed, used, palette.primary.withAlphaComponent(0.50))
+        span(0, wall, palette.ghost(coral))
+        span(wall, 1, palette.ghost(palette.swap(.cold)))
+        span(0, memory.squeezeStart, coral)
+        span(memory.squeezeStart, memory.physicalEnd, violet)
         span(wall, memory.swapEnd, palette.swap(memory.activity))
         palette.primary.setFill()
-        NSRect(x: rect.minX + rect.width * wall - 0.5, y: rect.minY - 2, width: 1, height: rect.height + 4).fill()
+        NSRect(x: rect.minX + rect.width * wall - 0.75, y: rect.minY - 2, width: 1.5, height: rect.height + 4).fill()
+    }
+
+    /// The legend, each name in the color it paints.
+    private func drawLegend(in rect: NSRect, palette: DocksidePalette) {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+        var x = rect.minX
+        for (text, color) in [("App + Wired", palette.ramPhysical), ("Compressed", palette.ramCompressed),
+                              ("Free", palette.secondary), ("│", palette.secondary),
+                              ("Swap", palette.swap(.cold))] {
+            let width = ceil(textSize(text, font: font).width)
+            drawText(text, in: NSRect(x: x, y: rect.minY, width: width + 1, height: rect.height), font: font, color: color)
+            x += width + (text == "│" ? 6 : 8)
+        }
     }
 
     private func drawSparkline(_ history: [(at: Date, rate: Double?)], in rect: NSRect, palette: DocksidePalette) {

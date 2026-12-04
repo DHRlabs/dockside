@@ -70,27 +70,39 @@ private func hex(_ reading: UsageReading, dark: Bool = true) -> String {
                   Int((color.blueComponent * 255).rounded()))
 }
 
+private func hexOf(_ color: NSColor) -> String {
+    let color = color.usingColorSpace(.sRGB) ?? .black
+    return String(format: "#%02X%02X%02X",
+                  Int((color.redComponent * 255).rounded()),
+                  Int((color.greenComponent * 255).rounded()),
+                  Int((color.blueComponent * 255).rounded()))
+}
+
 @main
 struct FeedAccountsCheck {
     @MainActor
     static func main() {
         let all = accounts(sample)
+        let unique = UsageClient.accountNames(from: " Work, codex, WORK, CoDeX, work ")
+        assert(unique == ["Work", "codex"], "Expected one configured account per case-insensitive name")
+        let uniqueReadings = UsageClient.feedReadings(from: all, names: unique)
+        assert(Set(uniqueReadings.compactMap(\.account)) == ["feed:Work", "feed:codex"])
 
         // a. Setting unset or empty means Codex alone, exactly as before.
         for setting in [nil, "", "  "] as [String?] {
             let readings = UsageClient.feedReadings(from: all,
                                                     names: UsageClient.accountNames(from: setting))
             assert(describe(readings) == "Codex=61", describe(readings))
-            assert(hex(readings[0]) == "#3FBFB2", hex(readings[0]))
+            assert(hex(readings[0]) == "#38D1C2", hex(readings[0]))
         }
-        print("a. unset/empty -> Codex=61 teal #3FBFB2")
+        print("a. unset/empty -> Codex=61 teal #38D1C2")
 
         // b. Two accounts in order, with the feed color and no unconfigured accounts.
         let two = UsageClient.feedReadings(from: all,
                                            names: UsageClient.accountNames(from: "Work,Codex"))
         assert(describe(two) == "Work 5h=7 Work=3 Codex=61", describe(two))
         assert(hex(two[0]) == "#D9923F" && hex(two[1]) == "#D9923F", hex(two[0]))
-        assert(hex(two[2]) == "#3FBFB2", hex(two[2]))
+        assert(hex(two[2]) == "#38D1C2", hex(two[2]))
         assert(!two.contains { $0.label.hasPrefix("Claude") })
         print("b. Work,Codex -> \(describe(two)); colors \(hex(two[0])) \(hex(two[1])) \(hex(two[2])); no Claude")
 
@@ -130,7 +142,7 @@ struct FeedAccountsCheck {
         let oddCodex = UsageClient.feedReadings(from: accounts(oddOnUnconfigured),
                                                 names: UsageClient.accountNames(from: nil))
         assert(describe(oddCodex) == "Codex=61", describe(oddCodex))
-        assert(hex(oddCodex[0]) == "#3FBFB2", hex(oddCodex[0]))
+        assert(hex(oddCodex[0]) == "#38D1C2", hex(oddCodex[0]))
 
         let oddOnConfigured = """
         {"accounts":[
@@ -173,6 +185,74 @@ struct FeedAccountsCheck {
         assert(UsageClient.validatedFeedURL("http://:value@example.invalid/feed") == nil)
         assert(UsageClient.validatedFeedURL("file:///tmp/feed") == nil)
         print("Gemini and Antigravity colors, isolated malformed windows, bounded percentages and URL validation passed")
+
+        // Weekly rich color and five-hour luminous tint, dark and light.
+        func tint(_ provider: UsageReading.Provider, dark: Bool) -> String {
+            hexOf(DocksidePalette(dark: dark).fiveHour(provider))
+        }
+        func rich(_ provider: UsageReading.Provider, dark: Bool) -> String {
+            hexOf(DocksidePalette(dark: dark).provider(provider))
+        }
+        let providers: [(String, UsageReading.Provider, [String])] = [
+            ("Claude", .claude, ["#E07850", "#FFB89D", "#B04E2B", "#E2683A"]),
+            ("Codex", .codex, ["#38D1C2", "#8FFFF4", "#0E766E", "#129E92"]),
+            ("Gemini", .gemini, ["#CF52FF", "#E297FF", "#AA1FE0", "#C453F5"])
+        ]
+        for (name, provider, expected) in providers {
+            assert(rich(provider, dark: true) == expected[0] && tint(provider, dark: true) == expected[1], name)
+            assert(rich(provider, dark: false) == expected[2] && tint(provider, dark: false) == expected[3], name)
+        }
+        // A feed color: dark weekly is the feed's own color, the five-hour tint keeps its hue at
+        // 60% saturation and full brightness; light mode steps brightness down for contrast.
+        let work = UsageReading.Provider.feed(colorHex: "#CC812A")
+        assert(rich(work, dark: true) == "#CC812A", rich(work, dark: true))
+        let workTint = DocksidePalette(dark: true).fiveHour(work).usingColorSpace(.sRGB)!
+        assert(abs(workTint.redComponent * 255 - 0xFF) < 2 && abs(workTint.greenComponent * 255 - 0xC7) < 6
+               && abs(workTint.blueComponent * 255 - 0x84) < 8, tint(work, dark: true))
+        let light = DocksidePalette(dark: false)
+        let plate = light.plate
+        func contrast(_ color: NSColor) -> Double {
+            (DocksidePalette.luminance(plate) + 0.05) / (DocksidePalette.luminance(color) + 0.05)
+        }
+        let lightWeekly = DocksidePalette(dark: false).provider(work)
+        let lightTint = DocksidePalette(dark: false).fiveHour(work)
+        assert(contrast(lightWeekly) >= 3 && contrast(lightTint) >= 2.2 && contrast(lightTint) < contrast(lightWeekly))
+        let textProviders = providers.map { ($0.0, $0.1) } + [("Work", work),
+            ("White feed", .feed(colorHex: "#FFFFFF")), ("Yellow feed", .feed(colorHex: "#FFFF00")),
+            ("Neutral feed", .feed(colorHex: nil))]
+        for (name, provider) in textProviders {
+            for fiveHour in [true, false] {
+                let ratio = contrast(light.usageText(provider, fiveHour: fiveHour))
+                assert(ratio >= 4.5, "\(name) (5h: \(fiveHour)) text contrast is \(ratio):1")
+            }
+        }
+        assert(hexOf(DocksidePalette(dark: true).resetText) == "#8E8E93" && hexOf(DocksidePalette(dark: false).resetText) == "#6E6E73")
+        print("Provider weekly/5h colors: Claude, Codex, Gemini exact; Work dark \(tint(work, dark: true)), light \(hexOf(lightWeekly))/\(hexOf(lightTint))")
+
+        // Cockpit colors, ghosts and the thermal ramp with no white gate.
+        for (dark, cpu, gpu, ram, comp, cold) in [(true, "#2EDBD0", "#4BA3FF", "#F28C52", "#B79CFF", "#7482C9"),
+                                                  (false, "#0E8A82", "#1B6AD6", "#C25A1E", "#6D4FE0", "#5661A8")] {
+            let palette = DocksidePalette(dark: dark)
+            assert(hexOf(palette.cpu) == cpu && hexOf(palette.gpu) == gpu && hexOf(palette.ramPhysical) == ram)
+            assert(hexOf(palette.ramCompressed) == comp && hexOf(palette.swap(.cold)) == cold)
+            assert(abs(palette.ghost(palette.cpu).alphaComponent - (dark ? 0.22 : 0.25)) < 0.0001)
+        }
+        let thermal: [(Double, String, String)] = [(35, "#3FE0C5", "#0E9C86"), (50, "#34D67B", "#169C54"),
+                                                    (68, "#FFCC33", "#B77400"), (82, "#FF8A1F", "#D2600A"),
+                                                    (95, "#FF453A", "#D92D20")]
+        for (celsius, darkHex, lightHex) in thermal {
+            assert(hexOf(DocksidePalette(dark: true).thermal(celsius)) == darkHex, "\(celsius)")
+            assert(hexOf(DocksidePalette(dark: false).thermal(celsius)) == lightHex, "\(celsius)")
+        }
+        for celsius in stride(from: 20.0, through: 110, by: 0.5) {
+            for dark in [true, false] {
+                let color = DocksidePalette(dark: dark).thermal(celsius).usingColorSpace(.sRGB)!
+                let neutral = abs(color.redComponent - color.greenComponent) < 0.1 && abs(color.greenComponent - color.blueComponent) < 0.1
+                assert(!neutral, "thermal color at \(celsius) is neutral")
+            }
+        }
+        assert(hexOf(DocksidePalette(dark: true).thermal(52)) != "#F5F5F7")
+        print("Cockpit colors exact in both appearances, ghost alpha 22%/25%, thermal stops and ramp never neutral")
 
         let now = UsageDate.parse("2026-12-04T17:00:00Z")!
         func localReadings(_ json: String) -> [UsageReading] {

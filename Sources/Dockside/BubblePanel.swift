@@ -5,10 +5,8 @@ final class BubblePanel: NSPanel {
     static let dockGap: CGFloat = 8
     // Picked to match the corner curvature of the 58-point Tahoe Dock plate.
     static let dockPlateCornerRadius: CGFloat = 15
-    fileprivate static let meterGapRatio: CGFloat = 0.25
-    fileprivate static let horizontalInsetRatio: CGFloat = 0.28
     fileprivate static let compactWidthCap: CGFloat = 216
-    fileprivate static let compactCellWidth: CGFloat = 44
+    fileprivate static let compactCellWidth: CGFloat = 46
     // Dark-mode Dock plate calibration: black tint over regular glass.
     static let tintAlpha: CGFloat = 0.55
     // Measured black veil compensating for NSGlassEffectView's brighter black tint.
@@ -41,81 +39,76 @@ final class BubblePanel: NSPanel {
         return nameWidth + percentWidth + 2 * fonts.gap + ceil(textSize(reset, font: fonts.name).width)
     }
 
-    /// The Fable reading of the same account, only for that account's weekly meter.
-    fileprivate static func fableReading(for reading: UsageReading,
-                                         in fable: [UsageReading]) -> UsageReading? {
-        guard reading.isWeekly, let account = reading.account else { return nil }
-        return fable.first { $0.account == account }
+    /// One account's readings: its five-hour window above its weekly (or only) window.
+    fileprivate struct UsageGroup {
+        let name: String
+        let provider: UsageReading.Provider
+        var fiveHour: UsageReading?
+        var weekly: UsageReading?
+        var fable: UsageReading?
+
+        /// The reading that stands for the account when only one fits.
+        var lead: UsageReading? { weekly ?? fiveHour }
+        var readings: [UsageReading] { [fiveHour, weekly].compactMap { $0 } }
     }
 
-    /// A half-height strip tucked into the space between the bar and the reset line.
-    fileprivate static func fableSubBarRect(under bar: NSRect, dockHeight: CGFloat) -> NSRect {
-        let height = bar.height / 2
-        return NSRect(x: bar.minX, y: bar.minY - dockHeight * 0.015 - height,
-                      width: bar.width, height: height)
+    fileprivate static func baseName(_ reading: UsageReading) -> String {
+        reading.isFiveHour && reading.label.hasSuffix(" 5h") ? String(reading.label.dropLast(3)) : reading.label
     }
 
-    fileprivate static func fittedMeterFonts(height: CGFloat, readings: [UsageReading],
-                                             meterWidth: CGFloat) -> MeterFonts {
-        let nameSize = max(6, height * 0.2)
-        let percentSize = max(6, height * 0.22)
-        func fonts(at scale: CGFloat) -> MeterFonts {
-            meterFonts(nameSize: max(6, nameSize * scale), percentSize: max(6, percentSize * scale))
+    /// Groups bubble readings by account in first-appearance order. The Fable reading of the
+    /// same account rides on the group, but only when the account has a weekly meter to sit under.
+    fileprivate static func groups(_ readings: [UsageReading], fable: [UsageReading] = []) -> [UsageGroup] {
+        var order: [String] = []
+        var byKey: [String: UsageGroup] = [:]
+        for reading in readings where !reading.hoverOnly {
+            let name = baseName(reading)
+            let key = reading.account ?? name
+            var group = byKey[key] ?? {
+                order.append(key)
+                return UsageGroup(name: name, provider: reading.provider)
+            }()
+            if reading.isFiveHour {
+                if group.fiveHour == nil { group.fiveHour = reading }
+            } else if group.weekly == nil {
+                group.weekly = reading
+            }
+            byKey[key] = group
         }
-        func fits(_ fonts: MeterFonts) -> Bool {
-            let widestLabel = readings.map { ceil(textSize($0.label, font: fonts.name).width) }.max() ?? 0
-            return widestLabel + ceil(textSize("100%", font: fonts.percent).width) + fonts.gap <= meterWidth
+        return order.compactMap { key in
+            guard var group = byKey[key] else { return nil }
+            if group.weekly?.isWeekly == true {
+                group.fable = fable.first { $0.account != nil && $0.account == key }
+            }
+            return group
         }
-        let initial = fonts(at: 1)
-        guard !fits(initial) else { return initial }
-        var low: CGFloat = 0
-        var high: CGFloat = 1
-        for _ in 0..<9 {
-            let middle = (low + high) / 2
-            if fits(fonts(at: middle)) { low = middle } else { high = middle }
-        }
-        return fonts(at: low)
     }
 
-    fileprivate static func meterWidths(height: CGFloat, readings: [UsageReading])
-        -> (natural: CGFloat, minimum: CGFloat, readableMinimum: CGFloat) {
-        let nameSize = max(6, height * 0.2)
-        let percentSize = max(6, height * 0.22)
-        let fonts = meterFonts(nameSize: 6, percentSize: 6)
-        let nameWidth = readings.map { ceil(textSize($0.label, font: fonts.name).width) }.max() ?? 0
-        let minimum = nameWidth + ceil(textSize("100%", font: fonts.percent).width) + fonts.gap
-        let readableNameSize = min(nameSize, max(7, ((nameSize - 2.9) * 10).rounded(.down) / 10))
-        let shrink = nameSize - readableNameSize
-        let readableFonts = meterFonts(nameSize: readableNameSize,
-                                       percentSize: max(6, percentSize - shrink))
-        let readableNameWidth = readings.map {
-            ceil(textSize($0.label, font: readableFonts.name).width)
-        }.max() ?? 0
-        let readableMinimum = readableNameWidth
-            + ceil(textSize("100%", font: readableFonts.percent).width) + readableFonts.gap
-        return (max(height * 1.6, readableMinimum), minimum, readableMinimum)
+    /// Scale against the 50-point Dock the geometry is specified at.
+    fileprivate static func scale(_ height: CGFloat) -> CGFloat { min(1.25, max(0.9, height / 50)) }
+
+    /// Linear through the (height, value) anchors, extending the nearest segment.
+    private static func interpolate(_ height: CGFloat, _ anchors: [(CGFloat, CGFloat)]) -> CGFloat {
+        let index = height <= anchors[1].0 ? 0 : 1
+        let (h0, v0) = anchors[index], (h1, v1) = anchors[index + 1]
+        return v0 + (v1 - v0) * (height - h0) / (h1 - h0)
     }
 
-    fileprivate static func meterLayout(height: CGFloat, available: CGFloat, count: Int,
-                                        naturalMeterWidth: CGFloat, minimumMeterWidth: CGFloat)
-        -> (inset: CGFloat, gap: CGFloat, meterWidth: CGFloat, width: CGFloat)? {
-        guard count > 0 else { return nil }
-        let inset = height * horizontalInsetRatio
-        let gap = height * meterGapRatio
-        let meterWidth = min(naturalMeterWidth,
-                             max(0, (available - 2 * inset - gap * CGFloat(count - 1)) / CGFloat(count)))
-        guard naturalMeterWidth >= minimumMeterWidth,
-              available >= normalMinimum(height: height, count: count, meterWidth: minimumMeterWidth) else { return nil }
-        let width = 2 * inset + CGFloat(count) * meterWidth + CGFloat(count - 1) * gap
-        return (inset, gap, meterWidth, min(available, width))
+    fileprivate static func normalLayout(height: CGFloat, count: Int)
+        -> (inset: CGFloat, gap: CGFloat, columnWidth: CGFloat, width: CGFloat) {
+        let column = max(80, interpolate(height, [(48, 91), (50, 92), (58, 107)]).rounded())
+        let inset = max(8, (interpolate(height, [(48, 12.5), (50, 13), (58, 15)]) * 2).rounded() / 2)
+        let gap = max(6, (interpolate(height, [(48, 10.5), (50, 11), (58, 13)]) * 2).rounded() / 2)
+        let width = 2 * inset + CGFloat(count) * column + CGFloat(max(0, count - 1)) * gap
+        return (inset, gap, column, width)
     }
 
-    fileprivate static func normalMinimum(height: CGFloat, count: Int, meterWidth: CGFloat) -> CGFloat {
-        2 * height * horizontalInsetRatio + CGFloat(count) * meterWidth + CGFloat(count - 1) * height * meterGapRatio
+    fileprivate static func normalMinimum(height: CGFloat, count: Int) -> CGFloat {
+        normalLayout(height: height, count: count).width
     }
 
     fileprivate static func compactMinimum(count: Int) -> CGFloat {
-        16 + 34 * CGFloat(count) + 6 * CGFloat(count - 1)
+        16 + 40 * CGFloat(count) + 6 * CGFloat(max(0, count - 1))
     }
 
     fileprivate static func compactMeterLayout(available: CGFloat, count: Int)
@@ -128,24 +121,42 @@ final class BubblePanel: NSPanel {
         return (inset, gap, (width - 2 * inset - gap * CGFloat(count - 1)) / CGFloat(count), width)
     }
 
-    fileprivate static func barsWidth(count: Int) -> CGFloat { 13 + 10 * CGFloat(count) }
+    fileprivate static func barsWidth(count: Int) -> CGFloat { 10 + 12 * CGFloat(count) }
 
     static func stage(available: CGFloat, previous: DockStage?, height: CGFloat, readings: [UsageReading])
         -> DockStage {
-        let count = max(1, readings.count)
-        let widths = meterWidths(height: height, readings: readings)
+        let count = max(1, groups(readings).count)
         return DockStage.fitting(available, previous: previous, requirements: [
-            (.normal, normalMinimum(height: height, count: count, meterWidth: widths.readableMinimum)),
+            (.normal, normalMinimum(height: height, count: count)),
             (.compact, compactMinimum(count: count)),
             (.pinchedPlus, barsWidth(count: count) + 45),
             (.pinched, 48), (.micro, 28)
         ])
     }
 
-    // Compact cells are narrow, so every five-hour meter is just "5h"; the weekly
-    // meter beside it carries the account name and the color ties the pair together.
-    fileprivate static func compactName(for label: String) -> String {
-        label.hasSuffix(" 5h") ? "5h" : label
+    fileprivate static func placement(at location: DockLocation, previous: DockStage?, readings: [UsageReading])
+        -> (stage: DockStage, frame: NSRect) {
+        let height = location.snapped(location.frame.height)
+        let end = location.snapped(location.frame.minX - dockGap)
+        let available = end - location.snapped(location.screenFrame.minX + 4)
+        let next = stage(available: available, previous: previous, height: height, readings: readings)
+        let count = max(1, groups(readings).count)
+        let width: CGFloat
+        switch next {
+        case .normal:
+            width = normalMinimum(height: height, count: count)
+        case .compact:
+            width = compactMeterLayout(available: available, count: count)?.width ?? available
+        case .pinchedPlus:
+            width = barsWidth(count: count) + 45
+        case .pinched:
+            width = max(48, min(barsWidth(count: count), (available / 4).rounded(.down) * 4))
+        case .micro: width = 24
+        case .pinchedStatsOnly, .hidden: width = 0
+        }
+        let snappedWidth = location.snapped(width)
+        return (next, NSRect(x: end - snappedWidth, y: location.snapped(location.plateY),
+                             width: snappedWidth, height: height))
     }
 
     private let bubbleView = BubbleView()
@@ -231,31 +242,12 @@ final class BubblePanel: NSPanel {
             $0.screenFrame != location.screenFrame || $0.backingScale != location.backingScale
         } ?? false
         self.location = location
-        let height = location.frame.height
-        let end = location.frame.minX - Self.dockGap
-        let available = end - location.screenFrame.minX - 4
-        let next = Self.stage(available: available, previous: screenChanged ? nil : stage,
-                              height: height, readings: bubbleReadings)
-        let count = max(1, bubbleReadings.count)
-        let width: CGFloat
-        switch next {
-        case .normal:
-            let widths = Self.meterWidths(height: height, readings: bubbleReadings)
-            width = min(available, Self.normalMinimum(height: height, count: count, meterWidth: widths.natural))
-        case .compact:
-            width = Self.compactMeterLayout(available: available, count: count)?.width ?? available
-        case .pinchedPlus:
-            width = Self.barsWidth(count: count) + 45
-        case .pinched:
-            width = max(48, min(Self.barsWidth(count: count), (available / 4).rounded(.down) * 4))
-        case .micro: width = 24
-        case .pinchedStatsOnly, .hidden: width = 0
-        }
+        let (next, plate) = Self.placement(at: location, previous: screenChanged ? nil : stage,
+                                          readings: bubbleReadings)
         let changedStage = stage != next
         stage = next
         if changedStage { bubbleView.setStage(next) }
-        guard width > 0 else { orderOut(nil); return }
-        let plate = location.snapped(NSRect(x: end - width, y: location.plateY, width: width, height: height))
+        guard plate.width > 0 else { orderOut(nil); return }
         let changedFrame = frame != plate
         if changedFrame { setFrame(plate, display: true) }
         if !isVisible {
@@ -409,90 +401,142 @@ private final class BubbleView: NSView {
 @MainActor
 private final class UsageMetersView: NSView {
     var readings: [UsageReading] = []
-    /// Hover-only Fable readings; each one draws a sub-bar under its account's weekly meter.
+    /// Hover-only Fable readings; each one draws a micro-bar under its account's weekly meter.
     var fableReadings: [UsageReading] = []
     var theme: DocksideTheme = .material
     var stage: DockStage = .normal
-    private var cachedFonts: (height: CGFloat, width: CGFloat, labels: [String], fonts: BubblePanel.MeterFonts)?
     /// Fixed clock for the countdown text; nil reads the current time at each draw.
     var now: Date?
     override var isFlipped: Bool { false }
 
+    private var groups: [BubblePanel.UsageGroup] { BubblePanel.groups(readings, fable: fableReadings) }
+
     override func draw(_ dirtyRect: NSRect) {
         switch stage {
-        case .normal: break
-        case .compact: drawCompactMeters(); return
-        case .pinchedPlus, .pinched, .micro: drawPinchedMeters(); return
-        case .hidden, .pinchedStatsOnly: return
+        case .normal: drawNormalMeters()
+        case .compact: drawCompactMeters()
+        case .pinchedPlus, .pinched, .micro: drawPinchedMeters()
+        case .hidden, .pinchedStatsOnly: break
         }
-        let height = bounds.height
-        let count = readings.count
-        let now = self.now ?? Date()
-        let widths = BubblePanel.meterWidths(height: height, readings: readings)
-        guard let layout = BubblePanel.meterLayout(
-            height: height, available: bounds.width, count: count,
-            naturalMeterWidth: widths.natural, minimumMeterWidth: widths.minimum) else {
-            return
-        }
-        let inset = layout.inset
-        let gap = layout.gap
-        let meterWidth = layout.meterWidth
-        let labels = readings.map(\.label)
-        let fonts: BubblePanel.MeterFonts
-        if let cachedFonts, cachedFonts.height == height, cachedFonts.width == meterWidth, cachedFonts.labels == labels {
-            fonts = cachedFonts.fonts
-        } else {
-            fonts = BubblePanel.fittedMeterFonts(height: height, readings: readings, meterWidth: meterWidth)
-            cachedFonts = (height, meterWidth, labels, fonts)
-        }
-        let barGap = height * 0.06
-        let barHeight = theme == .material ? 3 : height * 0.08
-        let resetFont = NSFont.systemFont(ofSize: max(6, height * 9 / 58))
-        let resetHeight = fontHeight(resetFont)
-        let resetGap = theme == .material ? 7 : height * 4 / 58
-        let blockHeight = resetHeight + resetGap + barHeight + barGap + fonts.lineHeight
-        let resetY = (height - blockHeight) / 2
-        let barY = resetY + resetHeight + resetGap
-        let lineY = barY + barHeight + barGap
+    }
 
+    // MARK: Normal: four accounts, five-hour stacked over weekly
+
+    private func drawNormalMeters() {
+        let height = bounds.height
+        let groups = self.groups
+        guard !groups.isEmpty else { return }
+        let now = self.now ?? Date()
+        let layout = BubblePanel.normalLayout(height: height, count: groups.count)
+        guard bounds.width >= layout.width - 0.5 else { return }
+        let s = BubblePanel.scale(height)
         let palette = docksidePalette
-        for (index, reading) in readings.enumerated() {
-            let x = inset + CGFloat(index) * (meterWidth + gap)
-            drawMeterTitleLine(reading, at: now,
-                               in: NSRect(x: x, y: lineY, width: meterWidth, height: fonts.lineHeight),
-                               fonts: fonts, showReset: false,
-                               palette: palette, theme: theme)
-            let barRect = NSRect(x: x, y: barY, width: meterWidth, height: barHeight)
-            if let fable = BubblePanel.fableReading(for: reading, in: fableReadings) {
-                let strip = theme == .material
-                    ? NSRect(x: x, y: barRect.midY - 5.5, width: meterWidth, height: 1.5)
-                    : BubblePanel.fableSubBarRect(under: barRect, dockHeight: height)
-                drawMeter(fable, in: strip, at: now, dockHeight: height, palette: palette, theme: theme,
-                          segmentBasis: barHeight, showsPace: false)
+        let barW = (60 * s).rounded()
+        let gapToPct = (4 * s).rounded()
+        let pctW = layout.columnWidth - barW - gapToPct
+        let nameFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
+        let resetFont = NSFont.systemFont(ofSize: 8 * s, weight: .regular)
+        let headerRect = NSRect(x: 0, y: 32.5 * s, width: layout.columnWidth, height: 11.5 * s)
+        let baselineShift = nameFont.ascender - resetFont.ascender
+
+        for (index, group) in groups.enumerated() {
+            let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
+            let resets = group.readings.compactMap { $0.compactReset(at: now) }
+            let reset = resets.joined(separator: " \u{00B7} ")
+            let resetWidth = reset.isEmpty ? 0 : ceil(textSize(reset, font: resetFont).width)
+            let nameWidth = min(ceil(textSize(group.name, font: nameFont).width),
+                                max(0, layout.columnWidth - resetWidth - (resetWidth > 0 ? 4 : 0)))
+            drawText(group.name, in: NSRect(x: x, y: headerRect.minY, width: nameWidth, height: headerRect.height),
+                     font: nameFont, color: palette.primary)
+            if resetWidth > 0 {
+                drawText(reset, in: NSRect(x: x + layout.columnWidth - resetWidth, y: headerRect.minY - baselineShift,
+                                           width: resetWidth, height: headerRect.height),
+                         font: resetFont, color: palette.resetText, alignment: .right)
             }
-            drawMeter(reading, in: barRect, at: now, dockHeight: height, palette: palette, theme: theme)
-            if let reset = reading.resetLine(at: now) {
-                drawText(reset, in: NSRect(x: x, y: resetY, width: meterWidth, height: resetHeight),
-                         font: resetFont, color: palette.tertiary)
+            if let fiveHour = group.fiveHour {
+                drawLane(fiveHour, color: palette.fiveHour(group.provider), x: x, barW: barW, pctW: pctW,
+                         gapToPct: gapToPct, barY: 23.5 * s, pctY: 20 * s, s: s, now: now, palette: palette)
             }
-            if theme == .material, index + 1 < count {
+            if let weekly = group.weekly {
+                drawLane(weekly, color: palette.provider(group.provider), x: x, barW: barW, pctW: pctW,
+                         gapToPct: gapToPct, barY: 11.5 * s, pctY: 8 * s, s: s, now: now, palette: palette)
+            }
+            if group.fable != nil, let fable = group.fable {
+                drawFableMicroBar(fable, x: x, barW: barW, y: 7 * s, height: 2 * s, now: now, palette: palette)
+            }
+            if theme == .material, index + 1 < groups.count {
                 palette.border.setFill()
-                NSRect(x: x + meterWidth + gap / 2 - 0.25, y: 10, width: 0.5, height: max(0, height - 20)).fill()
+                NSRect(x: x + layout.columnWidth + layout.gap / 2 - 0.25, y: 10, width: 0.5,
+                       height: max(0, height - 20)).fill()
             }
         }
     }
 
+    private func drawLane(_ reading: UsageReading, color: NSColor, x: CGFloat, barW: CGFloat, pctW: CGFloat,
+                          gapToPct: CGFloat, barY: CGFloat, pctY: CGFloat, s: CGFloat, now: Date,
+                          palette: DocksidePalette) {
+        let bar = NSRect(x: x, y: barY, width: barW, height: 5 * s)
+        let share = reading.share(at: now)
+        let pace = reading.pace(at: now)
+        let needleWidth = 1.5 * s
+        let needle = pace.map {
+            NSRect(x: bar.minX + bar.width * $0 - needleWidth / 2, y: bar.minY - 1.5 * s,
+                   width: needleWidth, height: bar.height + 3 * s)
+        }
+        // A one-point clear gutter keeps the needle razor sharp over the light five-hour tint.
+        CockpitDraw.clipping(out: needle.map { $0.insetBy(dx: -1, dy: 0) }) {
+            CockpitDraw.drawBar(in: bar, count: 20, fraction: share, theme: theme,
+                                lit: color, ghost: palette.ghost(color), scale: s)
+        }
+        if let needle {
+            palette.primary.setFill()
+            needle.fill()
+        }
+        let percent = reading.percentageText(at: now)
+        let nearLimit = (share ?? 0) >= 0.9
+        var size = 10 * s
+        var font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: nearLimit ? .bold : .semibold)
+        while size > 6, ceil(textSize(percent, font: font).width) > pctW {
+            size -= 0.5
+            font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: nearLimit ? .bold : .semibold)
+        }
+        let percentColor = nearLimit ? palette.usageText(reading.provider, fiveHour: reading.isFiveHour) : palette.primary
+        drawText(percent, in: NSRect(x: x + barW + gapToPct, y: pctY, width: pctW, height: 12 * s),
+                 font: font, color: share == nil ? palette.tertiary : percentColor, alignment: .right)
+    }
+
+    /// The Fable weekly window: a 2-point strip under the weekly bar, never wider than the bar.
+    private func drawFableMicroBar(_ fable: UsageReading, x: CGFloat, barW: CGFloat, y: CGFloat, height: CGFloat,
+                                   now: Date, palette: DocksidePalette) {
+        let rect = NSRect(x: x, y: y, width: barW, height: height)
+        let share = fable.share(at: now) ?? 0
+        let round = theme == .glass || theme == .ticks
+        func fill(_ rect: NSRect) {
+            if round {
+                NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
+            } else {
+                rect.fill()
+            }
+        }
+        palette.ghost(palette.fable).setFill()
+        fill(rect)
+        guard share > 0 else { return }
+        palette.fable.setFill()
+        fill(NSRect(x: rect.minX, y: rect.minY, width: max(rect.height, rect.width * share), height: rect.height))
+    }
+
+    // MARK: Compact: one cell per account, twin vertical bars
+
     private func drawCompactMeters() {
         let now = self.now ?? Date()
-        let count = readings.count
-        guard let layout = BubblePanel.compactMeterLayout(
-            available: bounds.width, count: count) else { return }
+        let groups = self.groups
+        let count = groups.count
+        guard let layout = BubblePanel.compactMeterLayout(available: bounds.width, count: count) else { return }
         let height = bounds.height
         let verticalInset = min(4, height * 0.07)
-        let nameFont = NSFont.systemFont(ofSize: min(10, max(7.5, layout.meterWidth * 0.24)),
-                                         weight: .medium)
+        let nameFont = NSFont.systemFont(ofSize: min(10, max(7.5, layout.meterWidth * 0.22)), weight: .medium)
         let percentFont = NSFont.monospacedDigitSystemFont(
-            ofSize: min(11, max(8, layout.meterWidth * 0.27)), weight: .semibold)
+            ofSize: min(11, max(8, layout.meterWidth * 0.22)), weight: .semibold)
         let nameHeight = fontHeight(nameFont)
         let percentHeight = fontHeight(percentFont)
         let labelGap = max(1, height * 0.018)
@@ -502,10 +546,6 @@ private final class UsageMetersView: NSView {
         let barHeight = max(0, percentY - meterGap - verticalInset)
         guard barHeight > 0 else { return }
         let palette = docksidePalette
-        let segmentCount = 8
-        let segmentGap = min(1.3, max(0.65, height * 0.018))
-        let segmentHeight = (barHeight - segmentGap * CGFloat(segmentCount - 1)) / CGFloat(segmentCount)
-        guard theme == .material || segmentHeight > 0 else { return }
 
         for index in 0..<max(0, count - 1) {
             let x = layout.inset + CGFloat(index + 1) * layout.meterWidth
@@ -518,68 +558,114 @@ private final class UsageMetersView: NSView {
             separator.stroke()
         }
 
-        for (index, reading) in readings.enumerated() {
+        for (index, group) in groups.enumerated() {
             let cellX = layout.inset + CGFloat(index) * (layout.meterWidth + layout.gap)
             let cell = NSRect(x: cellX, y: 0, width: layout.meterWidth, height: height)
-            let shortName = reading.isWeekly ? reading.label : BubblePanel.compactName(for: reading.label)
-            let name = theme == .material ? shortName.uppercased() : shortName
-            drawText(name,
-                     in: NSRect(x: cell.minX, y: nameY, width: cell.width, height: nameHeight),
-                     font: nameFont, color: palette.secondary, alignment: .center)
-            let percentage = reading.percentageText(at: now)
-            let percentageColor = theme == .material ? palette.primary : palette.provider(reading.provider)
-            drawText(percentage,
-                     in: NSRect(x: cell.minX, y: percentY, width: cell.width, height: percentHeight),
-                     font: percentFont, color: percentageColor, alignment: .center)
+            let name = theme == .material ? group.name.uppercased() : group.name
+            drawText(name, in: NSRect(x: cell.minX, y: nameY, width: cell.width, height: nameHeight),
+                     font: nameFont, color: palette.primary, alignment: .center)
 
-            if theme == .material {
-                drawVertical(reading, x: cell.midX, y: verticalInset, height: barHeight, width: 3, now: now)
-                continue
+            // "64 72": five-hour in its tint, weekly beside it; a single window is one number.
+            let tint = palette.fiveHour(group.provider)
+            let rich = palette.provider(group.provider)
+            var pieces: [(String, NSColor)] = []
+            if let fiveHour = group.fiveHour, group.weekly != nil {
+                pieces.append((Self.bare(fiveHour.percentageText(at: now)), palette.usageText(group.provider, fiveHour: true)))
             }
-            let barWidth = min(13, max(10, layout.meterWidth * 0.32))
-            let bar = NSRect(x: cell.midX - barWidth / 2, y: verticalInset,
-                             width: barWidth, height: barHeight)
-            let share = reading.share(at: now) ?? 0
-            let filledColor = palette.provider(reading.provider)
-            for segmentIndex in 0..<segmentCount {
-                let segment = NSRect(x: bar.minX,
-                                     y: bar.minY + CGFloat(segmentIndex) * (segmentHeight + segmentGap),
-                                     width: bar.width, height: segmentHeight)
-                let color = CGFloat(segmentIndex) < share * CGFloat(segmentCount)
-                    ? filledColor : palette.track
-                color.setFill()
-                if theme == .pixel || theme == .ticks {
-                    segment.fill()
-                } else {
-                    NSBezierPath(roundedRect: segment, xRadius: min(1.5, segmentHeight / 2),
-                                 yRadius: min(1.5, segmentHeight / 2)).fill()
-                }
+            if let lead = group.weekly ?? group.fiveHour {
+                let single = group.fiveHour == nil || group.weekly == nil
+                let color = single && theme != .material
+                    ? palette.usageText(group.provider, fiveHour: lead.isFiveHour) : palette.primary
+                pieces.append((single ? lead.percentageText(at: now) : Self.bare(lead.percentageText(at: now)),
+                               color))
+            }
+            let space: CGFloat = 4
+            let widths = pieces.map { ceil(textSize($0.0, font: percentFont).width) }
+            var cursor = cell.midX - (widths.reduce(0, +) + space * CGFloat(max(0, pieces.count - 1))) / 2
+            for (piece, width) in zip(pieces, widths) {
+                drawText(piece.0, in: NSRect(x: cursor, y: percentY, width: width + 1, height: percentHeight),
+                         font: percentFont, color: piece.1)
+                cursor += width + space
             }
 
-            if let pace = reading.pace(at: now) {
-                let tickHeight = min(2, max(1, segmentHeight * 0.7))
-                let y = min(bar.maxY - tickHeight, max(bar.minY, bar.minY + bar.height * pace - tickHeight / 2))
-                let tick = NSRect(x: bar.minX, y: y, width: bar.width, height: tickHeight)
-                palette.primary.setFill()
-                tick.fill()
+            // Twin vertical bars: 5h 5pt wide, weekly 9pt wide, 2pt apart.
+            var bars: [(UsageReading, CGFloat, NSColor)] = []
+            if let fiveHour = group.fiveHour { bars.append((fiveHour, 5, tint)) }
+            if let weekly = group.weekly { bars.append((weekly, 9, rich)) }
+            let total = bars.map(\.1).reduce(0, +) + 2 * CGFloat(max(0, bars.count - 1))
+            var barX = cell.midX - total / 2
+            for (reading, width, color) in bars {
+                drawCompactBar(reading, color: color, x: barX, y: verticalInset, width: width,
+                               height: barHeight, now: now, palette: palette)
+                barX += width + 2
             }
         }
     }
 
+    private static func bare(_ percent: String) -> String {
+        percent.hasSuffix("%") ? String(percent.dropLast()) : percent
+    }
+
+    private func drawCompactBar(_ reading: UsageReading, color: NSColor, x: CGFloat, y: CGFloat, width: CGFloat,
+                                height: CGFloat, now: Date, palette: DocksidePalette) {
+        let share = reading.share(at: now) ?? 0
+        if theme == .material {
+            let rail = max(1.5, width / 3)
+            palette.ghost(color).setFill()
+            NSRect(x: x + width / 2 - rail / 2, y: y, width: rail, height: height).fill()
+            color.setFill()
+            NSRect(x: x + width / 2 - rail / 2, y: y, width: rail, height: height * share).fill()
+        } else {
+            let segments = 8
+            let gap = min(1.3, max(0.65, bounds.height * 0.018))
+            let segmentHeight = (height - gap * CGFloat(segments - 1)) / CGFloat(segments)
+            guard segmentHeight > 0 else { return }
+            for index in 0..<segments {
+                let rect = NSRect(x: x, y: y + CGFloat(index) * (segmentHeight + gap),
+                                  width: width, height: segmentHeight)
+                let alpha = CockpitDraw.litAlpha(index: index, count: segments, fraction: share)
+                let path = theme == .pixel || theme == .ticks
+                    ? NSBezierPath(rect: rect)
+                    : NSBezierPath(roundedRect: rect, xRadius: min(1.5, segmentHeight / 2), yRadius: min(1.5, segmentHeight / 2))
+                palette.ghost(color).setFill()
+                path.fill()
+                if alpha > 0 {
+                    color.withAlphaComponent(alpha).setFill()
+                    path.fill()
+                }
+            }
+        }
+        if let pace = reading.pace(at: now) {
+            let tickHeight = min(2, max(1, bounds.height * 0.014))
+            let tickY = min(y + height - tickHeight, max(y, y + height * pace - tickHeight / 2))
+            palette.primary.setFill()
+            NSRect(x: x - 1, y: tickY, width: width + 2, height: tickHeight).fill()
+        }
+    }
+
+    // MARK: Pinched and micro
+
     private func drawPinchedMeters() {
-        guard !readings.isEmpty else { return }
+        let groups = self.groups
+        guard !groups.isEmpty else { return }
         let now = self.now ?? Date()
         let palette = docksidePalette
         if stage == .micro {
-            let step = min(7, max(0, (bounds.height - 10) / CGFloat(readings.count)))
-            for (index, reading) in readings.enumerated() {
-                let center = bounds.midY + (CGFloat(readings.count - 1) / 2 - CGFloat(index)) * step
-                let rect = NSRect(x: bounds.midX - 6, y: center - 1, width: 12, height: min(2, step))
-                drawMeter(reading, in: rect, at: now, dockHeight: bounds.height,
-                          palette: palette, theme: .material, showsPace: false)
-                if let pace = reading.pace(at: now) {
-                    palette.primary.setFill()
-                    NSRect(x: rect.minX + rect.width * pace - 0.25, y: center - 1.5, width: 0.5, height: 3).fill()
+            let step = min(7, max(0, (bounds.height - 10) / CGFloat(groups.count)))
+            for (index, group) in groups.enumerated() {
+                let center = bounds.midY + (CGFloat(groups.count - 1) / 2 - CGFloat(index)) * step
+                let rows: [(UsageReading?, NSRect)] = [
+                    (group.fiveHour, NSRect(x: bounds.midX - 6, y: center + 0.25, width: 12, height: min(1.5, step / 2))),
+                    (group.weekly, NSRect(x: bounds.midX - 6, y: center - 1.75, width: 12, height: min(2, step / 2)))
+                ]
+                for case (let reading?, let rect) in rows {
+                    drawMeter(reading, in: rect, at: now, dockHeight: bounds.height,
+                              palette: palette, theme: .material, showsPace: false)
+                    if let pace = reading.pace(at: now) {
+                        palette.primary.setFill()
+                        NSRect(x: rect.minX + rect.width * pace - 0.25, y: rect.minY - 0.5,
+                               width: 0.5, height: rect.height + 1).fill()
+                    }
                 }
             }
             return
@@ -589,34 +675,44 @@ private final class UsageMetersView: NSView {
         if stage == .pinchedPlus {
             let hero = readings.max { ($0.share(at: now) ?? -1) < ($1.share(at: now) ?? -1) }!
             let cell = NSRect(x: 5, y: bounds.midY, width: 38, height: 17)
-            drawText(hero.percentageText(at: now), in: cell, font: .monospacedDigitSystemFont(ofSize: 14, weight: .bold),
-                     color: palette.provider(hero.provider), alignment: .center)
+            let heroColor = palette.usageText(hero.provider, fiveHour: hero.isFiveHour)
+            drawText(hero.percentageText(at: now), in: cell,
+                     font: fittedMeterFont("100%", width: cell.width, size: 14, weight: .bold),
+                     color: heroColor, alignment: .center)
             drawText(heroTag(hero), in: NSRect(x: 5, y: bounds.midY - 12, width: 38, height: 11),
                      font: .systemFont(ofSize: 8, weight: .medium), color: palette.secondary, alignment: .center)
             palette.border.setFill()
             NSRect(x: 45, y: 10, width: 0.5, height: max(0, bounds.height - 20)).fill()
             start = 48
         }
-        let step = max(0, (bounds.width - start - 5) / CGFloat(readings.count))
-        for (index, reading) in readings.enumerated() {
-            let isShort = reading.duration == 5 * 3600
-            let width = min(max(0, step - 1), isShort ? 2 : 4)
-            drawVertical(reading, x: start + (CGFloat(index) + 0.5) * step,
-                         y: 9, height: max(0, bounds.height - 18), width: width,
-                         now: now, overhang: min(9, step - 0.5))
+        let step = max(0, (bounds.width - start - 5) / CGFloat(groups.count))
+        let pair = min(7, max(0, step - 1.5))
+        let fiveWidth = pair * 2 / 7, gap = pair / 7, weekWidth = pair * 4 / 7
+        for (index, group) in groups.enumerated() {
+            let left = start + CGFloat(index) * step + (step - pair) / 2
+            if let fiveHour = group.fiveHour {
+                drawVertical(fiveHour, color: palette.fiveHour(group.provider), x: left + fiveWidth / 2, y: 9,
+                             height: max(0, bounds.height - 18), width: fiveWidth, now: now,
+                             overhang: fiveWidth + 1.5)
+            }
+            if let weekly = group.weekly {
+                drawVertical(weekly, color: palette.provider(group.provider),
+                             x: left + fiveWidth + gap + weekWidth / 2, y: 9,
+                             height: max(0, bounds.height - 18), width: weekWidth, now: now,
+                             overhang: weekWidth + 1.5)
+            }
         }
     }
 
-    private func drawVertical(_ reading: UsageReading, x: CGFloat, y: CGFloat, height: CGFloat,
-                              width: CGFloat, now: Date, overhang: CGFloat = 9) {
+    private func drawVertical(_ reading: UsageReading, color: NSColor, x: CGFloat, y: CGFloat, height: CGFloat,
+                              width: CGFloat, now: Date, overhang: CGFloat) {
         let palette = docksidePalette
         let share = reading.share(at: now) ?? 0
-        palette.track.setFill()
-        NSRect(x: x - 0.5, y: y, width: 1, height: height).fill()
-        let color = palette.provider(reading.provider)
+        palette.ghost(color).setFill()
+        NSRect(x: x - width / 2, y: y, width: width, height: height).fill()
         color.setFill()
         NSRect(x: x - width / 2, y: y, width: width, height: height * share).fill()
-        if share >= 0.9, stage == .pinched || stage == .pinchedPlus {
+        if share >= 0.9 {
             NSRect(x: x - width / 2, y: y + height + 2, width: width, height: 1).fill()
         }
         if let pace = reading.pace(at: now), overhang > 0 {
@@ -626,13 +722,14 @@ private final class UsageMetersView: NSView {
     }
 
     private func heroTag(_ reading: UsageReading) -> String {
-        let window = reading.duration == 5 * 3600 ? "5H" : "WK"
+        let window = reading.isFiveHour ? "5H" : "WK"
         switch reading.provider {
         case .claude: return "CL " + window
         case .codex: return "CDX"
         case .gemini: return "GEM"
         case .feed:
-            let prefix = String(reading.label.prefix(2)).uppercased()
+            let name = BubblePanel.baseName(reading)
+            let prefix = String(name.prefix(2)).uppercased()
             return reading.duration == nil ? prefix : prefix + " " + window
         }
     }
@@ -997,5 +1094,6 @@ private func drawMeter(_ reading: UsageReading, in rect: NSRect, at now: Date,
 }
 
 func meterFillColor(for reading: UsageReading, palette: DocksidePalette) -> NSColor {
-    reading.hoverOnly ? palette.fable : palette.provider(reading.provider)
+    if reading.hoverOnly { return palette.fable }
+    return reading.isFiveHour ? palette.fiveHour(reading.provider) : palette.provider(reading.provider)
 }

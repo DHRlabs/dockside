@@ -82,22 +82,23 @@ private func hex(_ color: NSColor) -> String {
 }
 
 private let violet = "#7F74F2"
+private let workTint = hex(DocksidePalette(dark: true).fiveHour(.feed(colorHex: "#D9923F")))
 private let canvas = NSColor(srgbRed: 15 / 255.0, green: 19 / 255.0, blue: 26 / 255.0, alpha: 1)
 private let scale = 4
-private let dockHeight: CGFloat = 64
+private let dockHeight: CGFloat = 50
 
 /// The bubble meters drawn the way the app draws them, dark appearance, on a plate, at 4x.
 @MainActor
-private func renderBubble(_ bubble: [UsageReading], fable: [UsageReading], now: Date) -> (rep: NSBitmapImageRep, layout: (inset: CGFloat, gap: CGFloat, meterWidth: CGFloat, width: CGFloat)) {
+private func renderBubble(_ bubble: [UsageReading], fable: [UsageReading], now: Date, height: CGFloat = dockHeight,
+                          theme: DocksideTheme = .material)
+    -> (rep: NSBitmapImageRep, layout: (inset: CGFloat, gap: CGFloat, columnWidth: CGFloat, width: CGFloat)) {
     _ = NSApplication.shared
-    let widths = BubblePanel.meterWidths(height: dockHeight, readings: bubble)
-    let layout = BubblePanel.meterLayout(height: dockHeight, available: 4000, count: bubble.count,
-                                         naturalMeterWidth: widths.natural,
-                                         minimumMeterWidth: widths.minimum)!
-    let view = UsageMetersView(frame: NSRect(x: 0, y: 0, width: layout.width, height: dockHeight))
+    let layout = BubblePanel.normalLayout(height: height, count: BubblePanel.groups(bubble).count)
+    let view = UsageMetersView(frame: NSRect(x: 0, y: 0, width: layout.width, height: height))
     view.appearance = NSAppearance(named: .darkAqua)
     view.readings = bubble
     view.fableReadings = fable
+    view.theme = theme
     view.now = now
     return (draw(view), layout)
 }
@@ -151,33 +152,57 @@ private func difference(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> (x: Clo
     return (x0...x1, y0...y1)
 }
 
-/// Proves the sub-bar under the meter at `index`: nothing else changes, and its fill and color.
+/// Pixel rows (4x, y down) of a span given in points from the bottom of a bubble `height` tall.
+private func rows(_ low: CGFloat, _ high: CGFloat, height: CGFloat) -> ClosedRange<Int> {
+    Int(((height - high) * CGFloat(scale)).rounded())...Int(((height - low) * CGFloat(scale)).rounded())
+}
+
+/// Counts pixels near `color` within points x0...x1 across the points y0...y1 of a render.
+private func count(_ rep: NSBitmapImageRep, _ color: String, x: ClosedRange<CGFloat>, y: ClosedRange<CGFloat>,
+                   height: CGFloat) -> Int {
+    var total = 0
+    let r = rows(y.lowerBound, y.upperBound, height: height)
+    for py in r { for px in Int(x.lowerBound * CGFloat(scale))..<Int(x.upperBound * CGFloat(scale)) {
+        if near(pixel(rep, px, py), color) { total += 1 }
+    } }
+    return total
+}
+
+/// Proves the Fable micro-bar under the weekly meter of group `index`: nothing else changes,
+/// it is exactly the bar's width (never in the % column), 2 points tall at y 7-9 (scaled), clear of
+/// the weekly pace needle, and filled to `share` in the Fable color.
 @MainActor
 private func proveSubBar(bubble: [UsageReading], fable: [UsageReading], index: Int, share: Double, now: Date,
-                         trackBetween: Bool = true) -> String {
-    let plain = renderBubble(bubble, fable: [], now: now)
-    let with = renderBubble(bubble, fable: fable, now: now)
+                         height: CGFloat = dockHeight) -> String {
+    let plain = renderBubble(bubble, fable: [], now: now, height: height)
+    let with = renderBubble(bubble, fable: fable, now: now, height: height)
     let diff = difference(plain.rep, with.rep)!
-    let meterX = Int(((plain.layout.inset + CGFloat(index) * (plain.layout.meterWidth + plain.layout.gap))
+    let s = BubblePanel.scale(height)
+    let barW = (60 * s).rounded()
+    let meterX = Int(((plain.layout.inset + CGFloat(index) * (plain.layout.columnWidth + plain.layout.gap))
                       * CGFloat(scale)).rounded())
-    let meterW = Int((plain.layout.meterWidth * CGFloat(scale)).rounded())
-    // Every changed pixel sits in the strip under that one meter's bar, as wide as the meter.
-    assert(abs(diff.x.lowerBound - meterX) <= 2 && abs(diff.x.upperBound - (meterX + meterW)) <= 2,
-           "\(diff.x) vs \(meterX)+\(meterW)")
-    let strip = diff.y.upperBound - diff.y.lowerBound + 1
-    assert(abs(strip - Int(1.5 * Double(scale))) <= 2, "Material Fable strip spans \(strip) pixels")
+    // Every changed pixel sits in one strip, as wide as the bar and no wider.
+    assert(abs(diff.x.lowerBound - meterX) <= 2 && abs(diff.x.upperBound + 1 - (meterX + Int(barW) * scale)) <= 2,
+           "\(diff.x) vs \(meterX)+\(Int(barW) * scale)")
+    let strip = rows(7 * s, 9 * s, height: height)
+    assert(abs(diff.y.lowerBound - strip.lowerBound) <= 2 && abs(diff.y.upperBound - strip.upperBound) <= 2,
+           "strip \(diff.y) vs \(strip)")
+    let thickness = diff.y.upperBound - diff.y.lowerBound + 1
+    assert(abs(thickness - Int(2 * s * CGFloat(scale))) <= 2, "Fable micro-bar spans \(thickness) pixels")
+    // The weekly needle's lowest pixel row is 10 points up: the micro-bar clears it by about a point.
+    let needleBottom = Int(((height - 10 * s) * CGFloat(scale)).rounded())
+    assert(diff.y.lowerBound - needleBottom >= Int(0.9 * s * CGFloat(scale)) - 1,
+           "micro-bar touches the weekly needle: \(needleBottom) vs \(diff.y.lowerBound)")
     // Fill fraction and colors along the strip's middle row.
     let row = (diff.y.lowerBound + diff.y.upperBound) / 2
     let samples = (diff.x.lowerBound...diff.x.upperBound).map { pixel(with.rep, $0, row) }
     let violetCount = samples.filter { near($0, violet) }.count
     let fraction = Double(violetCount) / Double(samples.count)
     assert(abs(fraction - share) < 0.03, "fill \(fraction)")
-    let track = DocksidePalette(dark: true).track
-    assert(track.alphaComponent == 0.16 && samples.prefix(5).contains { near($0, violet) })
-    assert(!samples.contains { near($0, "#D97757") || near($0, "#D9923F") })
-    // The rest of the bubble, meter by meter, is byte for byte what main draws.
+    assert(samples.prefix(5).contains { near($0, violet) })
+    assert(!samples.contains { near($0, "#E07850") || near($0, "#D9923F") })
     assert(with.rep.pixelsWide == plain.rep.pixelsWide)
-    return String(format: "sub-bar x %d-%d y %d-%d, fill %.2f, color %@", diff.x.lowerBound, diff.x.upperBound,
+    return String(format: "micro-bar x %d-%d y %d-%d, fill %.2f, color %@", diff.x.lowerBound, diff.x.upperBound,
                   diff.y.lowerBound, diff.y.upperBound, fraction, violet)
 }
 
@@ -193,34 +218,17 @@ private func hoverRowColors(_ readings: [UsageReading]) -> Set<String> {
     for y in 0..<rep.pixelsHigh { for x in 0..<rep.pixelsWide {
         let color = pixel(rep, x, y)
         if near(color, violet) { colors.insert(violet) }
-        if near(color, "#D97757") { colors.insert("#D97757") }
+        if near(color, "#E07850") { colors.insert("#E07850") }
+        if near(color, "#FFB89D") { colors.insert("#FFB89D") }
         if near(color, "#D9923F") { colors.insert("#D9923F") }
+        if near(color, workTint) { colors.insert(workTint) }
     } }
     return colors
 }
 
-/// Readings the main-account payload makes, built the way the poller builds them.
 @MainActor
 private func claudeReadings(_ json: String, observedAt: Date) -> [UsageReading] {
-    let decoded = response(json)
-    var readings: [UsageReading] = []
-    if let fiveHour = decoded.fiveHour {
-        readings.append(UsageReading(label: "Claude 5h", provider: .claude, duration: 5 * 3600,
-                                     used: fiveHour.utilization,
-                                     resetsAt: ISO8601DateFormatter().date(from: fiveHour.resetsAt ?? ""),
-                                     observedAt: observedAt, stateIsOK: true, account: "claude"))
-    }
-    if let sevenDay = decoded.sevenDay {
-        readings.append(UsageReading(label: "Claude", provider: .claude, duration: 7 * 86400,
-                                     used: sevenDay.utilization,
-                                     resetsAt: ISO8601DateFormatter().date(from: sevenDay.resetsAt ?? ""),
-                                     observedAt: observedAt, stateIsOK: true,
-                                     account: "claude", isWeekly: true))
-    }
-    if let fable = UsageClient.fableReading(from: decoded.limits, observedAt: observedAt) {
-        readings.append(fable)
-    }
-    return readings
+    UsageClient.claudeReadings(from: response(json), observedAt: observedAt)
 }
 
 @main
@@ -228,6 +236,13 @@ struct FableHoverCheck {
     @MainActor
     static func main() {
         let now = Date()
+        let fiveHourOnly = claudeReadings("""
+        {"five_hour":{"utilization":18,"resets_at":"2099-11-17T03:20:00Z"}}
+        """, observedAt: now)
+        let claudeGroups = BubblePanel.groups(fiveHourOnly)
+        assert(claudeGroups.map(\.name) == ["Claude"])
+        assert(claudeGroups[0].fiveHour?.share(at: now) == 0.18)
+        assert(claudeGroups[0].weekly?.account == UsageClient.claudeAccount && claudeGroups[0].weekly?.used == nil)
 
         // a. Main account: the hover card gains Claude Fable 0%, the bubble row does not.
         let main = claudeReadings(withFable, observedAt: now)
@@ -237,7 +252,7 @@ struct FableHoverCheck {
         assert(fable.hoverOnly)
         assert(fable.percentageText(at: now) == "0%", fable.percentageText(at: now))
         assert(fable.resetLine(at: now) != nil)
-        assert(hex(fable) == violet && hex(main[1]) == "#D97757", hex(fable))
+        assert(hex(fable) == violet && hex(main[1]) == "#E07850" && hex(main[0]) == "#FFB89D", hex(fable))
         print("a. with Fable -> hover \(describe(hover(main))); bubble \(describe(bubble(main))); "
               + "Claude Fable \(fable.percentageText(at: now)) resets in \(fable.resetLine(at: now)!) color \(hex(fable))")
 
@@ -321,10 +336,17 @@ struct FableHoverCheck {
         assert(bubble(withRow).count == 5 && mainRow.count == 5)
         let hoverExtra = hover(withRow).filter { $0.hoverOnly }.map(\.label)
         assert(hoverExtra == ["Claude Fable", "Studio Fable"], "\(hoverExtra)")
-        let before = BubblePanel.compactMeterLayout(available: 1000, count: bubble(mainRow).count)!
-        let after = BubblePanel.compactMeterLayout(available: 1000, count: bubble(withRow).count)!
-        assert(before.width == 268 && after.width == before.width, "\(before.width) \(after.width)")
-        print("f. five accounts, one Fable-only -> bubble \(describe(bubble(withRow))); "
+        // Five readings are three accounts: the bubble counts and sizes by account.
+        let mainGroups = BubblePanel.groups(bubble(mainRow)),
+            withGroups = BubblePanel.groups(bubble(withRow), fable: withRow.filter(\.hoverOnly))
+        assert(mainGroups.map(\.name) == ["Claude", "Work", "Studio"] && withGroups.map(\.name) == mainGroups.map(\.name))
+        let before = BubblePanel.compactMeterLayout(available: 1000, count: mainGroups.count)!
+        let after = BubblePanel.compactMeterLayout(available: 1000, count: withGroups.count)!
+        assert(before.width == 216 && after.width == before.width, "\(before.width) \(after.width)")
+        assert(BubblePanel.normalMinimum(height: 50, count: mainGroups.count) == BubblePanel.normalMinimum(height: 50, count: withGroups.count))
+        // Claude has Fable, Studio's Fable never attaches to its empty placeholder, Work has none here.
+        assert(withGroups.map { $0.fable != nil } == [true, false, false], "\(withGroups.map { $0.fable != nil })")
+        print("f. five readings, three accounts, one Fable-only -> bubble \(describe(bubble(withRow))); "
               + String(format: "compact %.0fpt on main and %.0fpt here; hover adds ", before.width, after.width)
               + hoverExtra.joined(separator: ", "))
 
@@ -341,23 +363,24 @@ struct FableHoverCheck {
         let workColor = UsageReading.Provider.feed(colorHex: "#D9923F")
         let claudeBubble = [reading("Claude 5h", .claude, 18, hours: 3, account: "claude"), reading("Claude", .claude, 41, hours: 0, week: true, account: "claude")]
         let claudeFable = reading("Claude Fable", .claude, 46, hours: 0, week: true, hoverOnly: true, account: "claude")
-        assert(BubblePanel.fableReading(for: claudeBubble[1], in: [claudeFable]) != nil)
-        assert(BubblePanel.fableReading(for: claudeBubble[0], in: [claudeFable]) == nil)
-        let claudeProof = proveSubBar(bubble: claudeBubble, fable: [claudeFable], index: 1, share: 0.46, now: now)
-        let sameWidths = BubblePanel.meterWidths(height: dockHeight, readings: claudeBubble)
-        assert(sameWidths.natural == BubblePanel.meterWidths(height: dockHeight, readings: bubble(claudeBubble + [claudeFable])).natural)
+        let claudeGroup = BubblePanel.groups(claudeBubble, fable: [claudeFable])
+        assert(claudeGroup.count == 1 && claudeGroup[0].fable != nil && claudeGroup[0].fiveHour?.label == "Claude 5h"
+               && claudeGroup[0].weekly?.label == "Claude")
+        let claudeProof = proveSubBar(bubble: claudeBubble, fable: [claudeFable], index: 0, share: 0.46, now: now)
+        assert(BubblePanel.normalMinimum(height: dockHeight, count: BubblePanel.groups(claudeBubble).count)
+               == BubblePanel.normalMinimum(height: dockHeight, count: BubblePanel.groups(bubble(claudeBubble + [claudeFable])).count))
         assert(describe(bubble(claudeBubble + [claudeFable])) == "Claude 5h=18 Claude=41")
         let hoverClaude = hoverRowColors(claudeBubble + [claudeFable])
-        assert(hoverClaude == [violet, "#D97757"], "\(hoverClaude)")
-        print("g. Claude Fable 46 -> bubble meters Claude 5h, Claude (2, widths unchanged); \(claudeProof); "
+        assert(hoverClaude == [violet, "#E07850", "#FFB89D"], "\(hoverClaude)")
+        print("g. Claude Fable 46 -> one Claude account (5h over weekly, widths unchanged); \(claudeProof); "
               + "hover Fable row \(hex(claudeFable))")
 
         // h. The same for the feed account Work.
         let workBubble = [reading("Work 5h", workColor, 7, hours: 2, account: "feed:Work"), reading("Work", workColor, 3, hours: 0, week: true, account: "feed:Work")]
         let workFable = reading("Work Fable", workColor, 46, hours: 0, week: true, hoverOnly: true, account: "feed:Work")
-        let workProof = proveSubBar(bubble: workBubble, fable: [workFable], index: 1, share: 0.46, now: now)
+        let workProof = proveSubBar(bubble: workBubble, fable: [workFable], index: 0, share: 0.46, now: now)
         let hoverWork = hoverRowColors(workBubble + [workFable])
-        assert(hoverWork == [violet, "#D9923F"], "\(hoverWork)")
+        assert(hoverWork == [violet, "#D9923F", workTint], "\(hoverWork)")
         print("h. Work Fable 46 -> bubble meters Work 5h, Work; \(workProof); hover Fable row \(hex(workFable))")
 
         // i. No Fable reading for the account: the drawing is untouched, pixel for pixel.
@@ -380,21 +403,60 @@ struct FableHoverCheck {
         assert(describe(bubble(twin)) == "Work 5h=7 Work 5h=3", describe(bubble(twin)))
         let twinBubble = bubble(twin), twinFable = twin.filter { $0.hoverOnly }
         assert(twinFable.count == 1)
-        assert(BubblePanel.fableReading(for: twinBubble[0], in: twinFable) == nil)
-        assert(BubblePanel.fableReading(for: twinBubble[1], in: twinFable) != nil)
+        let twinGroups = BubblePanel.groups(twinBubble, fable: twinFable)
+        assert(twinGroups.count == 2 && twinGroups[0].fable == nil && twinGroups[1].fable != nil)
+        assert(twinGroups.map(\.name) == ["Work", "Work 5h"])
+        assert(twinGroups[0].fiveHour != nil && twinGroups[0].weekly == nil)
+        assert(twinGroups[1].weekly != nil && twinGroups[1].fiveHour == nil)
         let twinProof = proveSubBar(bubble: twinBubble, fable: twinFable, index: 1, share: 0.46, now: now)
-        print("k. Work + Work 5h -> five-hour meter of Work none; Work 5h weekly meter only; \(twinProof)")
+        print("k. Work + Work 5h -> five-hour-only Work gets none; Work 5h weekly account only; \(twinProof)")
 
         // l. A Fable-only account: its empty placeholder draws no sub-bar, the hover row stays.
         let only = UsageClient.feedReadings(from: accounts(fableOnlyFeed), names: ["Studio"])
         assert(describe(bubble(only)) == "Studio=--" && hover(only).filter { $0.hoverOnly }.count == 1)
-        assert(BubblePanel.fableReading(for: bubble(only)[0], in: only.filter { $0.hoverOnly }) == nil)
+        assert(BubblePanel.groups(bubble(only), fable: only.filter { $0.hoverOnly })[0].fable == nil)
         let onlyPlain = renderBubble(bubble(only), fable: [], now: now)
         assert(difference(onlyPlain.rep, renderBubble(bubble(only), fable: only.filter { $0.hoverOnly }, now: now).rep) == nil)
         // The same name with no weekly window, as a five-hour account, never gets one either.
         let fiveOnly = UsageClient.feedReadings(from: accounts(feedWithFable), names: ["Work"])
-        assert(BubblePanel.fableReading(for: fiveOnly[0], in: fiveOnly.filter { $0.hoverOnly }) == nil)
+        assert(BubblePanel.groups([fiveOnly[0]], fable: fiveOnly.filter { $0.hoverOnly })[0].fable == nil)
         print("l. Fable-only Studio -> bubble Studio=--, no sub-bar (pixels identical), hover row Studio Fable kept")
+
+        // m. The stacked geometry, from real drawing at 48, 50 and 58 points, in the ticks and material
+        //    themes: five-hour tint above rich weekly, needles overhanging 1.5pt, nothing in the gaps.
+        let stackedBubble = claudeBubble + [reading("Codex", .codex, 61, hours: 0, week: true, account: "feed:Codex")]
+        let stackedFable = [claudeFable]
+        for height in [CGFloat(48), 50, 58] {
+            for theme in [DocksideTheme.ticks, .material] {
+                let s = BubblePanel.scale(height)
+                let render = renderBubble(stackedBubble, fable: stackedFable, now: now, height: height, theme: theme)
+                let layout = render.layout
+                let barW = (60 * s).rounded()
+                let columns = [layout.inset, layout.inset + layout.columnWidth + layout.gap]
+                let claudeX = columns[0]...(columns[0] + barW), codexX = columns[1]...(columns[1] + barW)
+                let tint5 = "#FFB89D", rich = "#E07850"
+                // Claude: five-hour lane (23.5-28.5) in the tint, weekly lane (11.5-16.5) in the rich color.
+                assert(count(render.rep, tint5, x: claudeX, y: (23.5 * s)...(28.5 * s), height: height) > 20, "5h lane \(height) \(theme)")
+                assert(count(render.rep, rich, x: claudeX, y: (11.5 * s)...(16.5 * s), height: height) > 20, "weekly lane \(height) \(theme)")
+                assert(count(render.rep, tint5, x: claudeX, y: (8 * s)...(18 * s), height: height) == 0, "tint in weekly lane")
+                assert(count(render.rep, rich, x: claudeX, y: (20 * s)...(32 * s), height: height) == 0, "rich color in 5h lane")
+                // Codex has no five-hour window: its 5h lane stays empty and its weekly bar is unbroken.
+                let codexRich = "#38D1C2"
+                assert(count(render.rep, codexRich, x: codexX, y: (20 * s)...(32 * s), height: height) == 0, "Codex 5h lane")
+                assert(count(render.rep, codexRich, x: codexX, y: (11.5 * s)...(16.5 * s), height: height) > 20)
+                // Pace needles in the primary color overhang each bar by 1.5pt, and the header carries text.
+                let primary = "#F5F5F7"
+                let needleX = columns[0]...(columns[0] + barW)
+                assert(count(render.rep, primary, x: needleX, y: (22 * s + 0.25)...(23.4 * s), height: height) > 0, "5h needle top overhang")
+                assert(count(render.rep, primary, x: needleX, y: (10 * s + 0.25)...(11.4 * s), height: height) > 0, "weekly needle bottom overhang")
+                assert(count(render.rep, primary, x: columns[0]...(columns[0] + layout.columnWidth), y: (32.5 * s)...(44 * s), height: height) > 20, "account name")
+                // Nothing between the weekly lane and the header besides the 5h lane, and no stray ink right of the percents.
+                assert(count(render.rep, violet, x: columns[0]...(columns[0] + layout.columnWidth), y: (7 * s)...(9 * s), height: height) > 0, "Fable micro-bar")
+                assert(count(render.rep, violet, x: (columns[0] + barW + 1)...(columns[0] + layout.columnWidth), y: 0...height, height: height) == 0,
+                       "Fable color entered the percent column")
+            }
+        }
+        print("m. stacked 5h over weekly at 48/50/58pt: tint and rich lanes, empty 5h lane for Codex, needle overhang, micro-bar in the bar column only")
 
         // j. Sample bubble for the designer, when a path is given.
         if let path = ProcessInfo.processInfo.environment["DOCKSIDE_SUBBAR_PNG"] {
