@@ -50,16 +50,18 @@ struct CompactLayoutCheck {
 
         // Normal geometry, from the spec at 48, 50 and 58 points.
         for (height, column, inset, gap, total): (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) in
-            [(48, 91, 12.5, 10.5, 420.5), (50, 92, 13, 11, 427), (58, 107, 15, 13, 497)] {
+            [(48, 104, 12.5, 10.5, 472.5), (50, 106, 13, 11, 483), (58, 122, 15, 13, 557)] {
             let layout = BubblePanel.normalLayout(height: height, count: 4)
             assert(layout.columnWidth == column && layout.inset == inset && layout.gap == gap && layout.width == total,
                    "\(height)pt: \(layout)")
             let s = BubblePanel.scale(height)
-            let bar = (60 * s).rounded(), toPercent = (4 * s).rounded()
-            assert(layout.columnWidth - bar - toPercent >= 28, "\(height)pt percent column")
+            let bar = (62 * s).rounded(), toPercent = (5 * s).rounded()
+            let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5 * s, weight: .bold)
+            assert(ceil(textSize("100%", font: percentFont).width) <= layout.columnWidth - bar - toPercent,
+                   "\(height)pt percent column must fit 100% at full size")
         }
         let normal = BubblePanel.normalMinimum(height: 58, count: groups.count)
-        assert(normal == 497)
+        assert(normal == 557)
 
         let compact = BubblePanel.compactMeterLayout(available: 194, count: 4)!
         assert(BubblePanel.compactMinimum(count: 4) == 194)
@@ -106,9 +108,8 @@ struct CompactLayoutCheck {
                                  label: "Show Desktop", tooltip: "", enabled: true, toggled: false,
                                  symbol: nil, registrationOrder: 0)
         _ = NSApplication.shared
-        // At 2x, 50.26pt becomes 50.5pt. A 427pt gap must choose compact, while a
-        // 431pt gap must draw the full normal layout at exactly its measured size.
-        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(427, .compact, 224), (431, .normal, 431)] {
+        // At 2x, 50.26pt becomes 50.5pt and needs 487pt for the full normal layout.
+        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(483, .compact, 224), (487, .normal, 487)] {
             let dock = DockLocation(frame: NSRect(x: available + 12, y: 4, width: 400, height: 50.26),
                                     orientation: .bottom, screenFrame: NSRect(x: 0, y: 0, width: 1200, height: 800),
                                     backingScale: 2)
@@ -159,10 +160,10 @@ struct CompactLayoutCheck {
         }
         for theme in DocksideTheme.allCases {
             statsView.setTheme(theme)
-            // One proportional width in every theme: 4.62x normal, 3.96x compact.
-            assert(abs(statsView.width(for: 50, compact: false) - 231) < 0.001)
-            assert(abs(statsView.width(for: 58, compact: false) - 267.96) < 0.001)
-            assert(abs(statsView.width(for: 50, compact: true) - 198) < 0.001)
+            // One proportional width in every theme: 5.40x normal, 4.50x compact.
+            assert(abs(statsView.width(for: 50, compact: false) - 270) < 0.001)
+            assert(abs(statsView.width(for: 58, compact: false) - 313.2) < 0.001)
+            assert(abs(statsView.width(for: 50, compact: true) - 225) < 0.001)
             for (height, pinchedPlus): (CGFloat, CGFloat) in [(58, 120), (48, 110)] {
                 let normal = statsView.width(for: height, compact: false)
                 let compact = statsView.width(for: height, compact: true)
@@ -216,7 +217,7 @@ struct CompactLayoutCheck {
                 assert(containsColor(palette.swap(.grinding), in: statsView), "\(theme) \(stage) lost active swap")
             }
         }
-        // The cockpit, rendered: colors, no flat white, and three disjoint bands per cell.
+        // The cockpit, rendered: colors and no flat white in the thermal bar.
         for theme in DocksideTheme.allCases {
             for dark in [true, false] {
                 let palette = DocksidePalette(dark: dark)
@@ -234,11 +235,11 @@ struct CompactLayoutCheck {
                                                swapWriteBytesPerSec: 0, memoryPressureLevel: .normal))
                 let name = "\(theme) \(dark ? "dark" : "light")"
                 let width = view.bounds.width
-                let cpu = NSRect(x: 0, y: 0, width: width * 0.208, height: 50)
-                let gpu = NSRect(x: width * 0.208, y: 0, width: width * 0.208, height: 50)
-                let ram = NSRect(x: width * 0.416, y: 0, width: width * 0.359, height: 50)
-                let temp = NSRect(x: width * 0.775, y: 0, width: width * 0.225, height: 50)
-                assert(abs(cpu.width - 48) < 0.2 && abs(ram.width - 83) < 0.2 && abs(temp.width - 52) < 0.2)
+                let cpu = NSRect(x: 0, y: 0, width: width * 0.215, height: 50)
+                let gpu = NSRect(x: width * 0.215, y: 0, width: width * 0.215, height: 50)
+                let ram = NSRect(x: width * 0.430, y: 0, width: width * 0.355, height: 50)
+                let temp = NSRect(x: width * 0.785, y: 0, width: width * 0.215, height: 50)
+                assert(abs(cpu.width - 58) < 0.2 && abs(ram.width - 96) < 0.2 && abs(temp.width - 58) < 0.2)
                 assert(containsColor(palette.cpu, in: view, region: cpu), "\(name) lost CPU cyan-teal")
                 assert(containsColor(palette.gpu, in: view, region: gpu), "\(name) lost GPU cobalt")
                 assert(containsColor(palette.ramPhysical, in: view, region: ram), "\(name) lost RAM coral")
@@ -246,25 +247,17 @@ struct CompactLayoutCheck {
                 assert(containsColor(palette.swap(.cold), in: view, region: ram), "\(name) lost parked indigo swap")
                 assert(containsColor(palette.thermal(52), in: view, region: temp), "\(name) lost the 52C thermal color")
                 // Lit temperature pixels are never white or gray: the bar is always colored.
-                for pixel in pixels(of: view, region: NSRect(x: temp.minX, y: 19.5, width: temp.width, height: 8)) {
+                for pixel in pixels(of: view, region: NSRect(x: temp.minX, y: 19, width: temp.width, height: 8)) {
                     let spread = max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent)
                         - min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent)
                     assert(spread > 0.12, "\(name) TEMP bar drew a neutral pixel")
                 }
-                // Disjoint bands: nothing is drawn in the gaps between readout, instrument and label.
-                for cell in [cpu, gpu] {
-                    assert(!hasInk(view, NSRect(x: cell.minX + 1.5, y: 16.7, width: cell.width - 3, height: 0.6)),
-                           "\(name) ink between the arch and its label")
-                }
-                assert(!hasInk(view, NSRect(x: temp.minX + 1.5, y: 17.2, width: temp.width - 3, height: 2)),
-                       "\(name) ink between the TEMP bar and label")
-                assert(!hasInk(view, NSRect(x: temp.minX + 1.5, y: 27.8, width: temp.width - 3, height: 1.4)),
-                       "\(name) ink between the TEMP readout and bar")
-                assert(hasInk(view, NSRect(x: temp.minX, y: 6.5, width: temp.width, height: 10)), "\(name) TEMP label missing")
-                assert(hasInk(view, NSRect(x: temp.minX, y: 29.5, width: temp.width, height: 14.5)), "\(name) TEMP readout missing")
-                assert(hasInk(view, NSRect(x: ram.minX, y: 6.5, width: ram.width, height: 10)), "\(name) RAM pill missing")
+                assert(hasInk(view, NSRect(x: temp.minX, y: 3.5, width: temp.width, height: 13)), "\(name) TEMP label missing")
+                assert(hasInk(view, NSRect(x: temp.minX, y: 30, width: temp.width, height: 16.5)), "\(name) TEMP readout missing")
+                assert(hasInk(view, NSRect(x: ram.minX, y: 4, width: ram.width, height: 12)), "\(name) RAM pill missing")
                 assert((view.accessibilityValue() as? String)?.contains("COMP · 11.7G comp") == true)
             }
+            checkCockpitBands(theme: theme)
         }
         // All four rail sizes reach 96% at 97C and retain the colored track without a sensor.
         do {
@@ -283,7 +276,7 @@ struct CompactLayoutCheck {
                 let rail: NSRect = switch stage {
                 case .pinched: NSRect(x: width * 0.875 - 1.5, y: 8, width: 3, height: 24)
                 case .micro: NSRect(x: 6, y: 13.5, width: 12, height: 2)
-                default: NSRect(x: width * 0.775 + 4, y: 21.5, width: width * 0.225 - 8, height: 4)
+                default: NSRect(x: width * 0.785 + 4, y: 21, width: width * 0.215 - 8, height: 4)
                 }
                 func sample(_ fraction: CGFloat) -> NSRect {
                     let x = vertical ? rail.midX : rail.minX + rail.width * fraction
@@ -302,15 +295,15 @@ struct CompactLayoutCheck {
         }
         // The wall divider is a primary-colored line across the bay, above and below its pipeline.
         do {
-            let view = SystemStatsView(frame: NSRect(x: 0, y: 0, width: 231, height: 50))
+            let view = SystemStatsView(frame: NSRect(x: 0, y: 0, width: 270, height: 50))
             view.appearance = NSAppearance(named: .darkAqua)
             view.setTheme(.ticks)
             view.setStage(.normal, location: nil)
             view.update(SystemStatsReading(memoryPercent: 40, physicalMemoryBytes: 40 << 30,
                                            memoryUsedBytes: 16 << 30, swapWriteBytesPerSec: 0))
-            let wallX = 231 * 0.416 + (231 * 0.359 - 8) * MemoryGauge.wall + 4
-            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 17.6, width: 1.4, height: 1.5)), "wall misses its lower overhang")
-            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 27.9, width: 1.4, height: 1.5)), "wall misses its upper overhang")
+            let wallX = 270 * 0.430 + (270 * 0.355 - 8) * MemoryGauge.wall + 4
+            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 17.75, width: 1.4, height: 1)), "wall misses its lower overhang")
+            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 27.25, width: 1.4, height: 1)), "wall misses its upper overhang")
         }
 
         statsView.setTemperatureUnit(.fahrenheit)
@@ -368,6 +361,76 @@ struct CompactLayoutCheck {
         print("Dock ladders with and without desktop, four grouped accounts at 48/50/58pt, compact and pinched cells, never above the Dock, hysteresis, backing pixels, hover clamping, glass corners, cockpit colors and disjoint bands, RAM colors and captions, retained stats and text alignment passed")
     }
 
+    @MainActor private static func checkCockpitBands(theme: DocksideTheme) {
+        let view = SystemStatsView(frame: .zero)
+        view.appearance = NSAppearance(named: .darkAqua)
+        view.setTheme(theme)
+        view.setTemperatureUnit(.fahrenheit)
+        view.update(SystemStatsReading(cpuPercent: 100, gpuPercent: 100, memoryPercent: 78,
+                                       temperatureCelsius: 88, swapUsedBytes: 14 << 30,
+                                       physicalMemoryBytes: 40 << 30, memoryUsedBytes: 31 << 30,
+                                       swapWriteBytesPerSec: 0))
+        let edges: [CGFloat] = [0, 0.215, 0.430, 0.785, 1]
+        for height: CGFloat in [48, 50, 58] {
+            let s = height / 50
+            for stage in [DockStage.normal, .compact] {
+                let width = view.width(for: height, compact: stage == .compact)
+                view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+                view.setStage(stage, location: nil)
+                let image = render(view)
+                for index in 0..<4 {
+                    let cell = NSRect(x: edges[index] * width, y: 0,
+                                      width: (edges[index + 1] - edges[index]) * width, height: height)
+                    let arch = index < 2 && theme != .material
+                    let context = "\(height)pt \(theme) \(stage) cell \(index)"
+                    func ink(_ y: CGFloat, _ h: CGFloat) -> [NSColor] {
+                        pixels(of: image, region: NSRect(x: cell.minX + 2, y: y * s, width: cell.width - 4,
+                                                        height: h * s), minimumAlpha: 0.04)
+                    }
+                    assert(!ink(3.5, 13).isEmpty && !ink(19, 8).isEmpty && !ink(30, 16.5).isEmpty, context)
+                    if !arch {
+                        let ram = index == 2
+                        // Leave a raster pixel between the sample and either antialiased edge.
+                        assert(ink(16.85, ram ? 0.25 : 1.7).isEmpty, "Lower band overlap: \(context)")
+                        assert(ink(ram ? 28.85 : 27.4, ram ? 0.8 : 2.2).isEmpty, "Upper band overlap: \(context)")
+                    } else {
+                        assert(ink(16.65, 0.12).isEmpty, "Arch collided with its label: \(context)")
+                        assert(ink(47.5, 2.5).isEmpty, "Arch reached the top edge: \(context)")
+                    }
+                    if height == 50, stage == .normal {
+                        let palette = DocksidePalette(dark: true)
+                        let reference = StatsTextCheckView(frame: view.bounds)
+                        reference.color = palette.secondary
+                        reference.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+                        reference.text = ["CPU", "GPU", "RAM", "TEMP"][index]
+                        reference.alignment = index < 2 ? .center : .left
+                        reference.line = NSRect(x: cell.minX + (index < 2 ? 0 : 4), y: 3.5,
+                                                width: cell.width - (index < 2 ? 0 : 8), height: 13)
+                        let labelRegion = reference.line.insetBy(dx: index < 2 ? 2 : 0, dy: 0)
+                        let labelInk = pixels(of: reference, region: labelRegion, minimumAlpha: 0.04)
+                        assert(!labelInk.isEmpty && pixels(of: image, region: labelRegion, minimumAlpha: 0.04) == labelInk,
+                               "Expected a 10pt label: \(context)")
+                        if arch {
+                            // The worst-case string must fit inside the arch, including the pixel corners.
+                            let inner: CGFloat = 27 - 4.8 - (theme == .pixel ? 0.75 : 0)
+                            let chord = 2 * sqrt(inner * inner - 11 * 11) - 1
+                            reference.font = fittedMeterFont("100%", width: chord, size: 12.5, weight: .bold)
+                            assert(reference.font.pointSize >= 11, "Small arch readout: \(reference.font.pointSize)pt")
+                            reference.color = palette.primary
+                            reference.text = "100%"
+                            reference.line = NSRect(x: cell.midX - chord / 2, y: 17, width: chord, height: 15.5)
+                            let readout = pixels(of: reference, region: reference.line, minimumAlpha: 0.9)
+                            let actual = pixels(of: image, region: reference.line, minimumAlpha: 0.9).filter {
+                                DocksidePalette.luminance($0) > 0.79
+                            }
+                            assert(!readout.isEmpty && actual == readout, "Incomplete arch readout: \(context)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor private static func render(_ view: NSView) -> NSBitmapImageRep {
         let size = view.bounds.size
         let scale = 3
@@ -384,9 +447,11 @@ struct CompactLayoutCheck {
 
     /// Pixels of a rendered view inside a rect given in view points, y up.
     @MainActor private static func pixels(of view: NSView, region: NSRect? = nil, minimumAlpha: CGFloat = 0.9) -> [NSColor] {
-        let image = render(view)
+        pixels(of: render(view), region: region ?? view.bounds, minimumAlpha: minimumAlpha)
+    }
+
+    private static func pixels(of image: NSBitmapImageRep, region rect: NSRect, minimumAlpha: CGFloat) -> [NSColor] {
         let scale = CGFloat(image.pixelsWide) / image.size.width
-        let rect = region ?? view.bounds
         let x0 = max(0, Int((rect.minX * scale).rounded(.down))), x1 = min(image.pixelsWide, Int((rect.maxX * scale).rounded(.up)))
         let top = image.size.height
         let y0 = max(0, Int(((top - rect.maxY) * scale).rounded(.down))), y1 = min(image.pixelsHigh, Int(((top - rect.minY) * scale).rounded(.up)))
@@ -413,6 +478,18 @@ struct CompactLayoutCheck {
                 && abs(pixel.greenComponent - target.greenComponent) < 0.025
                 && abs(pixel.blueComponent - target.blueComponent) < 0.025
         }
+    }
+}
+
+private final class StatsTextCheckView: NSView {
+    var text = ""
+    var line = NSRect.zero
+    var font = NSFont.systemFont(ofSize: 10)
+    var color = NSColor.black
+    var alignment = NSTextAlignment.left
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawText(text, in: line, font: font, color: color, alignment: alignment)
     }
 }
 

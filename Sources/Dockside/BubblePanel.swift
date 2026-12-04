@@ -96,7 +96,7 @@ final class BubblePanel: NSPanel {
 
     fileprivate static func normalLayout(height: CGFloat, count: Int)
         -> (inset: CGFloat, gap: CGFloat, columnWidth: CGFloat, width: CGFloat) {
-        let column = max(80, interpolate(height, [(48, 91), (50, 92), (58, 107)]).rounded())
+        let column = max(80, interpolate(height, [(48, 104), (50, 106), (58, 122)]).rounded())
         let inset = max(8, (interpolate(height, [(48, 12.5), (50, 13), (58, 15)]) * 2).rounded() / 2)
         let gap = max(6, (interpolate(height, [(48, 10.5), (50, 11), (58, 13)]) * 2).rounded() / 2)
         let width = 2 * inset + CGFloat(count) * column + CGFloat(max(0, count - 1)) * gap
@@ -431,38 +431,50 @@ private final class UsageMetersView: NSView {
         guard bounds.width >= layout.width - 0.5 else { return }
         let s = BubblePanel.scale(height)
         let palette = docksidePalette
-        let barW = (60 * s).rounded()
-        let gapToPct = (4 * s).rounded()
+        let barW = (62 * s).rounded()
+        let gapToPct = (5 * s).rounded()
         let pctW = layout.columnWidth - barW - gapToPct
-        let nameFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
-        let resetFont = NSFont.systemFont(ofSize: 8 * s, weight: .regular)
-        let headerRect = NSRect(x: 0, y: 32.5 * s, width: layout.columnWidth, height: 11.5 * s)
-        let baselineShift = nameFont.ascender - resetFont.ascender
+        let resetFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
 
         for (index, group) in groups.enumerated() {
             let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
+            let stacked = group.fiveHour != nil && group.weekly != nil
+            let hasFable = group.fable != nil
+            let headerY: CGFloat = (stacked ? 34 : hasFable ? 29 : 27) * s
+            let headerHeight: CGFloat = (stacked ? 13.5 : 14.5) * s
+            let nameFont = NSFont.systemFont(ofSize: (stacked ? 11.5 : 12) * s, weight: .semibold)
+            let baselineShift = nameFont.ascender - resetFont.ascender
             let resets = group.readings.compactMap { $0.compactReset(at: now) }
             let reset = resets.joined(separator: " \u{00B7} ")
             let resetWidth = reset.isEmpty ? 0 : ceil(textSize(reset, font: resetFont).width)
             let nameWidth = min(ceil(textSize(group.name, font: nameFont).width),
                                 max(0, layout.columnWidth - resetWidth - (resetWidth > 0 ? 4 : 0)))
-            drawText(group.name, in: NSRect(x: x, y: headerRect.minY, width: nameWidth, height: headerRect.height),
+            drawText(group.name, in: NSRect(x: x, y: headerY, width: nameWidth, height: headerHeight),
                      font: nameFont, color: palette.primary)
             if resetWidth > 0 {
-                drawText(reset, in: NSRect(x: x + layout.columnWidth - resetWidth, y: headerRect.minY - baselineShift,
-                                           width: resetWidth, height: headerRect.height),
+                drawText(reset, in: NSRect(x: x + layout.columnWidth - resetWidth, y: headerY,
+                                           width: resetWidth, height: headerHeight - baselineShift),
                          font: resetFont, color: palette.resetText, alignment: .right)
             }
-            if let fiveHour = group.fiveHour {
-                drawLane(fiveHour, color: palette.fiveHour(group.provider), x: x, barW: barW, pctW: pctW,
-                         gapToPct: gapToPct, barY: 23.5 * s, pctY: 20 * s, s: s, now: now, palette: palette)
+
+            func drawWindow(_ reading: UsageReading, color: NSColor, barY: CGFloat, barHeight: CGFloat, pctY: CGFloat) {
+                let bar = NSRect(x: x, y: barY * s, width: barW, height: barHeight * s)
+                let percentage = NSRect(x: x + barW + gapToPct, y: pctY * s, width: pctW,
+                                        height: (stacked ? 13.5 : 15) * s)
+                drawLane(reading, color: color, bar: bar, percentage: percentage,
+                         percentSize: (stacked ? 11.5 : 12.5) * s, scale: s, now: now, palette: palette)
             }
-            if let weekly = group.weekly {
-                drawLane(weekly, color: palette.provider(group.provider), x: x, barW: barW, pctW: pctW,
-                         gapToPct: gapToPct, barY: 11.5 * s, pctY: 8 * s, s: s, now: now, palette: palette)
+            if let fiveHour = group.fiveHour, let weekly = group.weekly {
+                drawWindow(fiveHour, color: palette.fiveHour(group.provider), barY: 23.5, barHeight: 5.5, pctY: 19.5)
+                drawWindow(weekly, color: palette.provider(group.provider), barY: 10.5, barHeight: 5.5, pctY: 6.5)
+            } else if let lead = group.lead {
+                let color = group.weekly == nil ? palette.fiveHour(group.provider) : palette.provider(group.provider)
+                drawWindow(lead, color: color, barY: hasFable ? 15.5 : 13.5,
+                           barHeight: hasFable ? 6 : 6.5, pctY: hasFable ? 11.5 : 9.5)
             }
-            if group.fable != nil, let fable = group.fable {
-                drawFableMicroBar(fable, x: x, barW: barW, y: 7 * s, height: 2 * s, now: now, palette: palette)
+            if let fable = group.fable {
+                drawFableMicroBar(fable, x: x, barW: barW, y: (stacked ? 4 : 7) * s, height: 2.5 * s,
+                                  now: now, palette: palette)
             }
             if theme == .material, index + 1 < groups.count {
                 palette.border.setFill()
@@ -472,10 +484,8 @@ private final class UsageMetersView: NSView {
         }
     }
 
-    private func drawLane(_ reading: UsageReading, color: NSColor, x: CGFloat, barW: CGFloat, pctW: CGFloat,
-                          gapToPct: CGFloat, barY: CGFloat, pctY: CGFloat, s: CGFloat, now: Date,
-                          palette: DocksidePalette) {
-        let bar = NSRect(x: x, y: barY, width: barW, height: 5 * s)
+    private func drawLane(_ reading: UsageReading, color: NSColor, bar: NSRect, percentage: NSRect,
+                          percentSize: CGFloat, scale s: CGFloat, now: Date, palette: DocksidePalette) {
         let share = reading.share(at: now)
         let pace = reading.pace(at: now)
         let needleWidth = 1.5 * s
@@ -494,18 +504,14 @@ private final class UsageMetersView: NSView {
         }
         let percent = reading.percentageText(at: now)
         let nearLimit = (share ?? 0) >= 0.9
-        var size = 10 * s
-        var font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: nearLimit ? .bold : .semibold)
-        while size > 6, ceil(textSize(percent, font: font).width) > pctW {
-            size -= 0.5
-            font = NSFont.monospacedDigitSystemFont(ofSize: size, weight: nearLimit ? .bold : .semibold)
-        }
+        let font = fittedMeterFont(percent, width: percentage.width, size: percentSize,
+                                   weight: nearLimit ? .bold : .semibold)
         let percentColor = nearLimit ? palette.usageText(reading.provider, fiveHour: reading.isFiveHour) : palette.primary
-        drawText(percent, in: NSRect(x: x + barW + gapToPct, y: pctY, width: pctW, height: 12 * s),
-                 font: font, color: share == nil ? palette.tertiary : percentColor, alignment: .right)
+        drawText(percent, in: percentage, font: font, color: share == nil ? palette.secondary : percentColor,
+                 alignment: .right)
     }
 
-    /// The Fable weekly window: a 2-point strip under the weekly bar, never wider than the bar.
+    /// The Fable weekly window: a thin strip under the weekly bar.
     private func drawFableMicroBar(_ fable: UsageReading, x: CGFloat, barW: CGFloat, y: CGFloat, height: CGFloat,
                                    now: Date, palette: DocksidePalette) {
         let rect = NSRect(x: x, y: y, width: barW, height: height)
@@ -534,9 +540,9 @@ private final class UsageMetersView: NSView {
         guard let layout = BubblePanel.compactMeterLayout(available: bounds.width, count: count) else { return }
         let height = bounds.height
         let verticalInset = min(4, height * 0.07)
-        let nameFont = NSFont.systemFont(ofSize: min(10, max(7.5, layout.meterWidth * 0.22)), weight: .medium)
+        let nameFont = NSFont.systemFont(ofSize: min(11, max(7.5, layout.meterWidth * 0.22)), weight: .medium)
         let percentFont = NSFont.monospacedDigitSystemFont(
-            ofSize: min(11, max(8, layout.meterWidth * 0.22)), weight: .semibold)
+            ofSize: min(12, max(8, layout.meterWidth * 0.22)), weight: .semibold)
         let nameHeight = fontHeight(nameFont)
         let percentHeight = fontHeight(percentFont)
         let labelGap = max(1, height * 0.018)

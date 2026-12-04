@@ -87,24 +87,24 @@ private let canvas = NSColor(srgbRed: 15 / 255.0, green: 19 / 255.0, blue: 26 / 
 private let scale = 4
 private let dockHeight: CGFloat = 50
 
-/// The bubble meters drawn the way the app draws them, dark appearance, on a plate, at 4x.
+/// The bubble meters drawn the way the app draws them, on a plate, at 4x.
 @MainActor
 private func renderBubble(_ bubble: [UsageReading], fable: [UsageReading], now: Date, height: CGFloat = dockHeight,
-                          theme: DocksideTheme = .material)
+                          theme: DocksideTheme = .material, dark: Bool = true)
     -> (rep: NSBitmapImageRep, layout: (inset: CGFloat, gap: CGFloat, columnWidth: CGFloat, width: CGFloat)) {
     _ = NSApplication.shared
     let layout = BubblePanel.normalLayout(height: height, count: BubblePanel.groups(bubble).count)
     let view = UsageMetersView(frame: NSRect(x: 0, y: 0, width: layout.width, height: height))
-    view.appearance = NSAppearance(named: .darkAqua)
+    view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     view.readings = bubble
     view.fableReadings = fable
     view.theme = theme
     view.now = now
-    return (draw(view), layout)
+    return (draw(view, plate: dark ? canvas : DocksidePalette(dark: false).plate), layout)
 }
 
 @MainActor
-private func draw(_ view: NSView) -> NSBitmapImageRep {
+private func draw(_ view: NSView, plate: NSColor = canvas) -> NSBitmapImageRep {
     let size = view.bounds.size
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width.rounded(.up)) * scale,
                                pixelsHigh: Int(size.height.rounded(.up)) * scale, bitsPerSample: 8,
@@ -114,7 +114,7 @@ private func draw(_ view: NSView) -> NSBitmapImageRep {
     let context = NSGraphicsContext(bitmapImageRep: rep)!
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = context
-    canvas.setFill()
+    plate.setFill()
     NSBezierPath(roundedRect: NSRect(origin: .zero, size: size), xRadius: 15, yRadius: 15).fill()
     view.displayIgnoringOpacity(view.bounds, in: context)
     NSGraphicsContext.restoreGraphicsState()
@@ -131,13 +131,14 @@ private func near(_ a: String, _ b: String) -> Bool {
 }
 
 /// Bounding box (in pixels) of every pixel that differs between two renders, or nil.
-private func difference(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> (x: ClosedRange<Int>, y: ClosedRange<Int>)? {
+private func difference(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, rows: ClosedRange<Int>? = nil)
+    -> (x: ClosedRange<Int>, y: ClosedRange<Int>)? {
     assert(a.pixelsWide == b.pixelsWide && a.pixelsHigh == b.pixelsHigh)
     var xs: [Int] = [], ys: [Int] = []
     precondition(a.samplesPerPixel == 4 && b.samplesPerPixel == 4)
     let left = a.bitmapData!
     let right = b.bitmapData!
-    for y in 0..<a.pixelsHigh {
+    for y in rows ?? (0...(a.pixelsHigh - 1)) {
         for x in 0..<a.pixelsWide {
             let l = y * a.bytesPerRow + x * 4
             let r = y * b.bytesPerRow + x * 4
@@ -160,38 +161,50 @@ private func rows(_ low: CGFloat, _ high: CGFloat, height: CGFloat) -> ClosedRan
 /// Counts pixels near `color` within points x0...x1 across the points y0...y1 of a render.
 private func count(_ rep: NSBitmapImageRep, _ color: String, x: ClosedRange<CGFloat>, y: ClosedRange<CGFloat>,
                    height: CGFloat) -> Int {
+    let target = DocksidePalette.rgb(UInt32(color.dropFirst(), radix: 16)!).usingColorSpace(rep.colorSpace)!
+    let red = Int((target.redComponent * 255).rounded())
+    let green = Int((target.greenComponent * 255).rounded())
+    let blue = Int((target.blueComponent * 255).rounded())
+    let bytes = rep.bitmapData!
+    let columns = Int(x.lowerBound * CGFloat(scale))..<Int(x.upperBound * CGFloat(scale))
     var total = 0
-    let r = rows(y.lowerBound, y.upperBound, height: height)
-    for py in r { for px in Int(x.lowerBound * CGFloat(scale))..<Int(x.upperBound * CGFloat(scale)) {
-        if near(pixel(rep, px, py), color) { total += 1 }
-    } }
+    for row in rows(y.lowerBound, y.upperBound, height: height) {
+        for column in columns {
+            let i = row * rep.bytesPerRow + column * 4
+            if bytes[i + 3] == 255, abs(Int(bytes[i]) - red) <= 3,
+               abs(Int(bytes[i + 1]) - green) <= 3, abs(Int(bytes[i + 2]) - blue) <= 3 {
+                total += 1
+            }
+        }
+    }
     return total
 }
 
-/// Proves the Fable micro-bar under the weekly meter of group `index`: nothing else changes,
-/// it is exactly the bar's width (never in the % column), 2 points tall at y 7-9 (scaled), clear of
-/// the weekly pace needle, and filled to `share` in the Fable color.
+/// Proves the width, position, needle clearance, and fill fraction of the Fable micro-bar.
 @MainActor
 private func proveSubBar(bubble: [UsageReading], fable: [UsageReading], index: Int, share: Double, now: Date,
                          height: CGFloat = dockHeight) -> String {
     let plain = renderBubble(bubble, fable: [], now: now, height: height)
     let with = renderBubble(bubble, fable: fable, now: now, height: height)
-    let diff = difference(plain.rep, with.rep)!
     let s = BubblePanel.scale(height)
-    let barW = (60 * s).rounded()
+    let single = BubblePanel.groups(bubble)[index].fiveHour == nil
+    // Adding Fable raises a single weekly lane, so compare below both lane positions.
+    let microRows = single ? rows(0, 10 * s, height: height).clamped(to: 0...(with.rep.pixelsHigh - 1)) : nil
+    let diff = difference(plain.rep, with.rep, rows: microRows)!
+    let barW = (62 * s).rounded()
     let meterX = Int(((plain.layout.inset + CGFloat(index) * (plain.layout.columnWidth + plain.layout.gap))
                       * CGFloat(scale)).rounded())
     // Every changed pixel sits in one strip, as wide as the bar and no wider.
     assert(abs(diff.x.lowerBound - meterX) <= 2 && abs(diff.x.upperBound + 1 - (meterX + Int(barW) * scale)) <= 2,
            "\(diff.x) vs \(meterX)+\(Int(barW) * scale)")
-    let strip = rows(7 * s, 9 * s, height: height)
+    let microY: CGFloat = single ? 7 : 4
+    let strip = rows(microY * s, (microY + 2.5) * s, height: height)
     assert(abs(diff.y.lowerBound - strip.lowerBound) <= 2 && abs(diff.y.upperBound - strip.upperBound) <= 2,
            "strip \(diff.y) vs \(strip)")
     let thickness = diff.y.upperBound - diff.y.lowerBound + 1
-    assert(abs(thickness - Int(2 * s * CGFloat(scale))) <= 2, "Fable micro-bar spans \(thickness) pixels")
-    // The weekly needle's lowest pixel row is 10 points up: the micro-bar clears it by about a point.
-    let needleBottom = Int(((height - 10 * s) * CGFloat(scale)).rounded())
-    assert(diff.y.lowerBound - needleBottom >= Int(0.9 * s * CGFloat(scale)) - 1,
+    assert(abs(thickness - Int(2.5 * s * CGFloat(scale))) <= 2, "Fable micro-bar spans \(thickness) pixels")
+    let needleBottom = rows((single ? 14 : 9) * s, (single ? 14 : 9) * s, height: height).lowerBound
+    assert(diff.y.lowerBound - needleBottom >= Int(2.5 * s * CGFloat(scale)) - 1,
            "micro-bar touches the weekly needle: \(needleBottom) vs \(diff.y.lowerBound)")
     // Fill fraction and colors along the strip's middle row.
     let row = (diff.y.lowerBound + diff.y.upperBound) / 2
@@ -214,16 +227,9 @@ private func hoverRowColors(_ readings: [UsageReading]) -> Set<String> {
     rows.appearance = NSAppearance(named: .darkAqua)
     rows.readings = readings
     let rep = draw(rows)
-    var colors = Set<String>()
-    for y in 0..<rep.pixelsHigh { for x in 0..<rep.pixelsWide {
-        let color = pixel(rep, x, y)
-        if near(color, violet) { colors.insert(violet) }
-        if near(color, "#E07850") { colors.insert("#E07850") }
-        if near(color, "#FFB89D") { colors.insert("#FFB89D") }
-        if near(color, "#D9923F") { colors.insert("#D9923F") }
-        if near(color, workTint) { colors.insert(workTint) }
-    } }
-    return colors
+    return Set([violet, "#E07850", "#FFB89D", "#D9923F", workTint].filter {
+        count(rep, $0, x: 0...rep.size.width, y: (1 / CGFloat(scale))...rep.size.height, height: rep.size.height) > 0
+    })
 }
 
 @MainActor
@@ -422,41 +428,75 @@ struct FableHoverCheck {
         assert(BubblePanel.groups([fiveOnly[0]], fable: fiveOnly.filter { $0.hoverOnly })[0].fable == nil)
         print("l. Fable-only Studio -> bubble Studio=--, no sub-bar (pixels identical), hover row Studio Fable kept")
 
-        // m. The stacked geometry, from real drawing at 48, 50 and 58 points, in the ticks and material
-        //    themes: five-hour tint above rich weekly, needles overhanging 1.5pt, nothing in the gaps.
-        let stackedBubble = claudeBubble + [reading("Codex", .codex, 61, hours: 0, week: true, account: "feed:Codex")]
-        let stackedFable = [claudeFable]
+        // m. Render both single-window positions beside stacked accounts at every Dock height.
+        let codex = reading("Codex", .codex, 100, hours: 0, week: true, account: "feed:Codex")
+        let gemini = reading("Gemini 5h", .gemini, 66, hours: 2, account: "feed:Gemini")
+        let stackedBubble = claudeBubble + [codex, gemini]
+        let singleClaude = [claudeBubble[1], codex, gemini]
         for height in [CGFloat(48), 50, 58] {
-            for theme in [DocksideTheme.ticks, .material] {
+            for theme in DocksideTheme.allCases {
                 let s = BubblePanel.scale(height)
-                let render = renderBubble(stackedBubble, fable: stackedFable, now: now, height: height, theme: theme)
-                let layout = render.layout
-                let barW = (60 * s).rounded()
-                let columns = [layout.inset, layout.inset + layout.columnWidth + layout.gap]
-                let claudeX = columns[0]...(columns[0] + barW), codexX = columns[1]...(columns[1] + barW)
-                let tint5 = "#FFB89D", rich = "#E07850"
-                // Claude: five-hour lane (23.5-28.5) in the tint, weekly lane (11.5-16.5) in the rich color.
-                assert(count(render.rep, tint5, x: claudeX, y: (23.5 * s)...(28.5 * s), height: height) > 20, "5h lane \(height) \(theme)")
-                assert(count(render.rep, rich, x: claudeX, y: (11.5 * s)...(16.5 * s), height: height) > 20, "weekly lane \(height) \(theme)")
-                assert(count(render.rep, tint5, x: claudeX, y: (8 * s)...(18 * s), height: height) == 0, "tint in weekly lane")
-                assert(count(render.rep, rich, x: claudeX, y: (20 * s)...(32 * s), height: height) == 0, "rich color in 5h lane")
-                // Codex has no five-hour window: its 5h lane stays empty and its weekly bar is unbroken.
-                let codexRich = "#38D1C2"
-                assert(count(render.rep, codexRich, x: codexX, y: (20 * s)...(32 * s), height: height) == 0, "Codex 5h lane")
-                assert(count(render.rep, codexRich, x: codexX, y: (11.5 * s)...(16.5 * s), height: height) > 20)
-                // Pace needles in the primary color overhang each bar by 1.5pt, and the header carries text.
+                let stacked = renderBubble(stackedBubble, fable: [claudeFable], now: now, height: height, theme: theme)
+                let single = renderBubble(singleClaude, fable: [claudeFable], now: now, height: height, theme: theme)
+                let layout = stacked.layout
+                let barW = (62 * s).rounded(), gap = (5 * s).rounded()
+                func bar(_ index: Int) -> ClosedRange<CGFloat> {
+                    let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
+                    return x...(x + barW)
+                }
+                func ink(_ rep: NSBitmapImageRep, _ color: String, _ x: ClosedRange<CGFloat>,
+                         _ y0: CGFloat, _ y1: CGFloat) -> Int {
+                    count(rep, color, x: x, y: (y0 * s)...(y1 * s), height: height)
+                }
+                func clear(_ rep: NSBitmapImageRep, _ x: ClosedRange<CGFloat>, _ y0: CGFloat, _ y1: CGFloat) -> Bool {
+                    let columns = Int(x.upperBound * CGFloat(scale)) - Int(x.lowerBound * CGFloat(scale))
+                    return ink(rep, hex(canvas), x, y0, y1) == columns * rows(y0 * s, y1 * s, height: height).count
+                }
                 let primary = "#F5F5F7"
-                let needleX = columns[0]...(columns[0] + barW)
-                assert(count(render.rep, primary, x: needleX, y: (22 * s + 0.25)...(23.4 * s), height: height) > 0, "5h needle top overhang")
-                assert(count(render.rep, primary, x: needleX, y: (10 * s + 0.25)...(11.4 * s), height: height) > 0, "weekly needle bottom overhang")
-                assert(count(render.rep, primary, x: columns[0]...(columns[0] + layout.columnWidth), y: (32.5 * s)...(44 * s), height: height) > 20, "account name")
-                // Nothing between the weekly lane and the header besides the 5h lane, and no stray ink right of the percents.
-                assert(count(render.rep, violet, x: columns[0]...(columns[0] + layout.columnWidth), y: (7 * s)...(9 * s), height: height) > 0, "Fable micro-bar")
-                assert(count(render.rep, violet, x: (columns[0] + barW + 1)...(columns[0] + layout.columnWidth), y: 0...height, height: height) == 0,
-                       "Fable color entered the percent column")
+                let claude = bar(0)
+                let pct = (claude.upperBound + gap)...(claude.lowerBound + layout.columnWidth)
+                let context = "\(height)pt \(theme)"
+                assert(ink(stacked.rep, "#FFB89D", claude, 24.5, 28) > 20, "5h tint: \(context)")
+                assert(ink(stacked.rep, "#E07850", claude, 11.5, 15) > 20, "Weekly tint: \(context)")
+                assert(ink(stacked.rep, primary, claude, 22.25, 23.25) > 0, "5h needle overhang: \(context)")
+                assert(ink(stacked.rep, primary, claude, 9.25, 10.25) > 0, "Weekly needle overhang: \(context)")
+                assert(ink(stacked.rep, primary, claude, 34, 47.5) > 20, "Stacked header: \(context)")
+                assert(ink(stacked.rep, primary, pct, 20.5, 32) > 20 && ink(stacked.rep, primary, pct, 6.5, 18.5) > 20)
+                assert(clear(stacked.rep, pct, 19, 20), "Stacked percentages overlap: \(context)")
+                assert(ink(stacked.rep, violet, claude, 4, 6.5) > 0 && ink(single.rep, violet, claude, 7, 9.5) > 0)
+                assert(clear(stacked.rep, claude, 7.25, 8.5) && clear(stacked.rep, claude, 18, 21.5)
+                       && clear(stacked.rep, claude, 31, 33.5) && clear(single.rep, claude, 10.25, 13.5),
+                       "Bar, needle, Fable, or header overlap: \(context)")
+                for (rep, x, tint, barY, barHeight, headerY, microTop) in [
+                    (stacked.rep, bar(1), "#38D1C2", 13.5, 6.5, 27.0, 0.0),
+                    (stacked.rep, bar(2), "#E297FF", 13.5, 6.5, 27.0, 0.0),
+                    (single.rep, claude, "#E07850", 15.5, 6.0, 29.0, 9.5)
+                ] {
+                    assert(ink(rep, tint, x, barY + 1, barY + barHeight - 1) > 20, "Centered single bar: \(context)")
+                    assert(ink(rep, tint, x, 10.75, barY - 0.5) == 0, "Single bar in stacked weekly lane: \(context)")
+                    assert(ink(rep, primary, x, barY - 1.25, barY - 0.25) > 0, "Single needle overhang: \(context)")
+                    assert(ink(rep, primary, x, headerY, headerY + 14.5) > 20, "Centered single header: \(context)")
+                    assert(clear(rep, x, barY + barHeight + 2, headerY - 0.25),
+                           "Single header and bar overlap: \(context)")
+                    assert(ink(rep, violet, x, microTop + 0.5, barY - 0.25) == 0, "Fable entered a needle gutter: \(context)")
+                }
+                assert(ink(stacked.rep, violet, pct, 0.25, 49.75) == 0 && ink(single.rep, violet, pct, 0.25, 49.75) == 0,
+                       "Fable entered the percent column: \(context)")
             }
+            _ = proveSubBar(bubble: stackedBubble, fable: [claudeFable], index: 0, share: 0.46, now: now, height: height)
+            _ = proveSubBar(bubble: singleClaude, fable: [claudeFable], index: 0, share: 0.46, now: now, height: height)
         }
-        print("m. stacked 5h over weekly at 48/50/58pt: tint and rich lanes, empty 5h lane for Codex, needle overhang, micro-bar in the bar column only")
+        let light = DocksidePalette(dark: false)
+        let nearLimit = light.usageText(.codex, fiveHour: false)
+        for color in [light.primary, light.resetText, light.secondary, nearLimit, light.usageText(.claude, fiveHour: true)] {
+            let contrast = (DocksidePalette.luminance(light.plate) + 0.05) / (DocksidePalette.luminance(color) + 0.05)
+            assert(contrast >= 4.5, "Light bubble text contrast: \(contrast)")
+        }
+        let lightBubble = renderBubble([codex], fable: [], now: now, theme: .ticks, dark: false)
+        let x = lightBubble.layout.inset
+        assert(count(lightBubble.rep, hex(nearLimit), x: (x + 67)...(x + 106), y: 9.5...24.5, height: 50) > 20,
+               "Centered percentage must use the accessible text tint")
+        print("m. stacked and centered single windows at 48/50/58pt, needle and Fable clearance, light text contrast passed")
 
         // j. Sample bubble for the designer, when a path is given.
         if let path = ProcessInfo.processInfo.environment["DOCKSIDE_SUBBAR_PNG"] {
