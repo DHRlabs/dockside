@@ -130,6 +130,12 @@ private func near(_ a: String, _ b: String) -> Bool {
     return zip(parts(a), parts(b)).allSatisfy { abs($0 - $1) <= 3 }
 }
 
+/// How far between `from` and `to` a pixel sits, read off the red channel (colors are sRGB hex strings).
+private func fraction(_ pixel: String, from: String, to: String) -> Double {
+    func red(_ s: String) -> Double { Double(Int(s.dropFirst(1).prefix(2), radix: 16)!) }
+    return (red(pixel) - red(from)) / (red(to) - red(from))
+}
+
 /// Bounding box (in pixels) of every pixel that differs between two renders, or nil.
 private func difference(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep, rows: ClosedRange<Int>? = nil)
     -> (x: ClosedRange<Int>, y: ClosedRange<Int>)? {
@@ -450,7 +456,8 @@ struct FableHoverCheck {
                 let pct = (claude.upperBound + 4 * s)...(claude.lowerBound + layout.columnWidth)
                 assert(ink(stacked.rep, "#FFB89D", claude, 28.5, 33.1) > 20, "5h rider: \(context)")
                 assert(ink(single.rep, "#FFB89D", claude, 28.5, 33.1) == 0, "Single window drew a rider")
-                assert(ink(stacked.rep, "#FFB89D", pct, 27.5, 35.5) > 20, "Missing 5h percentage: \(context)")
+                assert(ink(stacked.rep, "#FFB89D", (claude.lowerBound + 55 * s)...(claude.lowerBound + layout.columnWidth), 27.5, 35.5) > 20,
+                       "Missing 5h percentage: \(context)")
                 assert(ink(stacked.rep, primary, pct, 11.5, 25.5) > 20, "Missing weekly percentage: \(context)")
                 assert(difference(stacked.rep, single.rep, rows: rows(0.5, 26 * s, height: height)) == nil,
                        "Single window moved the hero lane: \(context)")
@@ -469,12 +476,65 @@ struct FableHoverCheck {
                     let headerX = x.lowerBound...(x.lowerBound + 48 * s)
                     assert(ink(rep, primary, headerX, 36, 47.75) > 20, "Missing uniform header for \(header): \(context)")
                     assert(ink(rep, violet, x, 6.75, 13.5) == 0, "Fable entered the needle gutter: \(context)")
-                    let rulerX = x.lowerBound + barW * 0.25
-                    assert(ink(rep, hex(canvas), (rulerX - 0.25 * s)...(rulerX + 0.25 * s), 16, 22) > 0,
-                           "Quarter cut did not reveal the backdrop: \(context)")
+                    // Style A: the pace needle's cleared gutter leaves 1pt of backdrop on each side.
+                    let clearL = (paceX - 1.75 * s)...(paceX - 1.25 * s), clearR = (paceX + 1.25 * s)...(paceX + 1.75 * s)
+                    for side in [clearL, clearR] {
+                        assert(ink(rep, hex(canvas), side, 16, 22) > 0, "Pace gutter not cleared: \(header) \(context)")
+                        assert(ink(rep, tint, side, 16, 22) == 0, "Fill leaked into the pace gutter: \(header) \(context)")
+                    }
+                    // Ten chunky blocks: the farthest block gap from the needle shows the backdrop.
+                    let blockW = (barW - 1.4 * s * 9) / 10
+                    let gaps = (0..<9).map { x.lowerBound + CGFloat($0 + 1) * (blockW + 1.4 * s) - 0.7 * s }
+                    let gapX = gaps.max { abs($0 - paceX) < abs($1 - paceX) }!
+                    assert(ink(rep, hex(canvas), (gapX - 0.25 * s)...(gapX + 0.25 * s), 16, 22) > 0,
+                           "Weekly blocks have no gap: \(header) \(context)")
                 }
-                let overshoot = hex(DocksidePalette.mix(DocksidePalette(dark: true).provider(.claude), .white, 0.28))
-                assert(ink(stacked.rep, overshoot, claude, 15, 23) > 20, "Missing over-pace highlight: \(context)")
+                // Quantized partial block: Claude 68% fills six blocks, a seventh at 0.8 alpha, then ghosts.
+                do {
+                    let tint = DocksidePalette.rgb(0xE07850)
+                    let ghost = DocksidePalette.mix(canvas, tint, 0.22)
+                    let partial = hex(DocksidePalette.mix(ghost, tint, 0.8))
+                    let blockW = (barW - 1.4 * s * 9) / 10
+                    let midY = rows(19.25 * s, 19.25 * s, height: height).lowerBound
+                    func block(_ i: Int) -> String {
+                        pixel(stacked.rep, Int(((claude.lowerBound + CGFloat(i) * (blockW + 1.4 * s) + blockW / 2)
+                                                * CGFloat(scale)).rounded()), midY)
+                    }
+                    assert(near(block(0), "#E07850") && near(block(3), "#E07850"), "Full blocks \(block(0)) \(block(3)): \(context)")
+                    let blockAlpha = fraction(block(6), from: block(9), to: "#E07850")
+                    assert(abs(blockAlpha - 0.8) < 0.1, "Partial block alpha \(blockAlpha) (\(block(6)) vs \(partial)): \(context)")
+                    let ghostMix = fraction(block(9), from: hex(canvas), to: "#E07850")
+                    assert(ghostMix > 0.15 && ghostMix < 0.35, "Ghost block \(block(9)) mix \(ghostMix): \(context)")
+                }
+                // Ten slanted 5h ticks on the Claude rider (18% -> one full, one 0.8 partial, rest ghost).
+                do {
+                    let tint = DocksidePalette.rgb(0xFFB89D)
+                    let ghost = DocksidePalette.mix(canvas, tint, 0.22)
+                    let partial = hex(DocksidePalette.mix(ghost, tint, 0.8))
+                    let pitch = 5 * s, tickW = max(1.2 * s, pitch - 2 * s)
+                    let paceX = claude.lowerBound + 50 * s * CGFloat(stackedBubble[0].pace(at: now)!)
+                    let row = rows(30.8 * s, 30.8 * s, height: height).lowerBound
+                    func tick(_ i: Int) -> String {
+                        pixel(stacked.rep, Int(((claude.lowerBound + CGFloat(i) * pitch + 0.5 * s + tickW / 2)
+                                                * CGFloat(scale)).rounded()), row)
+                    }
+                    assert(near(tick(0), "#FFB89D"), "Rider tick 0 \(tick(0)): \(context)")
+                    let tickAlpha = fraction(tick(1), from: tick(9), to: "#FFB89D")
+                    assert(abs(tickAlpha - 0.8) < 0.1, "Rider partial tick alpha \(tickAlpha) (\(tick(1)) vs \(partial)): \(context)")
+                    let tickGhost = fraction(tick(9), from: hex(canvas), to: "#FFB89D")
+                    assert(tickGhost > 0.15 && tickGhost < 0.35 && near(tick(5), tick(9)), "Rider ghost ticks \(tickGhost): \(context)")
+                    for i in 1..<10 {
+                        let gapX = claude.lowerBound + CGFloat(i) * pitch - 0.5 * s
+                        guard abs(gapX - paceX) > 2 * s else { continue }
+                        assert(near(pixel(stacked.rep, Int((gapX * CGFloat(scale)).rounded()), row), hex(canvas)),
+                               "Rider tick \(i) has no gap: \(context)")
+                    }
+                    // The 5h percentage sits left-aligned 6pt past the 50pt rider.
+                    let first = (claude.lowerBound + 50 * s + 5.5 * s)...(claude.lowerBound + 50 * s + 11 * s)
+                    assert(ink(stacked.rep, "#FFB89D", first, 27.5, 35.5) > 0, "5h percent not left-aligned: \(context)")
+                    assert(ink(stacked.rep, "#FFB89D", (claude.lowerBound + 50 * s + 0.75 * s)...(claude.lowerBound + 50 * s + 5 * s),
+                               27.5, 35.5) == 0, "5h percent crowds the rider: \(context)")
+                }
                 assert(ink(stacked.rep, violet, pct, 0.25, 49.75) == 0, "Fable entered the percent column: \(context)")
             }
             _ = proveSubBar(bubble: stackedBubble, fable: [claudeFable], index: 0, share: 0.46, now: now, height: height)
@@ -490,7 +550,7 @@ struct FableHoverCheck {
         let x = lightBubble.layout.inset
         assert(count(lightBubble.rep, hex(nearLimit), x: (x + 84)...(x + 122), y: 11.5...27.5, height: 50) > 20,
                "Hero percentage must use the accessible text tint")
-        print("m. Uniform headers and heroes at 48/50/58pt, riders, quarter cuts, caret, Fable clearance, light text contrast passed")
+        print("m. Uniform headers and Style A heroes (10 chunky blocks, partial alpha, cleared pace gutter) and 10 slanted 5h ticks at 48/50/58pt, caret, Fable clearance, light text contrast passed")
 
         // j. Sample bubble for the designer, when a path is given.
         if let path = ProcessInfo.processInfo.environment["DOCKSIDE_SUBBAR_PNG"] {
@@ -502,6 +562,21 @@ struct FableHoverCheck {
             let png = renderBubble(sample, fable: fables, now: now).rep.representation(using: .png, properties: [:])!
             try! png.write(to: URL(fileURLWithPath: path))
             print("j. sample bubble written to \(path)")
+        }
+
+        // Retina previews (4x) of the ticks theme, dark and light, when a directory is given.
+        if let dir = ProcessInfo.processInfo.environment["DOCKSIDE_RENDER_DIR"] {
+            let sample = [reading("Claude 5h", .claude, 18, hours: 3, account: "claude"), reading("Claude", .claude, 41, hours: 0, week: true, account: "claude"),
+                          reading("Work 5h", workColor, 7, hours: 2, account: "feed:Work"), reading("Work", workColor, 3, hours: 0, week: true, account: "feed:Work"),
+                          reading("Codex", .codex, 63, hours: 0, week: true, account: "feed:Codex"),
+                          reading("Gemini 5h", .gemini, 66, hours: 2, account: "feed:Gemini")]
+            let fables = [reading("Claude Fable", .claude, 46, hours: 0, week: true, hoverOnly: true, account: "claude")]
+            for (tag, dark) in [("d", true), ("l", false)] {
+                let rep = renderBubble(sample, fable: fables, now: now, theme: .ticks, dark: dark).rep
+                let url = URL(fileURLWithPath: dir).appendingPathComponent("left-\(tag)-ticks-50-normal.png")
+                try! rep.representation(using: .png, properties: [:])!.write(to: url)
+                print("render \(url.path) \(rep.pixelsWide)x\(rep.pixelsHigh)")
+            }
         }
 
         assert(hex(DocksidePalette(dark: false).fable) == "#5B4FD6")
