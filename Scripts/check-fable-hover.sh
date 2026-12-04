@@ -14,10 +14,12 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private(set) var selectedTheme: DocksideTheme = .glass
+    let selectedTheme: DocksideTheme = .material
+    let selectedTemperatureUnit: TemperatureUnit = .system
 
     @objc func toggleOpenAtLogin(_ sender: NSMenuItem) {}
     @objc func selectTheme(_ sender: NSMenuItem) {}
+    @objc func selectTemperatureUnit(_ sender: NSMenuItem) {}
 }
 
 /// The main Claude account payload, with the weekly limit scoped to Fable.
@@ -68,7 +70,7 @@ private func hover(_ readings: [UsageReading]) -> [UsageReading] { readings }
 private func bubble(_ readings: [UsageReading]) -> [UsageReading] { readings.filter { !$0.hoverOnly } }
 
 private func hex(_ reading: UsageReading) -> String {
-    hex(meterFillColor(for: reading))
+    hex(meterFillColor(for: reading, palette: DocksidePalette(dark: true)))
 }
 
 private func hex(_ color: NSColor) -> String {
@@ -79,7 +81,7 @@ private func hex(_ color: NSColor) -> String {
                   Int((color.blueComponent * 255).rounded()))
 }
 
-private let violet = "#8E6CF0"
+private let violet = "#7F74F2"
 private let canvas = NSColor(srgbRed: 15 / 255.0, green: 19 / 255.0, blue: 26 / 255.0, alpha: 1)
 private let scale = 4
 private let dockHeight: CGFloat = 64
@@ -131,8 +133,19 @@ private func near(_ a: String, _ b: String) -> Bool {
 private func difference(_ a: NSBitmapImageRep, _ b: NSBitmapImageRep) -> (x: ClosedRange<Int>, y: ClosedRange<Int>)? {
     assert(a.pixelsWide == b.pixelsWide && a.pixelsHigh == b.pixelsHigh)
     var xs: [Int] = [], ys: [Int] = []
+    precondition(a.samplesPerPixel == 4 && b.samplesPerPixel == 4)
+    let left = a.bitmapData!
+    let right = b.bitmapData!
     for y in 0..<a.pixelsHigh {
-        for x in 0..<a.pixelsWide where pixel(a, x, y) != pixel(b, x, y) { xs.append(x); ys.append(y) }
+        for x in 0..<a.pixelsWide {
+            let l = y * a.bytesPerRow + x * 4
+            let r = y * b.bytesPerRow + x * 4
+            if left[l] != right[r] || left[l + 1] != right[r + 1]
+                || left[l + 2] != right[r + 2] || left[l + 3] != right[r + 3] {
+                xs.append(x)
+                ys.append(y)
+            }
+        }
     }
     guard let x0 = xs.min(), let x1 = xs.max(), let y0 = ys.min(), let y1 = ys.max() else { return nil }
     return (x0...x1, y0...y1)
@@ -152,16 +165,15 @@ private func proveSubBar(bubble: [UsageReading], fable: [UsageReading], index: I
     assert(abs(diff.x.lowerBound - meterX) <= 2 && abs(diff.x.upperBound - (meterX + meterW)) <= 2,
            "\(diff.x) vs \(meterX)+\(meterW)")
     let strip = diff.y.upperBound - diff.y.lowerBound + 1
-    let barPixels = Int((dockHeight * 0.08 * CGFloat(scale)).rounded())
-    assert(abs(strip - barPixels / 2) <= 2, "strip \(strip) vs half of \(barPixels)")
+    assert(abs(strip - Int(1.5 * Double(scale))) <= 2, "Material Fable strip spans \(strip) pixels")
     // Fill fraction and colors along the strip's middle row.
     let row = (diff.y.lowerBound + diff.y.upperBound) / 2
     let samples = (diff.x.lowerBound...diff.x.upperBound).map { pixel(with.rep, $0, row) }
     let violetCount = samples.filter { near($0, violet) }.count
     let fraction = Double(violetCount) / Double(samples.count)
     assert(abs(fraction - share) < 0.03, "fill \(fraction)")
-    let track = hex(NSColor(srgbRed: 44.0 / 255, green: 54.0 / 255, blue: 72.0 / 255, alpha: 1))
-    assert(near(samples.last!, track) || near(samples[samples.count - 4], track), samples.last!)
+    let track = DocksidePalette(dark: true).track
+    assert(track.alphaComponent == 0.16 && samples.prefix(5).contains { near($0, violet) })
     assert(!samples.contains { near($0, "#D97757") || near($0, "#D9923F") })
     // The rest of the bubble, meter by meter, is byte for byte what main draws.
     assert(with.rep.pixelsWide == plain.rep.pixelsWide)
@@ -396,6 +408,9 @@ struct FableHoverCheck {
             print("j. sample bubble written to \(path)")
         }
 
+        assert(hex(DocksidePalette(dark: false).fable) == "#5B4FD6")
+        assert(hex(DocksidePalette(dark: false).provider(.claude)) == "#B04E2B")
+        assert(hex(DocksidePalette(dark: true).provider(.gemini)) == "#CF52FF")
         print("Fable hover checks passed")
     }
 }
@@ -409,5 +424,5 @@ for source in "$repo_root"/Sources/Dockside/*.swift; do
     source_files+=("$source")
 done
 
-swiftc -parse-as-library "$temp_dir/FableHoverCheck.swift" "${source_files[@]}" -o "$temp_dir/check"
+swiftc -module-cache-path "$temp_dir/modules" -parse-as-library "$temp_dir/FableHoverCheck.swift" "${source_files[@]}" -o "$temp_dir/check"
 "$temp_dir/check"

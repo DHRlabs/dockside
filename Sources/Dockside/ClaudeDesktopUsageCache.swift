@@ -175,13 +175,24 @@ struct ClaudeDesktopUsageCache: Sendable {
         do {
             guard bodyLength > Self.zstdMagic.count,
                   bodyLength <= Self.maxEntryBytes,
+                  (try? handle.seek(toOffset: UInt64(bodyStart + bodyLength))) != nil,
+                  let bodyEOFData = try? handle.read(upToCount: Self.eofBytes),
+                  bodyEOFData.count == Self.eofBytes
+            else { return nil }
+
+            let bodyEOF = [UInt8](bodyEOFData)
+            let bodyFlags = Self.readUInt32(bodyEOF, at: 8)
+            guard Self.readUInt64(bodyEOF, at: 0) == Self.eofMagic,
+                  bodyFlags & ~UInt32(3) == 0,
+                  Self.readUInt32(bodyEOF, at: 20) == 0,
                   (try? handle.seek(toOffset: UInt64(bodyStart))) != nil,
                   let data = try? handle.read(upToCount: bodyLength),
                   data.count == bodyLength
             else { return nil }
 
             let bytes = [UInt8](data)
-            guard Array(bytes[..<Self.zstdMagic.count]) == Self.zstdMagic,
+            guard bodyFlags & 1 == 0 || Self.ieeeCRC32(bytes) == Self.readUInt32(bodyEOF, at: 12),
+                  Array(bytes[..<Self.zstdMagic.count]) == Self.zstdMagic,
                   let body = ZstdDecoder.decompress(bytes),
                   let decoded = try? JSONDecoder().decode(ClaudeResponse.self, from: body)
             else { return nil }
@@ -189,12 +200,8 @@ struct ClaudeDesktopUsageCache: Sendable {
         }
 
         guard [response.fiveHour, response.sevenDay].contains(where: { window in
-            guard let window, window.utilization.isFinite, let resetsAt = window.resetsAt else { return false }
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let plain = ISO8601DateFormatter()
-            plain.formatOptions = [.withInternetDateTime]
-            return fractional.date(from: resetsAt) != nil || plain.date(from: resetsAt) != nil
+            guard let window, (0...100).contains(window.utilization) else { return false }
+            return UsageDate.parse(window.resetsAt) != nil
         }) else { return nil }
 
         var finalInfo = stat()
@@ -226,6 +233,17 @@ struct ClaudeDesktopUsageCache: Sendable {
         guard header.count == headerBytes, readUInt64(header, at: 0) == entryMagic else { return nil }
         let length = Int(readUInt32(header, at: 12))
         return length > 0 && length <= maxKeyBytes ? length : nil
+    }
+
+    private static func ieeeCRC32(_ bytes: [UInt8]) -> UInt32 {
+        var crc = UInt32.max
+        for byte in bytes {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = crc & 1 == 0 ? crc >> 1 : (crc >> 1) ^ 0xedb8_8320
+            }
+        }
+        return ~crc
     }
 
     private static func readUInt32(_ bytes: [UInt8], at offset: Int) -> UInt32 {

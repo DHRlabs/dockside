@@ -6,7 +6,7 @@ enum DockButtonPresentation: String, Equatable {
     case desktopStrip
 }
 
-struct DockButton {
+struct DockButton: Equatable {
     let provider: String
     let providerSession: String
     let buttonID: String
@@ -34,6 +34,8 @@ final class DockButtonHost {
 
     private let center = DistributedNotificationCenter.default()
     private let hostSession = UUID().uuidString
+    private let isRunning: (String) -> Bool
+    private let postNotification: (Notification.Name, [String: Any]) -> Void
     private let onButtonsChanged: ([DockButton]) -> Void
     private var observerTokens: [NSObjectProtocol] = []
     private var ackTimer: Timer?
@@ -42,9 +44,17 @@ final class DockButtonHost {
     private var retiredProviderSessions: [String: Set<String>] = [:]
     private var pendingRequests: [String: PendingRequest] = [:]
     private var nextRegistrationOrder = 0
-    private var canHostButtons = false
+    private var hostedKeys: Set<String> = []
 
-    init(onButtonsChanged: @escaping ([DockButton]) -> Void) {
+    init(isRunning: @escaping (String) -> Bool = { bundleID in
+        !bundleID.isEmpty && NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .contains { !$0.isTerminated }
+    }, postNotification: @escaping (Notification.Name, [String: Any]) -> Void = { name, info in
+        DistributedNotificationCenter.default().postNotificationName(name, object: nil, userInfo: info,
+                                                                     deliverImmediately: true)
+    }, onButtonsChanged: @escaping ([DockButton]) -> Void) {
+        self.isRunning = isRunning
+        self.postNotification = postNotification
         self.onButtonsChanged = onButtonsChanged
     }
 
@@ -76,14 +86,14 @@ final class DockButtonHost {
         pendingRequests.removeAll()
     }
 
-    func setCanHostButtons(_ canHost: Bool) {
-        guard canHostButtons != canHost else { return }
-        canHostButtons = canHost
-        if canHost { Array(buttons.keys).forEach(ack) }
+    func setHostedButtons(_ keys: Set<String>) {
+        let added = keys.subtracting(hostedKeys)
+        hostedKeys = keys
+        added.forEach(ack)
     }
 
     func invoke(_ key: String) {
-        guard let button = buttons[key], button.enabled,
+        guard hostedKeys.contains(key), let button = buttons[key], button.enabled,
               !pendingRequests.values.contains(where: {
                   $0.buttonKey == key && $0.expiresAt > ProcessInfo.processInfo.systemUptime
               }) else { return }
@@ -140,7 +150,7 @@ final class DockButtonHost {
         }
         providerSessions[fields.provider] = fields.providerSession
         let key = fields.provider + "\u{0}" + fields.buttonID
-        clearRequests(for: key)
+        let alreadyHosted = hostedKeys.contains(key)
         let order = buttons[key]?.registrationOrder ?? nextRegistrationOrder
         if buttons[key] == nil { nextRegistrationOrder += 1 }
         buttons[key] = DockButton(
@@ -150,7 +160,7 @@ final class DockButtonHost {
             toggled: fields.toggled, symbol: fields.symbol, registrationOrder: order
         )
         publishButtons()
-        if canHostButtons { ack(key) }
+        if alreadyHosted, hostedKeys.contains(key) { ack(key) }
     }
 
     private func receiveUpdate(_ info: [AnyHashable: Any]) {
@@ -266,8 +276,7 @@ final class DockButtonHost {
             removedProvider = true
         }
         if removedProvider { publishButtons() }
-        guard canHostButtons else { return }
-        Array(buttons.keys).forEach(ack)
+        hostedKeys.forEach(ack)
     }
 
     private func ack(_ key: String) {
@@ -286,14 +295,7 @@ final class DockButtonHost {
     }
 
     private func post(_ suffix: String, _ userInfo: [String: Any]) {
-        center.postNotificationName(Notification.Name(Self.prefix + suffix), object: nil,
-                                    userInfo: userInfo, deliverImmediately: true)
-    }
-
-    private func isRunning(_ bundleID: String) -> Bool {
-        guard !bundleID.isEmpty else { return false }
-        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .contains { !$0.isTerminated }
+        postNotification(Notification.Name(Self.prefix + suffix), userInfo)
     }
 
     private func validProtocol(_ value: Any?) -> Bool {
@@ -311,9 +313,15 @@ final class DockButtonHost {
 final class DockStripPanel: NSPanel {
     private let stripView = DockStripView()
     private var location: DockLocation?
-    private var pointerInside = false
-    private var pendingLocation: DockLocation?
+    private var lastVisibleLocation: DockLocation?
+    private var stage: DockStage?
+    private var assumesHostableWhileHidden = false
+    private var buttons: [DockButton] = []
+    private(set) var hostedKeys: Set<String> = []
     var onInvoke: ((String) -> Void)?
+    var onHostedButtonsChanged: ((Set<String>) -> Void)?
+    var onStatsVisibilityChanged: ((Bool) -> Void)?
+    private var showingStats = false
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
@@ -323,65 +331,71 @@ final class DockStripPanel: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = false
+        hasShadow = true
         isMovable = false
-        isMovableByWindowBackground = false
         hidesOnDeactivate = false
-        ignoresMouseEvents = false
         isReleasedWhenClosed = false
         stripView.onInvoke = { [weak self] key in self?.onInvoke?(key) }
-        stripView.onHoverChanged = { [weak self] inside in self?.hoverChanged(inside) }
-        stripView.onPressStateChanged = { [weak self] pressed in
-            if !pressed { self?.applyPendingLocation() }
-        }
         orderOut(nil)
     }
 
     func update(_ buttons: [DockButton]) {
-        stripView.update(buttons)
-        guard stripView.hasContent else {
-            hideStrip()
-            return
+        self.buttons = buttons
+        if let location {
+            apply(location)
+        } else if let lastVisibleLocation {
+            setHosted(layout(at: lastVisibleLocation).buttons)
+        } else if assumesHostableWhileHidden {
+            setHosted(buttons)
         }
-        if let location { place(at: location) }
     }
 
-    func updateStats(_ reading: SystemStatsReading) {
-        stripView.updateStats(reading)
-        if let location { place(at: location) }
-    }
+    func updateStats(_ reading: SystemStatsReading) { stripView.updateStats(reading) }
 
     func setTheme(_ theme: DocksideTheme) {
+        hasShadow = theme == .material
         stripView.setTheme(theme)
-        if let location { place(at: location) }
+        if let location { apply(location) }
     }
 
-    func place(at location: DockLocation?) {
-        guard let location else {
-            self.location = nil
-            pendingLocation = nil
-            if !pointerInside { hideStrip() }
-            return
+    func setTemperatureUnit(_ unit: TemperatureUnit) { stripView.setTemperatureUnit(unit) }
+
+    func place(at location: DockLocation) {
+        if let previous = lastVisibleLocation,
+           previous.orientation != location.orientation || previous.screenFrame != location.screenFrame
+            || previous.backingScale != location.backingScale {
+            stage = nil
         }
         self.location = location
-        if stripView.hasPressedButton {
-            pendingLocation = location
-            return
-        }
-        let side = location.orientation != .bottom
-        stripView.setItemHeight(side ? location.frame.width : location.frame.height,
-                                orientation: location.orientation)
-        guard stripView.hasContent else {
-            hideStrip()
-            return
-        }
+        lastVisibleLocation = location
         apply(location)
+    }
+
+    func hideWhileDockHidden() {
+        location = nil
+        assumesHostableWhileHidden = true
+        if lastVisibleLocation == nil { setHosted(buttons) }
+        orderOut(nil)
+    }
+
+    func hideDuringTrackingError() {
+        location = nil
+        orderOut(nil)
     }
 
     func hideBecauseDockUnavailable() {
         location = nil
-        pendingLocation = nil
-        hideStrip()
+        lastVisibleLocation = nil
+        assumesHostableWhileHidden = false
+        stage = nil
+        setHosted([])
+        orderOut(nil)
+    }
+
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        stripView.visibilityChanged(reset: true)
+        setStatsVisible(false)
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -393,225 +407,223 @@ final class DockStripPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    private func apply(_ location: DockLocation) {
-        let side = location.orientation != .bottom
-        let height = side ? location.frame.width : location.frame.height
-        stripView.setItemHeight(height, orientation: location.orientation)
-        let screen = location.screenFrame
+    private func setHosted(_ buttons: [DockButton]) {
+        let keys = Set(buttons.map(\.key))
+        guard keys != hostedKeys else { return }
+        hostedKeys = keys
+        onHostedButtonsChanged?(keys)
+    }
+
+    private func setStatsVisible(_ visible: Bool) {
+        guard showingStats != visible else { return }
+        showingStats = visible
+        onStatsVisibilityChanged?(visible)
+    }
+
+    private func layout(at location: DockLocation) -> StripLayout {
+        let height = location.orientation == .bottom ? location.frame.height : location.frame.width
+        let ordered = buttons.sorted { $0.registrationOrder < $1.registrationOrder }
         if location.orientation == .bottom {
-            let availableRight = max(0, screen.maxX - location.frame.maxX - BubblePanel.dockGap)
-            stripView.setCompactStats(stripView.width(for: height, compactStats: false) > availableRight)
+            return StripLayout.bottom(available: location.screenFrame.maxX - location.frame.maxX - BubblePanel.dockGap - 4,
+                                      height: height, previous: stage, buttons: ordered,
+                                      normal: stripView.statsWidth(for: height, compact: false),
+                                      compact: stripView.statsWidth(for: height, compact: true))
+        }
+        return StripLayout.side(location: location, gap: BubblePanel.dockGap, buttons: ordered)
+    }
+
+    private func apply(_ location: DockLocation) {
+        let layout = layout(at: location)
+        stage = layout.stage
+        setHosted(layout.buttons)
+        let dock = location.frame
+        let screen = location.screenFrame
+        let side = location.orientation != .bottom
+        let height = side ? dock.width : dock.height
+        let width = layout.width(itemHeight: height)
+        guard width > 0, height > 0 else { orderOut(nil); return }
+        let x: CGFloat
+        let y: CGFloat
+        if side {
+            let aligned = location.orientation == .left ? dock.minX : dock.maxX - width
+            x = min(max(screen.minX, aligned), screen.maxX - width)
+            y = dock.minY - BubblePanel.dockGap - height
         } else {
-            stripView.setCompactStats(false)
+            x = dock.maxX + BubblePanel.dockGap
+            y = location.plateY
         }
-        let totalWidth = stripView.width(for: height)
-        guard height > 0, totalWidth > 0 else {
-            hideStrip()
-            return
-        }
-        let frame: CGRect
-        switch location.orientation {
-        case .bottom:
-            let x = location.frame.maxX + BubblePanel.dockGap
-            if x + totalWidth <= screen.maxX {
-                frame = CGRect(x: x, y: max(screen.minY, location.frame.minY - BubblePanel.dockPlateVerticalCalibration),
-                               width: totalWidth, height: height)
-            } else {
-                let left = min(max(location.frame.maxX - totalWidth, screen.minX), screen.maxX - totalWidth)
-                let y = min(screen.maxY - height, location.frame.maxY + BubblePanel.dockGap)
-                frame = CGRect(x: left, y: y, width: totalWidth, height: height)
-            }
-        case .left:
-            let below = location.frame.minY - BubblePanel.dockGap - height
-            let y = below >= screen.minY ? below : min(max(location.frame.minY, screen.minY), screen.maxY - height)
-            frame = CGRect(x: location.frame.minX, y: y, width: totalWidth, height: height)
-        case .right:
-            let below = location.frame.minY - BubblePanel.dockGap - height
-            let y = below >= screen.minY ? below : min(max(location.frame.minY, screen.minY), screen.maxY - height)
-            frame = CGRect(x: location.frame.maxX - totalWidth, y: y, width: totalWidth, height: height)
-        }
-        if self.frame != frame { setFrame(frame, display: true) }
+        let plate = location.snapped(CGRect(x: x, y: y, width: width, height: height))
+        stripView.update(layout, height: height, orientation: location.orientation)
+        if frame != plate { setFrame(plate, display: true) }
+        stripView.layoutSubtreeIfNeeded()
+        stripView.placeStats(at: location)
         if !isVisible { orderFrontRegardless() }
-    }
-
-    private func hoverChanged(_ inside: Bool) {
-        pointerInside = inside
-        if !inside && location == nil { hideStrip() }
-    }
-
-    private func applyPendingLocation() {
-        guard !stripView.hasPressedButton, let pendingLocation else { return }
-        self.pendingLocation = nil
-        apply(pendingLocation)
-    }
-
-    private func hideStrip() {
-        pointerInside = false
-        orderOut(nil)
+        stripView.visibilityChanged()
+        setStatsVisible(layout.statsWidth > 0)
     }
 
     func refreshGlassAppearance() { stripView.refreshGlassAppearance() }
 }
 
+struct StripLayout {
+    var stage: DockStage
+    var statsWidth: CGFloat = 0
+    var desktopWidth: CGFloat = 0
+    var buttons: [DockButton] = []
+
+    static func desktopWidth(for height: CGFloat) -> CGFloat { max(42, min(46, height * 0.78)) }
+
+    func width(itemHeight: CGFloat) -> CGFloat {
+        buttons.reduce(statsWidth) { $0 + ($1.presentation == .desktopStrip ? desktopWidth : itemHeight) }
+    }
+
+    static func fittingButtons(_ ordered: [DockButton], available: CGFloat, ordinaryWidth: CGFloat,
+                               desktopWidth: CGFloat, reserved: CGFloat = 0) -> [DockButton] {
+        // Give the outermost desktop control first claim on scarce space.
+        let priority = ordered.filter { $0.presentation == .desktopStrip } + ordered.filter { $0.presentation == .button }
+        var occupied = reserved
+        return priority.filter { button in
+            let width = button.presentation == .desktopStrip ? desktopWidth : ordinaryWidth
+            guard width > 0, occupied + width <= available else { return false }
+            occupied += width
+            return true
+        }
+    }
+
+    static func side(location: DockLocation, gap: CGFloat, buttons: [DockButton]) -> Self {
+        let height = location.frame.width
+        guard location.frame.minY - gap - height >= location.screenFrame.minY else { return Self(stage: .hidden) }
+        let desktop = desktopWidth(for: height)
+        return Self(stage: .normal, desktopWidth: desktop,
+                    buttons: fittingButtons(buttons, available: location.screenFrame.width,
+                                            ordinaryWidth: height, desktopWidth: desktop))
+    }
+
+    static func bottom(available: CGFloat, height: CGFloat, previous: DockStage?, buttons: [DockButton],
+                       normal: CGFloat, compact: CGFloat) -> Self {
+        let hasDesktop = buttons.contains { $0.presentation == .desktopStrip }
+        let desktop = hasDesktop ? desktopWidth(for: height) : 0
+        let pinchedPlusDesktop: CGFloat = hasDesktop ? 26 : 0
+        let pinchedDesktop: CGFloat = hasDesktop ? 22 : 0
+        let pinchedPlusStats = min(94, max(84, 84 + height - 48))
+        let candidates: [(DockStage, CGFloat, CGFloat, CGFloat)] = [
+            (.normal, normal + desktop, normal, desktop),
+            (.compact, compact + desktop, compact, desktop),
+            (.pinchedPlus, pinchedPlusStats + pinchedPlusDesktop, pinchedPlusStats, pinchedPlusDesktop),
+            (.pinched, 58 + pinchedDesktop, 58, pinchedDesktop),
+            (.pinchedStatsOnly, 48, 48, 0),
+            (.micro, 28, 24, 0)
+        ]
+        var best = Self(stage: .hidden)
+        for (stage, minimum, stats, desktop) in candidates {
+            guard DockStage.fitting(available, previous: previous, requirements: [(stage, minimum)]) == stage else { continue }
+            let fitted = stage.rawValue >= DockStage.pinched.rawValue
+                ? fittingButtons(buttons, available: available, ordinaryWidth: height, desktopWidth: desktop,
+                                 reserved: stats) : []
+            if best.stage == .hidden || fitted.count > best.buttons.count {
+                best = Self(stage: stage, statsWidth: stats, desktopWidth: desktop, buttons: fitted)
+            }
+        }
+        return best
+    }
+}
+
 @MainActor
 private final class DockStripView: NSView {
-    private let ordinaryContent: NSView
+    private let content = NSView()
     private let backdrop: GlassBackdropView
     private let statsView = SystemStatsView()
     private var itemViews: [String: DockStripButton] = [:]
-    private var buttons: [DockButton] = []
-    private var pressedKeys: Set<String> = []
+    private var stripLayout = StripLayout(stage: .hidden)
     private var itemHeight: CGFloat = 0
     private var orientation: DockOrientation = .bottom
-    private var theme: DocksideTheme = .glass
-    private var compactStats = false
+    private var theme: DocksideTheme = .material
     var onInvoke: ((String) -> Void)?
-    var onHoverChanged: ((Bool) -> Void)?
-    var onPressStateChanged: ((Bool) -> Void)?
-
-    var hasPressedButton: Bool { !pressedKeys.isEmpty }
-    var hasContent: Bool { !buttons.isEmpty || (orientation == .bottom && itemHeight > 0) }
 
     override init(frame frameRect: NSRect) {
-        ordinaryContent = NSView()
-        backdrop = GlassBackdropView(contentView: ordinaryContent,
-                                     cornerRadius: BubblePanel.dockPlateCornerRadius)
+        backdrop = GlassBackdropView(contentView: content, cornerRadius: BubblePanel.dockPlateCornerRadius)
         super.init(frame: frameRect)
-        ordinaryContent.addSubview(statsView)
+        content.addSubview(statsView)
         addSubview(backdrop)
-        addTrackingArea(NSTrackingArea(rect: bounds,
-                                      options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                      owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func layout() {
         super.layout()
-        let ordinary = buttons.filter { $0.presentation == .button }
-        let desktop = buttons.filter { $0.presentation == .desktopStrip }
-        let desktopFirst = orientation == .left
-        let ordinaryWidth = CGFloat(ordinary.count) * itemHeight
-        let statsWidth = orientation == .bottom ? statsView.width(for: itemHeight) : 0
-        let desktopWidth = Self.desktopButtonWidth(for: itemHeight)
-        let contentStart = desktopFirst ? CGFloat(desktop.count) * desktopWidth : 0
         backdrop.frame = bounds
+        let ordinary = stripLayout.buttons.filter { $0.presentation == .button }
+        let desktop = stripLayout.buttons.filter { $0.presentation == .desktopStrip }
+        let desktopFirst = orientation == .left
+        let contentStart = desktopFirst ? CGFloat(desktop.count) * stripLayout.desktopWidth : 0
+        let statsStart = contentStart + CGFloat(ordinary.count) * itemHeight
+        let desktopStart = desktopFirst ? 0 : statsStart + stripLayout.statsWidth
         for (index, model) in ordinary.enumerated() {
             itemViews[model.key]?.frame = NSRect(x: contentStart + CGFloat(index) * itemHeight, y: 0,
                                                   width: itemHeight, height: bounds.height)
         }
-        statsView.frame = NSRect(x: contentStart + ordinaryWidth, y: 0,
-                                 width: statsWidth, height: bounds.height)
-        let start = desktopFirst ? 0 : ordinaryWidth + statsWidth
+        statsView.frame = NSRect(x: statsStart, y: 0, width: stripLayout.statsWidth, height: bounds.height)
+        statsView.isHidden = stripLayout.statsWidth == 0
         for (index, model) in desktop.enumerated() {
-            itemViews[model.key]?.frame = NSRect(x: start + CGFloat(index) * desktopWidth, y: 0,
-                                                  width: desktopWidth, height: bounds.height)
+            itemViews[model.key]?.frame = NSRect(x: desktopStart + CGFloat(index) * stripLayout.desktopWidth,
+                                                  y: 0, width: stripLayout.desktopWidth, height: bounds.height)
         }
     }
 
-    override func mouseEntered(with event: NSEvent) { onHoverChanged?(true) }
-    override func mouseExited(with event: NSEvent) { onHoverChanged?(false) }
-
-    func update(_ buttons: [DockButton]) {
-        self.buttons = sorted(buttons)
-        let keys = Set(self.buttons.map(\.key))
+    func update(_ layout: StripLayout, height: CGFloat, orientation: DockOrientation) {
+        let separator = layout.statsWidth > 0
+        let redrawButtons = height != itemHeight || separator != (stripLayout.statsWidth > 0)
+            || layout.buttons != stripLayout.buttons
+        if height != itemHeight || orientation != self.orientation || layout.buttons.map(\.key) != stripLayout.buttons.map(\.key)
+            || layout.statsWidth != stripLayout.statsWidth || layout.desktopWidth != stripLayout.desktopWidth {
+            needsLayout = true
+        }
+        stripLayout = layout
+        itemHeight = height
+        self.orientation = orientation
+        guard redrawButtons else { return }
+        let keys = Set(layout.buttons.map(\.key))
         for key in itemViews.keys where !keys.contains(key) {
             itemViews.removeValue(forKey: key)?.removeFromSuperview()
         }
-        for model in self.buttons {
-            let item = itemViews[model.key] ?? makeButton(for: model)
-            item.update(model, itemHeight: itemHeight, theme: theme)
-            let parent = model.presentation == .button ? ordinaryContent : self
-            if item.superview !== parent {
-                item.removeFromSuperview()
-                parent.addSubview(item)
+        var needsSeparator = separator
+        for model in layout.buttons {
+            let item = itemViews[model.key] ?? DockStripButton()
+            if item.superview == nil {
+                item.onInvoke = { [weak self] key in self?.onInvoke?(key) }
+                content.addSubview(item)
+                itemViews[model.key] = item
             }
-            itemViews[model.key] = item
+            let divider = model.presentation == .desktopStrip && needsSeparator
+            if divider { needsSeparator = false }
+            item.update(model, itemHeight: height, showsDivider: divider)
         }
-        needsLayout = true
-        layoutSubtreeIfNeeded()
     }
+
+    func statsWidth(for height: CGFloat, compact: Bool) -> CGFloat { statsView.width(for: height, compact: compact) }
 
     func updateStats(_ reading: SystemStatsReading) {
         statsView.update(reading)
-        needsLayout = true
-        layoutSubtreeIfNeeded()
+        statsView.needsDisplay = true
+    }
+
+    func placeStats(at location: DockLocation) {
+        statsView.setStage(stripLayout.stage, location: location)
     }
 
     func setTheme(_ theme: DocksideTheme) {
         guard self.theme != theme else { return }
         self.theme = theme
+        backdrop.setTheme(theme)
         statsView.setTheme(theme)
-        for model in buttons {
-            itemViews[model.key]?.update(model, itemHeight: itemHeight,
-                                         theme: theme)
-        }
-        needsDisplay = true
-        needsLayout = true
-        layoutSubtreeIfNeeded()
     }
 
-    func setCompactStats(_ compact: Bool) {
-        guard compactStats != compact else { return }
-        compactStats = compact
-        statsView.setCompact(compact)
-        needsLayout = true
-        layoutSubtreeIfNeeded()
+    func setTemperatureUnit(_ unit: TemperatureUnit) { statsView.setTemperatureUnit(unit) }
+    func refreshGlassAppearance() {
+        backdrop.refreshAppearance()
+        statsView.refreshGlassAppearance()
     }
-
-    func setItemHeight(_ height: CGFloat, orientation: DockOrientation) {
-        guard itemHeight != height || self.orientation != orientation else { return }
-        itemHeight = height
-        self.orientation = orientation
-        buttons = sorted(buttons)
-        for model in buttons {
-            itemViews[model.key]?.update(model, itemHeight: height, theme: theme)
-        }
-        needsLayout = true
-        layoutSubtreeIfNeeded()
-    }
-
-    func width(for height: CGFloat) -> CGFloat {
-        width(for: height, compactStats: compactStats)
-    }
-
-    func width(for height: CGFloat, compactStats: Bool) -> CGFloat {
-        let ordinaryCount = buttons.filter { $0.presentation == .button }.count
-        let desktopCount = buttons.filter { $0.presentation == .desktopStrip }.count
-        let statsWidth = orientation == .bottom ? statsView.width(for: height, compact: compactStats) : 0
-        return CGFloat(ordinaryCount) * height + statsWidth + CGFloat(desktopCount) * Self.desktopButtonWidth(for: height)
-    }
-
-    func refreshGlassAppearance() { backdrop.refreshAppearance() }
-
-    private func sorted(_ buttons: [DockButton]) -> [DockButton] {
-        buttons.sorted {
-            if $0.presentation != $1.presentation {
-                return orientation == .left ? $0.presentation == .desktopStrip : $0.presentation == .button
-            }
-            return $0.registrationOrder < $1.registrationOrder
-        }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    private func makeButton(for model: DockButton) -> DockStripButton {
-        let button = DockStripButton()
-        button.onInvoke = { [weak self] key in self?.onInvoke?(key) }
-        button.onPressStateChanged = { [weak self] key, pressed in
-            guard let self else { return }
-            if pressed { self.pressedKeys.insert(key) } else { self.pressedKeys.remove(key) }
-            self.onPressStateChanged?(!self.pressedKeys.isEmpty)
-        }
-        return button
-    }
-
-    private static func desktopButtonWidth(for height: CGFloat) -> CGFloat {
-        max(42, min(46, height * 0.78))
-    }
+    func visibilityChanged(reset: Bool = false) { statsView.visibilityChanged(reset: reset) }
 }
 
 @MainActor
@@ -619,7 +631,7 @@ private final class DockStripButton: NSButton {
     private var model: DockButton?
     private var hovered = false
     var onInvoke: ((String) -> Void)?
-    var onPressStateChanged: ((String, Bool) -> Void)?
+    private var showsDivider = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -630,15 +642,16 @@ private final class DockStripButton: NSButton {
         imageScaling = .scaleProportionallyDown
         target = self
         action = #selector(activate)
-        addTrackingArea(NSTrackingArea(rect: bounds,
+        addTrackingArea(NSTrackingArea(rect: .zero,
                                       options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                       owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { nil }
 
-    func update(_ model: DockButton, itemHeight: CGFloat, theme _: DocksideTheme) {
+    func update(_ model: DockButton, itemHeight: CGFloat, showsDivider: Bool) {
         self.model = model
+        self.showsDivider = showsDivider
         isEnabled = model.enabled
         toolTip = model.tooltip.isEmpty ? nil : model.tooltip
         setAccessibilityLabel(model.label)
@@ -661,25 +674,19 @@ private final class DockStripButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
 
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled, let key = model?.key else { return }
-        onPressStateChanged?(key, true)
-        defer { onPressStateChanged?(key, false) }
-        super.mouseDown(with: event)
-    }
-
     override func draw(_ dirtyRect: NSRect) {
         guard let model else { return }
-        if model.presentation == .desktopStrip {
-            super.draw(dirtyRect)
-            return
+        let palette = docksidePalette
+        if showsDivider {
+            palette.border.setFill()
+            NSRect(x: 0, y: 10, width: 0.5, height: max(0, bounds.height - 20)).fill()
         }
-        let highlighted = model.toggled || (hovered && model.enabled)
-        let rect = bounds.insetBy(dx: 5, dy: 5)
-        if highlighted {
-            let alpha: CGFloat = model.toggled ? (hovered && model.enabled ? 0.30 : 0.18) : 0.16
-            NSColor.controlAccentColor.withAlphaComponent(alpha).setFill()
-            NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11).fill()
+        if model.toggled || (hovered && model.enabled) {
+            let rect = bounds.insetBy(dx: min(5, bounds.width * 0.15), dy: 5)
+            let radius = min(8, rect.width / 2)
+            let highlight = model.toggled ? palette.track : palette.buttonHighlight
+            highlight.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
         }
         super.draw(dirtyRect)
     }
@@ -701,8 +708,9 @@ enum DocksideContextMenu {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let theme = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
         let themeMenu = NSMenu()
-        for option in [DocksideTheme.glass, .pixel, .ticks] {
+        for option in DocksideTheme.allCases {
             let title = switch option {
+            case .material: "Material"
             case .glass: "Glass"
             case .pixel: "Pixel"
             case .ticks: "Rounded Ticks"
@@ -716,6 +724,17 @@ enum DocksideContextMenu {
         }
         theme.submenu = themeMenu
         menu.addItem(theme)
+        let temperature = NSMenuItem(title: "Temperature Unit", action: nil, keyEquivalent: "")
+        let temperatureMenu = NSMenu()
+        for option in TemperatureUnit.allCases {
+            let item = temperatureMenu.addItem(withTitle: option.menuTitle,
+                action: #selector(AppDelegate.selectTemperatureUnit(_:)), keyEquivalent: "")
+            item.target = delegate
+            item.representedObject = option.rawValue
+            item.state = delegate?.selectedTemperatureUnit == option ? .on : .off
+        }
+        temperature.submenu = temperatureMenu
+        menu.addItem(temperature)
         menu.addItem(.separator())
         let quit = menu.addItem(withTitle: "Quit Dockside", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp

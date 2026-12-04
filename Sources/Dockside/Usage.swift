@@ -1,9 +1,10 @@
 import Foundation
 
-struct UsageReading {
-    enum Provider {
+struct UsageReading: Equatable {
+    enum Provider: Equatable {
         case claude
         case codex
+        case gemini
         /// Any other feed account; `colorHex` is the optional "#RRGGBB" the feed gave it.
         case feed(colorHex: String?)
     }
@@ -28,7 +29,7 @@ struct UsageReading {
         self.label = label
         self.provider = provider
         self.duration = duration
-        self.used = used
+        self.used = used.flatMap { (0...100).contains($0) ? $0 : nil }
         self.resetsAt = resetsAt
         self.observedAt = observedAt
         self.stateIsOK = stateIsOK
@@ -94,6 +95,7 @@ final class UsagePoller {
     private var feedTask: Task<Void, Never>?
     private var claudeReadings: [UsageReading]
     private var feedReadings: [UsageReading] = []
+    private var lastPublished: [UsageReading]?
 
     private static let emptyClaude = [
         UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400)
@@ -110,10 +112,22 @@ final class UsagePoller {
         fetchFeed()
     }
 
+    func stop() {
+        claudeTimer?.invalidate()
+        feedTimer?.invalidate()
+        claudeTimer = nil
+        feedTimer = nil
+        claudeTask?.cancel()
+        feedTask?.cancel()
+        claudeTask = nil
+        feedTask = nil
+    }
+
     private func fetchClaude() {
         guard claudeTask == nil else { return }
         claudeTask = Task {
             let result = await UsageClient.fetchClaude()
+            guard !Task.isCancelled else { return }
             claudeTask = nil
             switch result {
             case .readings(let readings):
@@ -135,9 +149,11 @@ final class UsagePoller {
         feedTask = Task {
             if let url = UsageClient.feedURL {
                 let names = UsageClient.feedAccountNames
-                if let accounts = await UsageClient.fetchFeed(from: url) {
+                let accounts = await UsageClient.fetchFeed(from: url)
+                guard !Task.isCancelled else { return }
+                if let accounts {
                     feedReadings = UsageClient.feedReadings(from: accounts, names: names)
-                } else {
+                } else if feedReadings.isEmpty {
                     feedReadings = UsageClient.feedReadings(from: [], names: names)
                 }
             } else {
@@ -153,7 +169,10 @@ final class UsagePoller {
     }
 
     private func publish() {
-        onReadings(claudeReadings + feedReadings)
+        let readings = claudeReadings + feedReadings
+        guard lastPublished != readings else { return }
+        lastPublished = readings
+        onReadings(readings)
     }
 }
 
@@ -165,11 +184,40 @@ private enum UsageClient {
 
     /// Optional Codex feed, set with `defaults write com.dhrlabs.dockside UsageFeedURL <url>`.
     static var feedURL: URL? {
-        guard let text = UserDefaults.standard.string(forKey: "UsageFeedURL"),
-              let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+        validatedFeedURL(UserDefaults.standard.string(forKey: "UsageFeedURL"))
+    }
+
+    static func validatedFeedURL(_ text: String?) -> URL? {
+        guard let text, let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              url.host?.isEmpty == false else { return nil }
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
         return url
+    }
+
+    private static let feedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 10
+        return URLSession(configuration: config, delegate: FeedTransport(), delegateQueue: nil)
+    }()
+
+    private final class FeedTransport: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(UsageClient.validatedFeedURL(request.url?.absoluteString) == nil ? nil : request)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            let serverTrust = challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
+            completionHandler(serverTrust ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+        }
     }
 
     /// Account key of the main Claude readings; feed accounts are keyed "feed:<name>".
@@ -198,15 +246,15 @@ private enum UsageClient {
     static func fableReading(from limits: [ClaudeLimit]?, observedAt: Date) -> UsageReading? {
         guard let limit = (limits ?? []).first(where: {
             $0.kind == "weekly_scoped" && $0.scope?.model?.displayName == "Fable"
-        }), let percent = limit.percent, percent.isFinite,
-              let resetsAt = parseDate(limit.resetsAt) else { return nil }
+        }), let percent = limit.percent, (0...100).contains(percent),
+              let resetsAt = UsageDate.parse(limit.resetsAt) else { return nil }
         return UsageReading(label: "Claude Fable", provider: .claude, duration: 7 * 86400,
                             used: percent, resetsAt: resetsAt, observedAt: observedAt,
                             stateIsOK: true, hoverOnly: true, account: claudeAccount)
     }
 
     static func fetchFeed(from url: URL) async -> [FeedAccount]? {
-        guard let (data, response) = try? await URLSession.shared.data(from: url),
+        guard let (data, response) = try? await feedSession.data(from: url),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
               let feed = try? JSONDecoder().decode(UsageFeed.self, from: data)
         else { return nil }
@@ -230,12 +278,17 @@ private enum UsageClient {
     }
 
     private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {
-        let provider: UsageReading.Provider = name == "Codex"
-            ? .codex : .feed(colorHex: accounts.first(where: { $0.name == name })?.color)
-        guard let account = accounts.first(where: { $0.name == name }) else {
+        let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
+        let provider: UsageReading.Provider
+        switch (account?.name ?? name).lowercased() {
+        case "codex": provider = .codex
+        case "gemini", "antigravity": provider = .gemini
+        default: provider = .feed(colorHex: account?.color)
+        }
+        guard let account else {
             return [UsageReading.empty(name, provider: provider)]
         }
-        let observedAt = parseDate(account.at)
+        let observedAt = UsageDate.parse(account.at)
         let windows = (account.windows ?? []).compactMap { window -> (FeedWindow, TimeInterval, Int)? in
             switch window.label {
             case "5 hours": return (window, 5 * 3600, 0)
@@ -254,8 +307,8 @@ private enum UsageClient {
             default: label = name
             }
             return UsageReading(label: label, provider: provider,
-                         duration: duration, used: window.used.map(Double.init),
-                         resetsAt: parseDate(window.resetsAt), observedAt: observedAt,
+                         duration: duration, used: window.used,
+                         resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
                          stateIsOK: account.state == "ok", hoverOnly: order == 2,
                          account: "feed:\(name)", isWeekly: order == 1)
         }
@@ -274,23 +327,40 @@ private enum UsageClient {
     ) -> UsageReading {
         guard let window else { return .empty(label, provider: .claude, duration: duration) }
         return UsageReading(label: label, provider: .claude, duration: duration,
-                            used: window.utilization, resetsAt: parseDate(window.resetsAt),
+                            used: window.utilization, resetsAt: UsageDate.parse(window.resetsAt),
                             observedAt: observedAt, stateIsOK: true,
                             account: claudeAccount, isWeekly: isWeekly)
     }
 
-    private static func parseDate(_ value: String?) -> Date? {
+}
+
+enum UsageDate {
+    private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let plain = Date.ISO8601FormatStyle()
+
+    static func parse(_ value: String?) -> Date? {
         guard let value else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return fractional.date(from: value) ?? plain.date(from: value)
+        return (try? fractional.parse(value)) ?? (try? plain.parse(value))
     }
 }
 
 private struct UsageFeed: Decodable {
     let accounts: [FeedAccount]?
+    private enum CodingKeys: String, CodingKey { case accounts }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accounts = try container.decodeIfPresent([FeedElement<FeedAccount>].self, forKey: .accounts)?
+            .compactMap(\.value)
+    }
+}
+
+private struct FeedElement<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: Decoder) {
+        value = try? Value(from: decoder)
+    }
 }
 
 struct FeedAccount: Decodable {
@@ -313,12 +383,13 @@ struct FeedAccount: Decodable {
         state = try container.decodeIfPresent(String.self, forKey: .state)
         at = try container.decodeIfPresent(String.self, forKey: .at)
         color = try? container.decodeIfPresent(String.self, forKey: .color)
-        windows = try container.decodeIfPresent([FeedWindow].self, forKey: .windows)
+        windows = (try? container.decodeIfPresent([FeedElement<FeedWindow>].self, forKey: .windows))?
+            .compactMap(\.value)
     }
 }
 
 struct FeedWindow: Decodable {
     let label: String?
-    let used: Int?
+    let used: Double?
     let resetsAt: String?
 }

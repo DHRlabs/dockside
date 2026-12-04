@@ -11,10 +11,12 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private(set) var selectedTheme: DocksideTheme = .glass
+    let selectedTheme: DocksideTheme = .material
+    let selectedTemperatureUnit: TemperatureUnit = .system
 
     @objc func toggleOpenAtLogin(_ sender: NSMenuItem) {}
     @objc func selectTheme(_ sender: NSMenuItem) {}
+    @objc func selectTemperatureUnit(_ sender: NSMenuItem) {}
 }
 
 private let sample = """
@@ -29,10 +31,8 @@ private let sample = """
    {"label":"week","used":3,"resetsAt":"2099-11-20T20:00:00Z"}]}]}
 """
 
-private struct CheckFeed: Decodable { let accounts: [FeedAccount]? }
-
 private func accounts(_ json: String) -> [FeedAccount] {
-    (try! JSONDecoder().decode(CheckFeed.self, from: Data(json.utf8)).accounts) ?? []
+    (try! JSONDecoder().decode(UsageFeed.self, from: Data(json.utf8)).accounts) ?? []
 }
 
 private func describe(_ readings: [UsageReading]) -> String {
@@ -42,8 +42,8 @@ private func describe(_ readings: [UsageReading]) -> String {
     }.joined(separator: " ")
 }
 
-private func hex(_ reading: UsageReading) -> String {
-    let color = fillColor(for: reading.provider).usingColorSpace(.sRGB) ?? .black
+private func hex(_ reading: UsageReading, dark: Bool = true) -> String {
+    let color = DocksidePalette(dark: dark).provider(reading.provider).usingColorSpace(.sRGB) ?? .black
     return String(format: "#%02X%02X%02X",
                   Int((color.redComponent * 255).rounded()),
                   Int((color.greenComponent * 255).rounded()),
@@ -80,7 +80,7 @@ struct FeedAccountsCheck {
         let missing = UsageClient.feedReadings(from: codexOnly,
                                                names: UsageClient.accountNames(from: "Work,Codex"))
         assert(describe(missing) == "Work=-- Codex=61", describe(missing))
-        let neutral = fillColor(for: .feed(colorHex: nil))
+        let neutral = DocksidePalette(dark: true).provider(.feed(colorHex: nil))
         for json in [
             "{\"accounts\":[{\"name\":\"Work\",\"state\":\"ok\",\"at\":\"2026-11-17T00:24:17Z\",\"windows\":[{\"label\":\"week\",\"used\":3,\"resetsAt\":\"2099-11-20T20:00:00Z\"}]}]}",
             "{\"accounts\":[{\"name\":\"Work\",\"state\":\"ok\",\"at\":\"2026-11-17T00:24:17Z\",\"color\":\"banana\",\"windows\":[{\"label\":\"week\",\"used\":3,\"resetsAt\":\"2099-11-20T20:00:00Z\"}]}]}"
@@ -88,9 +88,9 @@ struct FeedAccountsCheck {
             let readings = UsageClient.feedReadings(from: accounts(json),
                                                     names: UsageClient.accountNames(from: "Work"))
             assert(describe(readings) == "Work=3", describe(readings))
-            assert(fillColor(for: readings[0].provider) == neutral)
+            assert(DocksidePalette(dark: true).provider(readings[0].provider) == neutral)
         }
-        assert(fillColor(for: .feed(colorHex: nil)) == NSColor.labelColor)
+        assert(DocksidePalette(dark: true).provider(.feed(colorHex: nil)) == neutral)
         print("c. missing account -> \(describe(missing)); absent and invalid color -> labelColor neutral")
 
         // d. Spaces and empty entries are trimmed and skipped.
@@ -122,7 +122,7 @@ struct FeedAccountsCheck {
         let oddWork = UsageClient.feedReadings(from: accounts(oddOnConfigured),
                                                names: UsageClient.accountNames(from: "Work,Codex"))
         assert(describe(oddWork) == "Work=3 Codex=61", describe(oddWork))
-        assert(fillColor(for: oddWork[0].provider) == neutral)
+        assert(DocksidePalette(dark: true).provider(oddWork[0].provider) == neutral)
         assert(describe([oddWork[1]]) == "Codex=61")
         for json in [
             "{\"accounts\":[{\"name\":\"Work\",\"color\":{\"hex\":\"#fff\"},\"state\":\"ok\",\"at\":\"2026-11-17T00:24:17Z\",\"windows\":[{\"label\":\"week\",\"used\":3,\"resetsAt\":\"2099-11-20T20:00:00Z\"}]}]}",
@@ -132,9 +132,27 @@ struct FeedAccountsCheck {
             let readings = UsageClient.feedReadings(from: accounts(json),
                                                     names: UsageClient.accountNames(from: "Work"))
             assert(describe(readings) == "Work=3", describe(readings))
-            assert(fillColor(for: readings[0].provider) == neutral)
+            assert(DocksidePalette(dark: true).provider(readings[0].provider) == neutral)
         }
         print("e. non-string color -> absent; unconfigured odd account -> \(describe(oddCodex)); configured -> \(describe(oddWork)) with neutral Work")
+
+        let malformed = accounts("""
+        {"accounts":[false,{"name":"gEmInI","state":"ok","at":"2026-11-17T00:24:17.12Z",
+          "color":"#FF0000","windows":[false,{"label":"5 hours","used":"bad"},
+          {"label":"week","used":84.5,"resetsAt":"2099-11-20T20:00:00+00:00"}]},
+          {"name":"ANTIGRAVITY","state":"ok","at":"2026-11-17T00:24:17Z",
+          "windows":[{"label":"week","used":1e300,"resetsAt":"2099-11-20T20:00:00Z"}]}]}
+        """)
+        let neon = UsageClient.feedReadings(from: malformed, names: ["Gemini", "Antigravity"])
+        assert(neon.count == 2 && neon[0].used == 84.5 && neon[1].used == nil)
+        assert(neon[0].verdictLine() != nil && neon[1].verdictLine() == nil)
+        assert(neon.allSatisfy { hex($0) == "#CF52FF" && hex($0, dark: false) == "#AA1FE0" })
+        assert(hex(two[2], dark: false) == "#0E766E")
+        assert(UsageClient.validatedFeedURL("https://example.invalid/feed") != nil)
+        assert(UsageClient.validatedFeedURL("https://account@example.invalid/feed") == nil)
+        assert(UsageClient.validatedFeedURL("http://:value@example.invalid/feed") == nil)
+        assert(UsageClient.validatedFeedURL("file:///tmp/feed") == nil)
+        print("Gemini and Antigravity colors, isolated malformed windows, bounded percentages and URL validation passed")
 
         print("Feed account checks passed")
     }
@@ -149,5 +167,5 @@ for source in "$repo_root"/Sources/Dockside/*.swift; do
     source_files+=("$source")
 done
 
-swiftc -parse-as-library "$temp_dir/FeedAccountsCheck.swift" "${source_files[@]}" -o "$temp_dir/check"
+swiftc -module-cache-path "$temp_dir/modules" -parse-as-library "$temp_dir/FeedAccountsCheck.swift" "${source_files[@]}" -o "$temp_dir/check"
 "$temp_dir/check"
