@@ -96,9 +96,9 @@ final class BubblePanel: NSPanel {
 
     fileprivate static func normalLayout(height: CGFloat, count: Int)
         -> (inset: CGFloat, gap: CGFloat, columnWidth: CGFloat, width: CGFloat) {
-        let column = max(80, interpolate(height, [(48, 104), (50, 106), (58, 122)]).rounded())
+        let column = max(80, interpolate(height, [(48, 118), (50, 122), (58, 138)]).rounded())
         let inset = max(8, (interpolate(height, [(48, 12.5), (50, 13), (58, 15)]) * 2).rounded() / 2)
-        let gap = max(6, (interpolate(height, [(48, 10.5), (50, 11), (58, 13)]) * 2).rounded() / 2)
+        let gap = max(6, (interpolate(height, [(48, 15), (50, 16), (58, 18)]) * 2).rounded() / 2)
         let width = 2 * inset + CGFloat(count) * column + CGFloat(max(0, count - 1)) * gap
         return (inset, gap, column, width)
     }
@@ -420,7 +420,7 @@ private final class UsageMetersView: NSView {
         }
     }
 
-    // MARK: Normal: four accounts, five-hour stacked over weekly
+    // MARK: Normal usage columns
 
     private func drawNormalMeters() {
         let height = bounds.height
@@ -431,104 +431,115 @@ private final class UsageMetersView: NSView {
         guard bounds.width >= layout.width - 0.5 else { return }
         let s = BubblePanel.scale(height)
         let palette = docksidePalette
-        let barW = (62 * s).rounded()
-        let gapToPct = (5 * s).rounded()
-        let pctW = layout.columnWidth - barW - gapToPct
+        let barWidth = 80 * s
+        let nameFont = NSFont.systemFont(ofSize: 11.5 * s, weight: .semibold)
         let resetFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
+        let headerHeight = 12.5 * s
+        let baselineShift = nameFont.ascender - resetFont.ascender
 
         for (index, group) in groups.enumerated() {
             let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
-            let stacked = group.fiveHour != nil && group.weekly != nil
-            let hasFable = group.fable != nil
-            let headerY: CGFloat = (stacked ? 34 : hasFable ? 29 : 27) * s
-            let headerHeight: CGFloat = (stacked ? 13.5 : 14.5) * s
-            let nameFont = NSFont.systemFont(ofSize: (stacked ? 11.5 : 12) * s, weight: .semibold)
-            let baselineShift = nameFont.ascender - resetFont.ascender
-            let resets = group.readings.compactMap { $0.compactReset(at: now) }
-            let reset = resets.joined(separator: " \u{00B7} ")
+            let end = x + layout.columnWidth
+            if index > 0 {
+                CockpitDraw.divider(at: x - layout.gap / 2, height: height, scale: s, color: palette.border)
+            }
+            let reset = group.readings.compactMap { $0.compactReset(at: now) }.joined(separator: " · ")
             let resetWidth = reset.isEmpty ? 0 : ceil(textSize(reset, font: resetFont).width)
-            let nameWidth = min(ceil(textSize(group.name, font: nameFont).width),
-                                max(0, layout.columnWidth - resetWidth - (resetWidth > 0 ? 4 : 0)))
-            drawText(group.name, in: NSRect(x: x, y: headerY, width: nameWidth, height: headerHeight),
+            let nameWidth = max(0, layout.columnWidth - resetWidth - (resetWidth > 0 ? 4 : 0))
+            drawText(group.name, in: NSRect(x: x, y: 35.5 * s, width: nameWidth, height: headerHeight),
                      font: nameFont, color: palette.primary)
             if resetWidth > 0 {
-                drawText(reset, in: NSRect(x: x + layout.columnWidth - resetWidth, y: headerY,
+                drawText(reset, in: NSRect(x: end - resetWidth, y: 35.5 * s,
                                            width: resetWidth, height: headerHeight - baselineShift),
                          font: resetFont, color: palette.resetText, alignment: .right)
             }
 
-            func drawWindow(_ reading: UsageReading, color: NSColor, barY: CGFloat, barHeight: CGFloat, pctY: CGFloat) {
-                let bar = NSRect(x: x, y: barY * s, width: barW, height: barHeight * s)
-                let percentage = NSRect(x: x + barW + gapToPct, y: pctY * s, width: pctW,
-                                        height: (stacked ? 13.5 : 15) * s)
-                drawLane(reading, color: color, bar: bar, percentage: percentage,
-                         percentSize: (stacked ? 11.5 : 12.5) * s, scale: s, now: now, palette: palette)
+            if let lead = group.lead {
+                let bar = NSRect(x: x, y: 14 * s, width: barWidth, height: 10.5 * s)
+                let percentX = bar.maxX + 4 * s
+                let percentage = NSRect(x: percentX, y: 11.5 * s, width: end - percentX, height: 16 * s)
+                drawHero(lead, bar: bar, percentage: percentage, scale: s, now: now, palette: palette)
             }
-            if let fiveHour = group.fiveHour, let weekly = group.weekly {
-                drawWindow(fiveHour, color: palette.fiveHour(group.provider), barY: 23.5, barHeight: 5.5, pctY: 19.5)
-                drawWindow(weekly, color: palette.provider(group.provider), barY: 10.5, barHeight: 5.5, pctY: 6.5)
-            } else if let lead = group.lead {
-                let color = group.weekly == nil ? palette.fiveHour(group.provider) : palette.provider(group.provider)
-                drawWindow(lead, color: color, barY: hasFable ? 15.5 : 13.5,
-                           barHeight: hasFable ? 6 : 6.5, pctY: hasFable ? 11.5 : 9.5)
+            if let fiveHour = group.fiveHour, group.weekly != nil {
+                let bar = NSRect(x: x, y: 28.5 * s, width: 52 * s, height: 4.6 * s)
+                let percentX = bar.maxX + 4 * s
+                let percentage = NSRect(x: percentX, y: 26.5 * s, width: end - percentX, height: 10.5 * s)
+                drawRider(fiveHour, bar: bar, percentage: percentage, scale: s, now: now, palette: palette)
             }
             if let fable = group.fable {
-                drawFableMicroBar(fable, x: x, barW: barW, y: (stacked ? 4 : 7) * s, height: 2.5 * s,
-                                  now: now, palette: palette)
-            }
-            if theme == .material, index + 1 < groups.count {
-                palette.border.setFill()
-                NSRect(x: x + layout.columnWidth + layout.gap / 2 - 0.25, y: 10, width: 0.5,
-                       height: max(0, height - 20)).fill()
+                let bar = NSRect(x: x, y: 3.5 * s, width: barWidth, height: 2.6 * s)
+                let violet = DocksidePalette.rgb(0x7F74F2)
+                CockpitDraw.fillBar(bar, fraction: fable.share(at: now) ?? 0,
+                                    radius: roundsUsageBars ? bar.height / 2 : 0, lit: violet, ghost: palette.ghost(violet))
             }
         }
     }
 
-    private func drawLane(_ reading: UsageReading, color: NSColor, bar: NSRect, percentage: NSRect,
-                          percentSize: CGFloat, scale s: CGFloat, now: Date, palette: DocksidePalette) {
+    private var roundsUsageBars: Bool { theme == .glass || theme == .ticks }
+
+    private func drawHero(_ reading: UsageReading, bar: NSRect, percentage: NSRect,
+                          scale s: CGFloat, now: Date, palette: DocksidePalette) {
         let share = reading.share(at: now)
-        let pace = reading.pace(at: now)
-        let needleWidth = 1.5 * s
-        let needle = pace.map {
-            NSRect(x: bar.minX + bar.width * $0 - needleWidth / 2, y: bar.minY - 1.5 * s,
-                   width: needleWidth, height: bar.height + 3 * s)
+        let color = meterFillColor(for: reading, palette: palette)
+        let paceX = reading.pace(at: now).map { bar.minX + bar.width * $0 }
+        var cuts = [0.25, 0.5, 0.75].map {
+            NSRect(x: bar.minX + bar.width * $0 - 0.6 * s, y: bar.minY, width: 1.2 * s, height: bar.height)
         }
-        // A one-point clear gutter keeps the needle razor sharp over the light five-hour tint.
-        CockpitDraw.clipping(out: needle.map { $0.insetBy(dx: -1, dy: 0) }) {
-            CockpitDraw.drawBar(in: bar, count: 20, fraction: share, theme: theme,
-                                lit: color, ghost: palette.ghost(color), scale: s)
+        if let paceX {
+            cuts.append(NSRect(x: paceX - 2 * s, y: bar.minY, width: 4 * s, height: bar.height))
         }
-        if let needle {
-            palette.primary.setFill()
-            needle.fill()
-        }
-        let percent = reading.percentageText(at: now)
-        let nearLimit = (share ?? 0) >= 0.9
-        let font = fittedMeterFont(percent, width: percentage.width, size: percentSize,
-                                   weight: nearLimit ? .bold : .semibold)
-        let percentColor = nearLimit ? palette.usageText(reading.provider, fiveHour: reading.isFiveHour) : palette.primary
-        drawText(percent, in: percentage, font: font, color: share == nil ? palette.secondary : percentColor,
-                 alignment: .right)
-    }
-
-    /// The Fable weekly window: a thin strip under the weekly bar.
-    private func drawFableMicroBar(_ fable: UsageReading, x: CGFloat, barW: CGFloat, y: CGFloat, height: CGFloat,
-                                   now: Date, palette: DocksidePalette) {
-        let rect = NSRect(x: x, y: y, width: barW, height: height)
-        let share = fable.share(at: now) ?? 0
-        let round = theme == .glass || theme == .ticks
-        func fill(_ rect: NSRect) {
-            if round {
-                NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
-            } else {
-                rect.fill()
+        CockpitDraw.clipping(out: cuts, within: bar) {
+            CockpitDraw.clipping(to: bar, radius: roundsUsageBars ? 3 * s : 0) {
+                palette.ghost(color).setFill()
+                bar.fill()
+                let fillWidth = bar.width * (share ?? 0)
+                color.setFill()
+                NSRect(x: bar.minX, y: bar.minY, width: fillWidth, height: bar.height).fill()
+                if let paceX, bar.minX + fillWidth > paceX {
+                    DocksidePalette.mix(color, .white, palette.dark ? 0.28 : 0.16).setFill()
+                    NSRect(x: paceX, y: bar.minY, width: bar.minX + fillWidth - paceX, height: bar.height).fill()
+                }
             }
         }
-        palette.ghost(palette.fable).setFill()
-        fill(rect)
-        guard share > 0 else { return }
-        palette.fable.setFill()
-        fill(NSRect(x: rect.minX, y: rect.minY, width: max(rect.height, rect.width * share), height: rect.height))
+        if let paceX {
+            palette.primary.setFill()
+            let needle = NSRect(x: paceX - s, y: 12.5 * s, width: 2 * s, height: 13.5 * s)
+            NSBezierPath(roundedRect: needle, xRadius: s, yRadius: s).fill()
+            let caret = NSBezierPath()
+            caret.move(to: NSPoint(x: paceX - 3.5 * s, y: 8.5 * s))
+            caret.line(to: NSPoint(x: paceX, y: 12.3 * s))
+            caret.line(to: NSPoint(x: paceX + 3.5 * s, y: 8.5 * s))
+            caret.close()
+            caret.fill()
+        }
+
+        let percent = reading.percentageText(at: now)
+        let font = fittedMeterFont(percent, width: percentage.width, size: 14.5 * s, weight: .bold)
+        let ink = (share ?? 0) >= 0.9 ? palette.usageText(reading.provider, fiveHour: reading.isFiveHour) : palette.primary
+        drawText(percent, in: percentage, font: font, color: share == nil ? palette.secondary : ink, alignment: .right)
+    }
+
+    private func drawRider(_ reading: UsageReading, bar: NSRect, percentage: NSRect,
+                           scale s: CGFloat, now: Date, palette: DocksidePalette) {
+        let color = palette.fiveHour(reading.provider)
+        NSGraphicsContext.saveGraphicsState()
+        let slant = tan(CGFloat.pi / 10) // -18° in top-down coordinates.
+        NSGraphicsContext.current?.cgContext.concatenate(
+            CGAffineTransform(a: 1, b: 0, c: slant, d: 1, tx: -slant * bar.midY, ty: 0)
+        )
+        CockpitDraw.fillBar(bar, fraction: reading.share(at: now) ?? 0,
+                            radius: bar.height / 2, lit: color, ghost: palette.ghost(color))
+        if let pace = reading.pace(at: now) {
+            let x = bar.minX + bar.width * pace
+            CockpitDraw.roundTick(from: NSPoint(x: x, y: bar.minY), to: NSPoint(x: x, y: bar.maxY),
+                                  width: 1.3 * s, color: palette.primary.withAlphaComponent(0.82))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5 * s, weight: .semibold)
+        let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        drawText(reading.percentageText(at: now), in: percentage, font: italic,
+                 color: palette.usageText(reading.provider, fiveHour: true), alignment: .right)
     }
 
     // MARK: Compact: one cell per account, twin vertical bars

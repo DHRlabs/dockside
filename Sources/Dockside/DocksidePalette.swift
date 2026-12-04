@@ -23,13 +23,14 @@ struct DocksidePalette {
 
     var plate: NSColor { pair(0x1C1C1E, 0xFBFBFA) }
     var primary: NSColor { pair(0xF5F5F7, 0x1D1D1F) }
-    var secondary: NSColor { pair(0xA1A1A6, 0x6E6E73) }
-    var tertiary: NSColor { pair(0x6E6E73, 0xA1A1A6) }
+    var secondary: NSColor { pair(0xA1A1A6, 0x55555B) }
+    var tertiary: NSColor { pair(0x6E6E73, 0x66666D) }
     var border: NSColor { hairline(dark: 0.14, light: 0.12) }
+    var ghostWhite: NSColor { hairline(dark: 0.12, light: 0.10) }
     var track: NSColor { hairline(dark: 0.16, light: 0.14) }
     var buttonHighlight: NSColor { hairline(dark: 0.08, light: 0.06) }
     var fable: NSColor { pair(0x7F74F2, 0x5B4FD6) }
-    var resetText: NSColor { pair(0x8E8E93, 0x6E6E73) }
+    var resetText: NSColor { pair(0x8E8E93, 0x66666D) }
 
     // MARK: AI providers. Weekly is the rich color; five-hour is its lighter luminous tint.
 
@@ -48,9 +49,9 @@ struct DocksidePalette {
     /// The lighter luminous tint of a provider's color, for its five-hour window.
     func fiveHour(_ provider: UsageReading.Provider) -> NSColor {
         switch provider {
-        case .claude: return pair(0xFFB89D, 0xE2683A)
+        case .claude: return pair(0xFFB89D, 0xEA8F6E)
         case .codex: return pair(0x8FFFF4, 0x129E92)
-        case .gemini: return pair(0xE297FF, 0xC453F5)
+        case .gemini: return pair(0xE297FF, 0xC778EA)
         case .feed(let hex):
             let base = feedColor(hex) ?? self.provider(provider)
             guard let hsb = base.hsb else { return base }
@@ -62,13 +63,17 @@ struct DocksidePalette {
     /// Provider colors for small percentage text.
     func usageText(_ provider: UsageReading.Provider, fiveHour: Bool) -> NSColor {
         let color = fiveHour ? self.fiveHour(provider) : self.provider(provider)
-        return dark ? color : deepened(color, contrast: 4.5)
+        return legible(color)
+    }
+
+    func legible(_ color: NSColor) -> NSColor {
+        dark ? color : deepened(color, contrast: 4.5)
     }
 
     /// Steps brightness down until the color holds the given contrast ratio against the light plate.
     private func deepened(_ color: NSColor, contrast: Double) -> NSColor {
         guard var hsb = color.hsb else { return color }
-        let plate = Self.luminance(Self.rgb(0xFBFBFA))
+        let plate = Self.luminance(Self.rgb(0xF5F5F7))
         var result = NSColor(hue: hsb.h, saturation: hsb.s, brightness: hsb.b, alpha: 1)
         while hsb.b > 0.05, (plate + 0.05) / (Self.luminance(result) + 0.05) < contrast {
             hsb.b -= 0.02
@@ -91,38 +96,19 @@ struct DocksidePalette {
 
     var cpu: NSColor { pair(0x2EDBD0, 0x0E8A82) }
     var gpu: NSColor { pair(0x4BA3FF, 0x1B6AD6) }
-    var ramPhysical: NSColor { pair(0xF28C52, 0xC25A1E) }
-    var ramCompressed: NSColor { pair(0xB79CFF, 0x6D4FE0) }
+    var ramCompressed: NSColor { Self.rgb(0xB79CFF) }
+    var parkedSwap: NSColor { Self.rgb(0x7482C9) }
 
-    /// An unlit tick keeps its own gauge color at low alpha, like a real LED.
+    /// An unlit instrument keeps its own gauge color at low alpha.
     func ghost(_ color: NSColor) -> NSColor { color.withAlphaComponent(dark ? 0.22 : 0.25) }
 
-    func swap(_ tier: SwapActivity) -> NSColor {
-        switch tier {
-        case .cold: pair(0x7482C9, 0x5661A8)
-        case .trickle: pair(0xFFC53D, 0xB77400)
-        case .scratching: pair(0xFF8A1F, 0xD2600A)
-        case .grinding: pair(0xFF453A, 0xD92D20)
-        }
-    }
-
-    func drag(_ tier: MemoryDrag) -> NSColor {
-        switch tier {
-        case .normal: primary
-        case .tight: swap(.trickle)
-        case .drag: swap(.scratching)
-        case .high: swap(.grinding)
-        }
-    }
-
-    /// Status pill text color.
-    func status(_ status: MemoryStatus) -> NSColor {
-        switch status {
-        case .normal: secondary
-        case .compressed: pair(0xB79CFF, 0x5B3FD1)
-        case .tight: pair(0xFFC53D, 0x8A5700)
-        case .drag: pair(0xFF8A1F, 0xA84A00)
-        case .high: pair(0xFF453A, 0xD92D20)
+    func memory(_ stage: MemoryTankStage?) -> NSColor {
+        switch stage {
+        case .roomy, .packing: pair(0x34D67B, 0x18874B)
+        case .full: pair(0xFFC53D, 0xB07400)
+        case .spilling: pair(0xFF8A1F, 0xC95600)
+        case .flooded: pair(0xFF453A, 0xC7231A)
+        case nil: secondary
         }
     }
 
@@ -223,10 +209,11 @@ private let docksideParagraphStyles: [NSTextAlignment: NSParagraphStyle] = {
 func drawText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor,
               alignment: NSTextAlignment = .left) {
     guard rect.width > 0, rect.height > 0 else { return }
-    (text as NSString).draw(in: rect, withAttributes: [
+    let attributes: [NSAttributedString.Key: Any] = [
         .font: font, .foregroundColor: color,
         .paragraphStyle: docksideParagraphStyles[alignment] ?? docksideParagraphStyles[.left]!
-    ])
+    ]
+    (text as NSString).draw(in: rect, withAttributes: attributes)
 }
 
 extension NSView {

@@ -44,85 +44,76 @@ struct SystemStatsCheck {
         assert(sensor.update(nil, at: 10.1) == nil)
         assert(sensor.update(25, at: 11) == 25)
 
-        for (rate, expected) in [(0, SwapActivity.cold), (199_999, .cold), (200_000, .trickle),
-                                 (5_000_000, .scratching), (40_000_000, .scratching), (40_000_001, .grinding)] {
-            assert(SwapActivity(bytesPerSecond: Double(rate)) == expected)
-        }
-        assert(SwapActivity.cold.cycle == nil)
-        assert(SwapActivity.trickle.cycle! > SwapActivity.grinding.cycle!)
-        let gibibyte = Double(1 << 30)
-        assert(MemoryGauge.shortGB(UInt64(9.94 * gibibyte)) == "9.9G")
-        assert(MemoryGauge.shortGB(UInt64(9.96 * gibibyte)) == "10G")
-        var reading = SystemStatsReading(memoryPercent: 75, swapUsedBytes: 10 * (1 << 30),
-                                         physicalMemoryBytes: 40 * (1 << 30), memoryUsedBytes: 30 * (1 << 30),
-                                         compressedBytes: 9 * (1 << 30), swapReadBytesPerSec: 499_999,
-                                         decompressionBytesPerSec: 19_999_999, memoryPressureLevel: .normal)
-        var gauge = MemoryGauge(reading: reading)
-        assert(gauge.readout == "10G" && gauge.showsHeadroom && gauge.parkedSwap == reading.swapUsedBytes)
-        assert(gauge.activity == .cold && gauge.drag == .normal)
-        assert(abs(gauge.swapEnd - 0.86) < 0.0001 && abs(gauge.squeezeStart - 0.72 * 75 / 85 * 0.7) < 0.0001)
-        reading.memoryPercent = 85
-        reading.swapUsedBytes = 14 * (1 << 30)
-        gauge = MemoryGauge(reading: reading)
-        assert(gauge.physicalEnd == 0.72 && gauge.readout == "FULL" && gauge.drag == .normal)
-        assert(!gauge.showsHeadroom && !gauge.showsOverflow && gauge.parkedSwap == 14 * (1 << 30) && gauge.swapRate == nil)
-        reading.swapWriteBytesPerSec = 18_000_000
-        gauge = MemoryGauge(reading: reading)
-        assert(gauge.readout == "+14G" && gauge.activity == .scratching && gauge.drag == .normal)
-        assert(gauge.showsOverflow && gauge.parkedSwap == nil && gauge.swapRate == 18_000_000)
-        reading.swapWriteBytesPerSec = 0
-        reading.swapReadBytesPerSec = 500_000
-        gauge = MemoryGauge(reading: reading)
-        assert(gauge.readout == "+14G" && gauge.activity == .cold && gauge.drag == .tight)
-        assert(gauge.showsOverflow && gauge.parkedSwap == nil && gauge.swapRate == nil)
-        reading.swapUsedBytes = 0
-        reading.swapReadBytesPerSec = 5_000_000
-        assert(MemoryGauge(reading: reading).readout == "FULL" && MemoryDrag(reading) == .drag)
-        reading.swapWriteBytesPerSec = 18_000_000
-        assert(MemoryGauge(reading: reading).swapRate == nil)
-        reading.memoryPercent = 84
-        assert(MemoryGauge(reading: reading).swapRate == 18_000_000)
-        reading.swapReadBytesPerSec = 30_000_001
-        assert(MemoryDrag(reading) == .high)
-        reading.swapReadBytesPerSec = nil
-        reading.memoryPressureLevel = .critical
-        assert(MemoryDrag(reading) == .high)
-        reading.memoryPressureLevel = .warning
-        assert(MemoryDrag(reading) == .drag)
-        reading.memoryPressureLevel = .normal
-        reading.decompressionBytesPerSec = 20_000_000
-        assert(MemoryDrag(reading) == .tight)
         assert([1, 2, 4, 0].map(MemoryPressureLevel.init(kernelValue:)) == [.normal, .warning, .critical, .unknown])
 
-        // COMP: heavy compression announces itself even when kernel pressure says normal, and
-        // every real pressure tier still outranks it.
-        let physical = UInt64(40 * gibibyte)
-        var comp = SystemStatsReading(memoryPercent: 78, swapUsedBytes: 0, physicalMemoryBytes: physical,
-                                      memoryUsedBytes: 31 * (1 << 30), compressedBytes: UInt64(11.7 * gibibyte),
-                                      memoryPressureLevel: .normal)
-        var status = MemoryGauge(reading: comp)
-        assert(status.drag == .normal && status.status == .compressed && status.status.label == "COMP")
-        assert(status.heavilyCompressed && status.showsCompressedSize)
-        comp.compressedBytes = physical / 5 - 1
-        status = MemoryGauge(reading: comp)
-        assert(status.status == .normal && !status.heavilyCompressed && status.showsCompressedSize)
-        comp.compressedBytes = physical / 5
-        assert(MemoryGauge(reading: comp).status == .compressed)
-        comp.compressedBytes = physical / 10 - 1
-        status = MemoryGauge(reading: comp)
-        assert(status.status == .normal && !status.showsCompressedSize)
-        comp.compressedBytes = physical / 5
-        for (level, expected, label) in [(MemoryPressureLevel.warning, MemoryStatus.drag, "DRAG"),
-                                         (.critical, .high, "HIGH")] {
-            comp.memoryPressureLevel = level
-            assert(MemoryGauge(reading: comp).status == expected && expected.label == label)
+        func gb(_ value: Double) -> UInt64 { UInt64(value * Double(1 << 30)) }
+        var reading = SystemStatsReading(memoryPercent: 18.5 / 24 * 100, swapUsedBytes: 0,
+                                         physicalMemoryBytes: gb(24), memoryUsedBytes: gb(18.5),
+                                         compressedBytes: gb(6), swapWriteBytesPerSec: 0,
+                                         swapReadBytesPerSec: 0, decompressionBytesPerSec: 21_000_000,
+                                         memoryPressureLevel: .normal)
+        var gauge = MemoryGauge(reading: reading)
+        assert(gauge.stage == .packing && gauge.stageLabel == "PACKING" && gauge.ssdCaption == "IDLE")
+        assert(gauge.headroom == gb(5.5) && gauge.appAndWired == gb(12.5))
+        assert(gauge.compressedFraction == 0.25 && gauge.ssdFraction == 0)
+        reading.compressedBytes = gb(24) / 5
+        assert(MemoryGauge(reading: reading).stage == .roomy)
+        reading.compressedBytes! += 1
+        assert(MemoryGauge(reading: reading).stage == .packing)
+        reading.memoryPercent = 85
+        reading.compressedBytes = 0
+        assert(MemoryGauge(reading: reading).stage == .packing)
+        reading.swapUsedBytes = gb(4.2)
+        gauge = MemoryGauge(reading: reading)
+        assert(gauge.stage == .full && gauge.ssdCaption == "IDLE · 4.2G" && !gauge.isWriting)
+        assert(abs(gauge.ssdFraction - sqrt(4.2 / 24)) < 0.0001)
+        for rate in [0.01, 199_999.0, 18_000_000.0, 40_000_000.0] {
+            reading.swapWriteBytesPerSec = rate
+            gauge = MemoryGauge(reading: reading)
+            assert(gauge.stage == .spilling && gauge.isWriting)
+            assert(gauge.ssdCaption == (rate < 1_000_000 ? "<1M/s" : rate == 18_000_000 ? "18M/s" : "40M/s"))
         }
-        comp.memoryPressureLevel = .normal
-        comp.decompressionBytesPerSec = 20_000_000
-        assert(MemoryGauge(reading: comp).status == .tight && MemoryStatus.tight.label == "TIGHT")
-        comp.decompressionBytesPerSec = nil
-        comp.compressedBytes = nil
-        assert(MemoryGauge(reading: comp).status == .normal && MemoryStatus.normal.label == "RAM")
+        reading.swapUsedBytes = 0
+        reading.swapWriteBytesPerSec = 40_000_001
+        gauge = MemoryGauge(reading: reading)
+        assert(gauge.stage == .flooded && gauge.ssdFraction == 0.25)
+        reading.swapWriteBytesPerSec = 0
+        reading.memoryPressureLevel = .critical
+        assert(MemoryGauge(reading: reading).stage == .full)
+        reading.swapWriteBytesPerSec = 1
+        assert(MemoryGauge(reading: reading).stage == .flooded)
+        reading.swapWriteBytesPerSec = 0
+        reading.memoryPressureLevel = .warning
+        reading.swapReadBytesPerSec = 499_999
+        assert(MemoryGauge(reading: reading).stage == .full)
+        reading.swapReadBytesPerSec = 500_000
+        assert(MemoryGauge(reading: reading).stage == .spilling)
+        reading.swapReadBytesPerSec = 8_000_000
+        gauge = MemoryGauge(reading: reading)
+        assert(gauge.stage == .spilling && !gauge.isWriting && gauge.ssdCaption == "R 8M/s")
+        reading.swapReadBytesPerSec = 30_000_000
+        assert(MemoryGauge(reading: reading).stage == .spilling)
+        reading.swapReadBytesPerSec = 30_000_001
+        gauge = MemoryGauge(reading: reading)
+        assert(gauge.stage == .flooded && !gauge.isWriting && gauge.ssdCaption == "R 30M/s")
+
+        reading.swapWriteBytesPerSec = 5_000_000
+        reading.swapReadBytesPerSec = 5_000_000
+        assert(MemoryGauge(reading: reading).isThrashingSample)
+        assert(MemoryGauge(reading: reading, sustainedThrashCount: 2).stage == .spilling)
+        assert(MemoryGauge(reading: reading, sustainedThrashCount: 3).stage == .flooded)
+        reading.swapReadBytesPerSec = nil
+        assert(!MemoryGauge(reading: reading).isThrashingSample)
+        assert(MemoryGauge(reading: reading, sustainedThrashCount: 3).stage == .spilling)
+        reading.memoryPressureLevel = .unknown
+        reading.swapWriteBytesPerSec = 0
+        assert(MemoryGauge(reading: reading).stage == .full)
+        reading.swapUsedBytes = nil
+        assert(MemoryGauge(reading: reading).stage == nil)
+        reading.memoryPressureLevel = .normal
+        reading.swapWriteBytesPerSec = nil
+        assert(MemoryGauge(reading: reading).ssdCaption == "--")
+        assert(MemoryGauge(reading: nil).stageLabel == "RAM" && MemoryGauge(reading: nil).ssdCaption == "--")
 
         assert(SystemStatsTemperature.average([45, 55, 120, .infinity]) == 50)
         assert(SystemStatsTemperature.decode(type: "sp78", bytes: [52, 128]) == 52.5)
@@ -135,7 +126,7 @@ struct SystemStatsCheck {
         assert(TemperatureUnit.fahrenheit.formatted(nil) == "--°F")
         assert(TemperatureUnit.system.resolved(for: Locale(identifier: "en_US")) == .fahrenheit)
         assert(TemperatureUnit.system.resolved(for: Locale(identifier: "en_GB")) == .celsius)
-        print("Deterministic VM, GPU, swap, RAM wall and rounding, pressure, COMP status, stale-metric and temperature checks passed")
+        print("Deterministic VM, GPU, RAM tank stages, SSD activity, pressure, stale-metric and temperature checks passed")
     }
 
     @MainActor static func hardwareSmoke() async {

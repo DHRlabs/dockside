@@ -50,18 +50,18 @@ struct CompactLayoutCheck {
 
         // Normal geometry, from the spec at 48, 50 and 58 points.
         for (height, column, inset, gap, total): (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) in
-            [(48, 104, 12.5, 10.5, 472.5), (50, 106, 13, 11, 483), (58, 122, 15, 13, 557)] {
+            [(48, 118, 12.5, 15, 542), (50, 122, 13, 16, 562), (58, 138, 15, 18, 636)] {
             let layout = BubblePanel.normalLayout(height: height, count: 4)
             assert(layout.columnWidth == column && layout.inset == inset && layout.gap == gap && layout.width == total,
                    "\(height)pt: \(layout)")
             let s = BubblePanel.scale(height)
-            let bar = (62 * s).rounded(), toPercent = (5 * s).rounded()
-            let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5 * s, weight: .bold)
-            assert(ceil(textSize("100%", font: percentFont).width) <= layout.columnWidth - bar - toPercent,
-                   "\(height)pt percent column must fit 100% at full size")
+            let space = layout.columnWidth - 84 * s
+            let percentFont = fittedMeterFont("100%", width: space, size: 14.5 * s, weight: .bold)
+            assert(ceil(textSize("100%", font: percentFont).width) <= space,
+                   "\(height)pt percent column must fit a bold 100%")
         }
         let normal = BubblePanel.normalMinimum(height: 58, count: groups.count)
-        assert(normal == 557)
+        assert(normal == 636)
 
         let compact = BubblePanel.compactMeterLayout(available: 194, count: 4)!
         assert(BubblePanel.compactMinimum(count: 4) == 194)
@@ -108,8 +108,8 @@ struct CompactLayoutCheck {
                                  label: "Show Desktop", tooltip: "", enabled: true, toggled: false,
                                  symbol: nil, registrationOrder: 0)
         _ = NSApplication.shared
-        // At 2x, 50.26pt becomes 50.5pt and needs 487pt for the full normal layout.
-        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(483, .compact, 224), (487, .normal, 487)] {
+        // At 2x, 50.26pt becomes 50.5pt and needs 566pt for the full normal layout.
+        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(562, .compact, 224), (566, .normal, 566)] {
             let dock = DockLocation(frame: NSRect(x: available + 12, y: 4, width: 400, height: 50.26),
                                     orientation: .bottom, screenFrame: NSRect(x: 0, y: 0, width: 1200, height: 800),
                                     backingScale: 2)
@@ -160,10 +160,10 @@ struct CompactLayoutCheck {
         }
         for theme in DocksideTheme.allCases {
             statsView.setTheme(theme)
-            // One proportional width in every theme: 5.40x normal, 4.50x compact.
-            assert(abs(statsView.width(for: 50, compact: false) - 270) < 0.001)
-            assert(abs(statsView.width(for: 58, compact: false) - 313.2) < 0.001)
-            assert(abs(statsView.width(for: 50, compact: true) - 225) < 0.001)
+            // One proportional width in every theme: 7.44x normal, 5.80x compact.
+            assert(abs(statsView.width(for: 50, compact: false) - 372) < 0.001)
+            assert(abs(statsView.width(for: 58, compact: false) - 431.52) < 0.001)
+            assert(abs(statsView.width(for: 50, compact: true) - 290) < 0.001)
             for (height, pinchedPlus): (CGFloat, CGFloat) in [(58, 120), (48, 110)] {
                 let normal = statsView.width(for: height, compact: false)
                 let compact = statsView.width(for: height, compact: true)
@@ -201,137 +201,57 @@ struct CompactLayoutCheck {
                     assert(layout.buttons.isEmpty && layout.width(itemHeight: height) == width)
                 }
             }
-            for (stage, width): (DockStage, CGFloat) in [(.normal, statsView.width(for: 58, compact: false)),
-                                                         (.pinched, 58), (.micro, 24)] {
-                statsView.frame = NSRect(x: 0, y: 0, width: width, height: 58)
-                statsView.setStage(stage, location: nil)
-                var sample = SystemStatsReading(memoryPercent: 91, temperatureCelsius: 51.7,
-                                                swapUsedBytes: 16 * (1 << 30), physicalMemoryBytes: 16 * (1 << 30),
-                                                memoryUsedBytes: 15 * (1 << 30), compressedBytes: 4 * (1 << 30),
-                                                swapWriteBytesPerSec: 0, temperatureSensorCount: 7)
-                let palette = DocksidePalette(dark: true)
-                statsView.update(sample)
-                assert(containsColor(palette.swap(.cold), in: statsView), "\(theme) \(stage) lost cold swap")
-                sample.swapWriteBytesPerSec = 64_000_000
-                statsView.update(sample)
-                assert(containsColor(palette.swap(.grinding), in: statsView), "\(theme) \(stage) lost active swap")
+            let usage = UsageMetersView(frame: .zero)
+            usage.readings = readings
+            usage.theme = theme
+            for (stage, width): (DockStage, CGFloat) in [(.compact, 194), (.pinchedPlus, 103), (.pinched, 48), (.micro, 28)] {
+                usage.frame = NSRect(x: 0, y: 0, width: width, height: 50)
+                usage.stage = stage
+                assert(hasInk(usage, usage.bounds), "\(theme) \(stage) blanked the usage bubble")
             }
-        }
-        // The cockpit, rendered: colors and no flat white in the thermal bar.
-        for theme in DocksideTheme.allCases {
-            for dark in [true, false] {
-                let palette = DocksidePalette(dark: dark)
-                let view = SystemStatsView(frame: .zero)
-                view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-                view.setTheme(theme)
-                view.setTemperatureUnit(.fahrenheit)
-                view.frame = NSRect(x: 0, y: 0, width: view.width(for: 50, compact: false), height: 50)
-                view.setStage(.normal, location: nil)
-                let gib: UInt64 = 1 << 30
-                view.update(SystemStatsReading(cpuPercent: 42, gpuPercent: 63, memoryPercent: 78,
-                                               temperatureCelsius: 52, swapUsedBytes: 14 * gib,
-                                               physicalMemoryBytes: 40 * gib, memoryUsedBytes: 31 * gib,
-                                               compressedBytes: UInt64(11.7 * Double(gib)),
-                                               swapWriteBytesPerSec: 0, memoryPressureLevel: .normal))
-                let name = "\(theme) \(dark ? "dark" : "light")"
-                let width = view.bounds.width
-                let cpu = NSRect(x: 0, y: 0, width: width * 0.215, height: 50)
-                let gpu = NSRect(x: width * 0.215, y: 0, width: width * 0.215, height: 50)
-                let ram = NSRect(x: width * 0.430, y: 0, width: width * 0.355, height: 50)
-                let temp = NSRect(x: width * 0.785, y: 0, width: width * 0.215, height: 50)
-                assert(abs(cpu.width - 58) < 0.2 && abs(ram.width - 96) < 0.2 && abs(temp.width - 58) < 0.2)
-                assert(containsColor(palette.cpu, in: view, region: cpu), "\(name) lost CPU cyan-teal")
-                assert(containsColor(palette.gpu, in: view, region: gpu), "\(name) lost GPU cobalt")
-                assert(containsColor(palette.ramPhysical, in: view, region: ram), "\(name) lost RAM coral")
-                assert(containsColor(palette.ramCompressed, in: view, region: ram), "\(name) lost compressed violet")
-                assert(containsColor(palette.swap(.cold), in: view, region: ram), "\(name) lost parked indigo swap")
-                assert(containsColor(palette.thermal(52), in: view, region: temp), "\(name) lost the 52C thermal color")
-                // Lit temperature pixels are never white or gray: the bar is always colored.
-                for pixel in pixels(of: view, region: NSRect(x: temp.minX, y: 19, width: temp.width, height: 8)) {
-                    let spread = max(pixel.redComponent, pixel.greenComponent, pixel.blueComponent)
-                        - min(pixel.redComponent, pixel.greenComponent, pixel.blueComponent)
-                    assert(spread > 0.12, "\(name) TEMP bar drew a neutral pixel")
-                }
-                assert(hasInk(view, NSRect(x: temp.minX, y: 3.5, width: temp.width, height: 13)), "\(name) TEMP label missing")
-                assert(hasInk(view, NSRect(x: temp.minX, y: 30, width: temp.width, height: 16.5)), "\(name) TEMP readout missing")
-                assert(hasInk(view, NSRect(x: ram.minX, y: 4, width: ram.width, height: 12)), "\(name) RAM pill missing")
-                assert((view.accessibilityValue() as? String)?.contains("COMP · 11.7G comp") == true)
-            }
-            checkCockpitBands(theme: theme)
-        }
-        // All four rail sizes reach 96% at 97C and retain the colored track without a sensor.
-        do {
-            let view = SystemStatsView(frame: .zero)
-            view.appearance = NSAppearance(named: .darkAqua)
-            let palette = DocksidePalette(dark: true)
-            for stage in [DockStage.normal, .compact, .pinched, .micro] {
-                let width: CGFloat = switch stage {
-                case .pinched: 58
-                case .micro: 24
-                default: view.width(for: 50, compact: stage == .compact)
-                }
-                view.frame = NSRect(x: 0, y: 0, width: width, height: 50)
-                view.setStage(stage, location: nil)
-                let vertical = stage == .pinched
-                let rail: NSRect = switch stage {
-                case .pinched: NSRect(x: width * 0.875 - 1.5, y: 8, width: 3, height: 24)
-                case .micro: NSRect(x: 6, y: 13.5, width: 12, height: 2)
-                default: NSRect(x: width * 0.785 + 4, y: 21, width: width * 0.215 - 8, height: 4)
-                }
-                func sample(_ fraction: CGFloat) -> NSRect {
-                    let x = vertical ? rail.midX : rail.minX + rail.width * fraction
-                    let y = vertical ? rail.minY + rail.height * fraction : rail.midY
-                    return NSRect(x: x - 0.1, y: y - 0.1, width: 0.2, height: 0.2)
-                }
-                view.update(SystemStatsReading(temperatureCelsius: 97))
-                assert(containsColor(palette.thermal(97), in: view, region: sample(0.91)), "\(stage) TEMP underfilled at 97C")
-                assert(!containsColor(palette.thermal(97), in: view, region: sample(0.99)),
-                       "\(stage) TEMP reached full scale at 97C")
-                view.update(SystemStatsReading())
-                let ghost = palette.ghost(palette.thermal(62.5))
-                assert(containsColor(ghost, in: view, region: sample(0.5), minimumAlpha: 0.12),
-                       "\(stage) TEMP lost its thermal ghost track without a sensor")
-            }
-        }
-        // The wall divider is a primary-colored line across the bay, above and below its pipeline.
-        do {
-            let view = SystemStatsView(frame: NSRect(x: 0, y: 0, width: 270, height: 50))
-            view.appearance = NSAppearance(named: .darkAqua)
-            view.setTheme(.ticks)
-            view.setStage(.normal, location: nil)
-            view.update(SystemStatsReading(memoryPercent: 40, physicalMemoryBytes: 40 << 30,
-                                           memoryUsedBytes: 16 << 30, swapWriteBytesPerSec: 0))
-            let wallX = 270 * 0.430 + (270 * 0.355 - 8) * MemoryGauge.wall + 4
-            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 17.75, width: 1.4, height: 1)), "wall misses its lower overhang")
-            assert(hasInk(view, NSRect(x: wallX - 0.7, y: 27.25, width: 1.4, height: 1)), "wall misses its upper overhang")
+            checkCockpit(theme: theme)
         }
 
-        statsView.setTemperatureUnit(.fahrenheit)
-        assert((statsView.accessibilityValue() as? String)?.contains("125 degrees Fahrenheit") == true)
-        statsView.setTemperatureUnit(.celsius)
-        assert((statsView.accessibilityValue() as? String)?.contains("52 degrees Celsius") == true)
-
-        let gibibyte: UInt64 = 1 << 30
-        var compressed = SystemStatsReading(cpuPercent: 42, memoryPercent: 91, temperatureCelsius: 52,
-                                            physicalMemoryBytes: 40 * gibibyte, memoryUsedBytes: 36 * gibibyte,
-                                            compressedBytes: UInt64(11.7 * Double(gibibyte)),
-                                            swapWriteBytesPerSec: 0, memoryPressureLevel: .warning)
-        statsView.update(compressed)
-        let stats = statsView.accessibilityValue() as? String
-        assert(stats?.contains("DRAG · 11.7G comp") == true)
+        // History is driven by sample time, including the 60-second boundary and clock resets.
+        let now = Date()
+        func sample(_ elapsed: TimeInterval, _ cpu: Double?, _ gpu: Double?) -> SystemStatsReading {
+            SystemStatsReading(cpuPercent: cpu, gpuPercent: gpu, sampledAt: now.addingTimeInterval(elapsed))
+        }
+        statsView.update(sample(0, 85, 44))
+        statsView.update(sample(1, 16, 95))
+        statsView.update(sample(60, 22, 68))
+        assert(statsView.peakPercent(for: .cpu) == 85 && statsView.peakPercent(for: .gpu) == 95)
+        statsView.update(sample(60.5, 21, 42))
+        assert(statsView.peakPercent(for: .cpu) == 22 && statsView.peakPercent(for: .gpu) == 95)
+        statsView.update(sample(61.5, 22, nil))
+        assert(statsView.peakPercent(for: .gpu) == 68)
+        statsView.update(sample(58, 8, 12))
+        assert(statsView.peakPercent(for: .cpu) == 8 && statsView.peakPercent(for: .gpu) == 12)
         statsView.visibilityChanged(reset: true)
+        assert(statsView.peakPercent(for: .cpu) == nil && statsView.peakPercent(for: .gpu) == nil)
+
+        var load = SystemStatsReading(memoryPercent: 91, temperatureCelsius: 51.7, swapUsedBytes: 0,
+                                      swapWriteBytesPerSec: 5_000_000, swapReadBytesPerSec: 5_000_000,
+                                      memoryPressureLevel: .warning, sampledAt: now)
+        func accessibilityContains(_ text: String) -> Bool {
+            (statsView.accessibilityValue() as? String)?.contains(text) == true
+        }
+        for step in 0...2 {
+            load.sampledAt = now.addingTimeInterval(Double(step))
+            statsView.update(load)
+            assert(accessibilityContains(step == 2 ? "FLOODED, SSD 5M/s" : "SPILLING, SSD 5M/s"))
+        }
+        statsView.visibilityChanged(reset: true)
+        assert(accessibilityContains("SPILLING, SSD 5M/s"))
+        load.memoryPressureLevel = .critical
+        load.swapWriteBytesPerSec = 0
+        load.swapReadBytesPerSec = 0
+        statsView.update(load)
+        assert(accessibilityContains("FULL, SSD IDLE"))
         statsView.setTemperatureUnit(.fahrenheit)
-        assert((statsView.accessibilityValue() as? String)?.contains("CPU 42 percent") == true)
-        compressed.compressedBytes = 7 * gibibyte
-        statsView.update(compressed)
-        assert((statsView.accessibilityValue() as? String)?.contains("DRAG · 4.0G free") == true)
-        compressed.memoryPressureLevel = .critical
-        compressed.compressedBytes = 8 * gibibyte
-        statsView.update(compressed)
-        assert((statsView.accessibilityValue() as? String)?.contains("HIGH · 8.0G comp") == true)
-        compressed.swapWriteBytesPerSec = 5_000_000
-        statsView.update(compressed)
-        assert((statsView.accessibilityValue() as? String)?.contains("HIGH · 5.0 MB/s") == true)
+        assert(accessibilityContains("125 degrees Fahrenheit"))
+        statsView.setTemperatureUnit(.celsius)
+        assert(accessibilityContains("52 degrees Celsius"))
 
         for alignment: NSTextAlignment in [.natural, .justified] {
             let view = AlignmentCheckView(frame: NSRect(x: 0, y: 0, width: 60, height: 24))
@@ -361,72 +281,96 @@ struct CompactLayoutCheck {
         print("Dock ladders with and without desktop, four grouped accounts at 48/50/58pt, compact and pinched cells, never above the Dock, hysteresis, backing pixels, hover clamping, glass corners, cockpit colors and disjoint bands, RAM colors and captions, retained stats and text alignment passed")
     }
 
-    @MainActor private static func checkCockpitBands(theme: DocksideTheme) {
+    @MainActor private static func checkCockpit(theme: DocksideTheme) {
         let view = SystemStatsView(frame: .zero)
-        view.appearance = NSAppearance(named: .darkAqua)
         view.setTheme(theme)
         view.setTemperatureUnit(.fahrenheit)
-        view.update(SystemStatsReading(cpuPercent: 100, gpuPercent: 100, memoryPercent: 78,
-                                       temperatureCelsius: 88, swapUsedBytes: 14 << 30,
-                                       physicalMemoryBytes: 40 << 30, memoryUsedBytes: 31 << 30,
-                                       swapWriteBytesPerSec: 0))
-        let edges: [CGFloat] = [0, 0.215, 0.430, 0.785, 1]
-        for height: CGFloat in [48, 50, 58] {
-            let s = height / 50
-            for stage in [DockStage.normal, .compact] {
-                let width = view.width(for: height, compact: stage == .compact)
-                view.frame = NSRect(x: 0, y: 0, width: width, height: height)
-                view.setStage(stage, location: nil)
-                let image = render(view)
-                for index in 0..<4 {
-                    let cell = NSRect(x: edges[index] * width, y: 0,
-                                      width: (edges[index + 1] - edges[index]) * width, height: height)
-                    let arch = index < 2 && theme != .material
-                    let context = "\(height)pt \(theme) \(stage) cell \(index)"
-                    func ink(_ y: CGFloat, _ h: CGFloat) -> [NSColor] {
-                        pixels(of: image, region: NSRect(x: cell.minX + 2, y: y * s, width: cell.width - 4,
-                                                        height: h * s), minimumAlpha: 0.04)
+        let now = Date()
+        let gib: UInt64 = 1 << 30
+        var reading = SystemStatsReading(cpuPercent: 42, gpuPercent: 68, memoryPercent: 18.5 / 24 * 100,
+                                         temperatureCelsius: 52, swapUsedBytes: 0, physicalMemoryBytes: 24 * gib,
+                                         memoryUsedBytes: 37 * gib / 2, compressedBytes: 6 * gib,
+                                         swapWriteBytesPerSec: 0, swapReadBytesPerSec: 0,
+                                         memoryPressureLevel: .normal, sampledAt: now)
+        for dark in [true, false] {
+            let palette = DocksidePalette(dark: dark)
+            view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            for height: CGFloat in [48, 50, 58] {
+                let s = height / 50
+                for stage in [DockStage.normal, .compact] {
+                    let compact = stage == .compact
+                    let width = view.width(for: height, compact: compact)
+                    let context = "\(theme) \(stage) \(height)pt \(dark ? "dark" : "light")"
+                    view.frame = NSRect(x: 0, y: 0, width: width, height: height)
+                    view.setStage(stage, location: nil)
+                    view.visibilityChanged(reset: true)
+                    view.update(reading)
+                    let cpuX: CGFloat = compact ? 10 : 12
+                    let cpuWidth: CGFloat = compact ? 45 : 58
+                    let tempX: CGFloat = compact ? 235 : 304
+                    let tempWidth: CGFloat = compact ? 45 : 56
+                    let ramX: CGFloat = compact ? 120 : 164
+                    let ramWidth: CGFloat = compact ? 105 : 122
+                    let dividerX = (cpuX + cpuWidth + (compact ? 5 : 9)) * s
+                    let divider = NSRect(x: dividerX - 0.2, y: 25 * s, width: 0.4, height: s)
+                    let cpu = NSRect(x: cpuX * s, y: 15 * s, width: cpuWidth * s, height: 30 * s)
+                    let ram = NSRect(x: ramX * s, y: 16 * s, width: ramWidth * s, height: 29 * s)
+                    let tempBar = NSRect(x: tempX * s, y: 20 * s, width: tempWidth * s, height: 7 * s)
+                    let tempLabel = NSRect(x: tempX * s, y: 3 * s, width: tempWidth * s, height: 11 * s)
+                    let tempReadout = NSRect(x: tempX * s, y: 30 * s, width: tempWidth * s, height: 16.5 * s)
+
+                    let image = render(view)
+                    func has(_ color: NSColor, _ rect: NSRect, alpha: CGFloat = 0.9) -> Bool {
+                        containsColor(color, in: image, region: rect, minimumAlpha: alpha)
                     }
-                    assert(!ink(3.5, 13).isEmpty && !ink(19, 8).isEmpty && !ink(30, 16.5).isEmpty, context)
-                    if !arch {
-                        let ram = index == 2
-                        // Leave a raster pixel between the sample and either antialiased edge.
-                        assert(ink(16.85, ram ? 0.25 : 1.7).isEmpty, "Lower band overlap: \(context)")
-                        assert(ink(ram ? 28.85 : 27.4, ram ? 0.8 : 2.2).isEmpty, "Upper band overlap: \(context)")
+                    assert(has(palette.border, divider, alpha: 0.04), "Missing divider: \(context)")
+                    assert(has(palette.cpu, cpu), "Missing CPU fill: \(context)")
+                    assert(has(palette.memory(.packing), ram), "Missing green RAM liquid: \(context)")
+                    assert(has(palette.ramCompressed, ram), "Missing packing hatch: \(context)")
+                    assert(has(palette.thermal(52), tempBar), "Missing thermal color: \(context)")
+                    assert(!pixels(of: image, region: tempLabel, minimumAlpha: 0.5).isEmpty, "Missing TEMP label: \(context)")
+                    assert(!pixels(of: image, region: tempReadout, minimumAlpha: 0.5).isEmpty, "Missing TEMP value: \(context)")
+                    assert((view.accessibilityValue() as? String)?.contains("PACKING, SSD IDLE") == true)
+
+                    // A prior 54% CPU sample puts the pip above the ghost portion of the arch (or on the rail).
+                    var spike = reading
+                    spike.sampledAt = now.addingTimeInterval(1)
+                    spike.cpuPercent = 54
+                    spike.gpuPercent = 84
+                    view.update(spike)
+                    var current = reading
+                    current.sampledAt = now.addingTimeInterval(2)
+                    view.update(current)
+                    let marker: NSRect
+                    if theme == .material {
+                        marker = NSRect(x: cpu.minX + cpu.width * 0.54 - 1.2 * s, y: 26 * s,
+                                        width: 2.4 * s, height: 1.4 * s)
                     } else {
-                        assert(ink(16.65, 0.12).isEmpty, "Arch collided with its label: \(context)")
-                        assert(ink(47.5, 2.5).isEmpty, "Arch reached the top edge: \(context)")
+                        let radius = min((cpu.width - 4) / 2, 26.5 * s) + s
+                        let angle = Double.pi * (1 - 0.54)
+                        let x = cpu.midX + radius * cos(angle)
+                        let y = 16.5 * s + radius * sin(angle)
+                        marker = NSRect(x: x - 0.8 * s, y: y - 0.8 * s, width: 1.6 * s, height: 1.6 * s)
                     }
-                    if height == 50, stage == .normal {
-                        let palette = DocksidePalette(dark: true)
-                        let reference = StatsTextCheckView(frame: view.bounds)
-                        reference.color = palette.secondary
-                        reference.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
-                        reference.text = ["CPU", "GPU", "RAM", "TEMP"][index]
-                        reference.alignment = index < 2 ? .center : .left
-                        reference.line = NSRect(x: cell.minX + (index < 2 ? 0 : 4), y: 3.5,
-                                                width: cell.width - (index < 2 ? 0 : 8), height: 13)
-                        let labelRegion = reference.line.insetBy(dx: index < 2 ? 2 : 0, dy: 0)
-                        let labelInk = pixels(of: reference, region: labelRegion, minimumAlpha: 0.04)
-                        assert(!labelInk.isEmpty && pixels(of: image, region: labelRegion, minimumAlpha: 0.04) == labelInk,
-                               "Expected a 10pt label: \(context)")
-                        if arch {
-                            // The worst-case string must fit inside the arch, including the pixel corners.
-                            let inner: CGFloat = 27 - 4.8 - (theme == .pixel ? 0.75 : 0)
-                            let chord = 2 * sqrt(inner * inner - 11 * 11) - 1
-                            reference.font = fittedMeterFont("100%", width: chord, size: 12.5, weight: .bold)
-                            assert(reference.font.pointSize >= 11, "Small arch readout: \(reference.font.pointSize)pt")
-                            reference.color = palette.primary
-                            reference.text = "100%"
-                            reference.line = NSRect(x: cell.midX - chord / 2, y: 17, width: chord, height: 15.5)
-                            let readout = pixels(of: reference, region: reference.line, minimumAlpha: 0.9)
-                            let actual = pixels(of: image, region: reference.line, minimumAlpha: 0.9).filter {
-                                DocksidePalette.luminance($0) > 0.79
-                            }
-                            assert(!readout.isEmpty && actual == readout, "Incomplete arch readout: \(context)")
-                        }
-                    }
+                    let withPeak = render(view)
+                    assert(containsColor(palette.primary, in: withPeak, region: marker, minimumAlpha: 0.7),
+                           "Missing CPU peak marker: \(context)")
+                    assert(!has(palette.primary, marker, alpha: 0.7), "Peak marker present without prior spike: \(context)")
+                    assert(view.peakPercent(for: .gpu) == 84)
+                    let topEdge = NSRect(x: cpu.minX, y: height - 2, width: cpu.width, height: 2)
+                    assert(pixels(of: withPeak, region: topEdge, minimumAlpha: 0.05).isEmpty, "Arch touches the top edge: \(context)")
                 }
+            }
+
+            for (stage, width): (DockStage, CGFloat) in [(.pinchedPlus, 86), (.pinched, 58), (.pinchedStatsOnly, 48), (.micro, 24)] {
+                view.frame = NSRect(x: 0, y: 0, width: width, height: 50)
+                view.setStage(stage, location: nil)
+                reading.swapWriteBytesPerSec = 64_000_000
+                view.update(reading)
+                assert(containsColor(palette.memory(.flooded), in: view), "\(theme) \(stage) lost active memory color")
+                reading.swapWriteBytesPerSec = 0
+                view.update(reading)
+                assert(containsColor(palette.memory(.packing), in: view), "\(theme) \(stage) lost packing color")
             }
         }
     }
@@ -472,24 +416,17 @@ struct CompactLayoutCheck {
 
     @MainActor private static func containsColor(_ expected: NSColor, in view: NSView, region: NSRect? = nil,
                                                  minimumAlpha: CGFloat = 0.9) -> Bool {
+        containsColor(expected, in: render(view), region: region ?? view.bounds, minimumAlpha: minimumAlpha)
+    }
+
+    private static func containsColor(_ expected: NSColor, in image: NSBitmapImageRep, region: NSRect,
+                                      minimumAlpha: CGFloat) -> Bool {
         let target = expected.usingColorSpace(.sRGB)!
-        return pixels(of: view, region: region, minimumAlpha: minimumAlpha).contains { pixel in
+        return pixels(of: image, region: region, minimumAlpha: minimumAlpha).contains { pixel in
             abs(pixel.redComponent - target.redComponent) < 0.025
                 && abs(pixel.greenComponent - target.greenComponent) < 0.025
                 && abs(pixel.blueComponent - target.blueComponent) < 0.025
         }
-    }
-}
-
-private final class StatsTextCheckView: NSView {
-    var text = ""
-    var line = NSRect.zero
-    var font = NSFont.systemFont(ofSize: 10)
-    var color = NSColor.black
-    var alignment = NSTextAlignment.left
-
-    override func draw(_ dirtyRect: NSRect) {
-        drawText(text, in: line, font: font, color: color, alignment: alignment)
     }
 }
 

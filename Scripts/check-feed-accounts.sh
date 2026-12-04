@@ -194,9 +194,9 @@ struct FeedAccountsCheck {
             hexOf(DocksidePalette(dark: dark).provider(provider))
         }
         let providers: [(String, UsageReading.Provider, [String])] = [
-            ("Claude", .claude, ["#E07850", "#FFB89D", "#B04E2B", "#E2683A"]),
+            ("Claude", .claude, ["#E07850", "#FFB89D", "#B04E2B", "#EA8F6E"]),
             ("Codex", .codex, ["#38D1C2", "#8FFFF4", "#0E766E", "#129E92"]),
-            ("Gemini", .gemini, ["#CF52FF", "#E297FF", "#AA1FE0", "#C453F5"])
+            ("Gemini", .gemini, ["#CF52FF", "#E297FF", "#AA1FE0", "#C778EA"])
         ]
         for (name, provider, expected) in providers {
             assert(rich(provider, dark: true) == expected[0] && tint(provider, dark: true) == expected[1], name)
@@ -210,7 +210,7 @@ struct FeedAccountsCheck {
         assert(abs(workTint.redComponent * 255 - 0xFF) < 2 && abs(workTint.greenComponent * 255 - 0xC7) < 6
                && abs(workTint.blueComponent * 255 - 0x84) < 8, tint(work, dark: true))
         let light = DocksidePalette(dark: false)
-        let plate = light.plate
+        let plate = DocksidePalette.rgb(0xF5F5F7)
         func contrast(_ color: NSColor) -> Double {
             (DocksidePalette.luminance(plate) + 0.05) / (DocksidePalette.luminance(color) + 0.05)
         }
@@ -226,16 +226,28 @@ struct FeedAccountsCheck {
                 assert(ratio >= 4.5, "\(name) (5h: \(fiveHour)) text contrast is \(ratio):1")
             }
         }
-        assert(hexOf(DocksidePalette(dark: true).resetText) == "#8E8E93" && hexOf(DocksidePalette(dark: false).resetText) == "#6E6E73")
+        assert(hexOf(DocksidePalette(dark: true).resetText) == "#8E8E93" && hexOf(DocksidePalette(dark: false).resetText) == "#66666D")
         print("Provider weekly/5h colors: Claude, Codex, Gemini exact; Work dark \(tint(work, dark: true)), light \(hexOf(lightWeekly))/\(hexOf(lightTint))")
 
-        // Cockpit colors, ghosts and the thermal ramp with no white gate.
-        for (dark, cpu, gpu, ram, comp, cold) in [(true, "#2EDBD0", "#4BA3FF", "#F28C52", "#B79CFF", "#7482C9"),
-                                                  (false, "#0E8A82", "#1B6AD6", "#C25A1E", "#6D4FE0", "#5661A8")] {
+        // Exact tank pigments, with accessible variants for captions and pixel digits.
+        let stages: [(MemoryTankStage, String, String)] = [
+            (.roomy, "#34D67B", "#18874B"), (.packing, "#34D67B", "#18874B"),
+            (.full, "#FFC53D", "#B07400"), (.spilling, "#FF8A1F", "#C95600"), (.flooded, "#FF453A", "#C7231A")
+        ]
+        for (dark, cpu, gpu) in [(true, "#2EDBD0", "#4BA3FF"), (false, "#0E8A82", "#1B6AD6")] {
             let palette = DocksidePalette(dark: dark)
-            assert(hexOf(palette.cpu) == cpu && hexOf(palette.gpu) == gpu && hexOf(palette.ramPhysical) == ram)
-            assert(hexOf(palette.ramCompressed) == comp && hexOf(palette.swap(.cold)) == cold)
+            assert(hexOf(palette.cpu) == cpu && hexOf(palette.gpu) == gpu)
+            assert(hexOf(palette.ramCompressed) == "#B79CFF" && hexOf(palette.parkedSwap) == "#7482C9")
+            for (stage, darkHex, lightHex) in stages {
+                let fill = palette.memory(stage)
+                assert(hexOf(fill) == (dark ? darkHex : lightHex))
+                if !dark { assert(contrast(palette.legible(fill)) >= 4.5, stage.label) }
+            }
             assert(abs(palette.ghost(palette.cpu).alphaComponent - (dark ? 0.22 : 0.25)) < 0.0001)
+        }
+        for color in [light.primary, light.secondary, light.tertiary, light.resetText,
+                      light.legible(light.parkedSwap), light.legible(light.ramCompressed)] {
+            assert(contrast(color) >= 4.5)
         }
         let thermal: [(Double, String, String)] = [(35, "#3FE0C5", "#0E9C86"), (50, "#34D67B", "#169C54"),
                                                     (68, "#FFCC33", "#B77400"), (82, "#FF8A1F", "#D2600A"),
@@ -249,6 +261,7 @@ struct FeedAccountsCheck {
                 let color = DocksidePalette(dark: dark).thermal(celsius).usingColorSpace(.sRGB)!
                 let neutral = abs(color.redComponent - color.greenComponent) < 0.1 && abs(color.greenComponent - color.blueComponent) < 0.1
                 assert(!neutral, "thermal color at \(celsius) is neutral")
+                if !dark { assert(contrast(light.legible(color)) >= 4.5, "Pixel TEMP at \(celsius)") }
             }
         }
         assert(hexOf(DocksidePalette(dark: true).thermal(52)) != "#F5F5F7")

@@ -187,25 +187,21 @@ private func proveSubBar(bubble: [UsageReading], fable: [UsageReading], index: I
     let plain = renderBubble(bubble, fable: [], now: now, height: height)
     let with = renderBubble(bubble, fable: fable, now: now, height: height)
     let s = BubblePanel.scale(height)
-    let single = BubblePanel.groups(bubble)[index].fiveHour == nil
-    // Adding Fable raises a single weekly lane, so compare below both lane positions.
-    let microRows = single ? rows(0, 10 * s, height: height).clamped(to: 0...(with.rep.pixelsHigh - 1)) : nil
-    let diff = difference(plain.rep, with.rep, rows: microRows)!
-    let barW = (62 * s).rounded()
+    let diff = difference(plain.rep, with.rep)!
+    let barW = 80 * s
     let meterX = Int(((plain.layout.inset + CGFloat(index) * (plain.layout.columnWidth + plain.layout.gap))
                       * CGFloat(scale)).rounded())
-    // Every changed pixel sits in one strip, as wide as the bar and no wider.
-    assert(abs(diff.x.lowerBound - meterX) <= 2 && abs(diff.x.upperBound + 1 - (meterX + Int(barW) * scale)) <= 2,
-           "\(diff.x) vs \(meterX)+\(Int(barW) * scale)")
-    let microY: CGFloat = single ? 7 : 4
-    let strip = rows(microY * s, (microY + 2.5) * s, height: height)
+    let barPixels = Int((barW * CGFloat(scale)).rounded())
+    // Every changed pixel sits in the sub-bar, for both single and dual windows.
+    assert(abs(diff.x.lowerBound - meterX) <= 2 && abs(diff.x.upperBound + 1 - (meterX + barPixels)) <= 2,
+           "\(diff.x) vs \(meterX)+\(barPixels)")
+    let strip = rows(3.5 * s, 6.1 * s, height: height)
     assert(abs(diff.y.lowerBound - strip.lowerBound) <= 2 && abs(diff.y.upperBound - strip.upperBound) <= 2,
            "strip \(diff.y) vs \(strip)")
     let thickness = diff.y.upperBound - diff.y.lowerBound + 1
-    assert(abs(thickness - Int(2.5 * s * CGFloat(scale))) <= 2, "Fable micro-bar spans \(thickness) pixels")
-    let needleBottom = rows((single ? 14 : 9) * s, (single ? 14 : 9) * s, height: height).lowerBound
-    assert(diff.y.lowerBound - needleBottom >= Int(2.5 * s * CGFloat(scale)) - 1,
-           "micro-bar touches the weekly needle: \(needleBottom) vs \(diff.y.lowerBound)")
+    assert(abs(thickness - Int(2.6 * s * CGFloat(scale))) <= 2, "Fable micro-bar spans \(thickness) pixels")
+    let caretBottom = rows(8.5 * s, 8.5 * s, height: height).lowerBound
+    assert(diff.y.lowerBound - caretBottom >= Int(2 * s * CGFloat(scale)), "Fable touches the caret")
     // Fill fraction and colors along the strip's middle row.
     let row = (diff.y.lowerBound + diff.y.upperBound) / 2
     let samples = (diff.x.lowerBound...diff.x.upperBound).map { pixel(with.rep, $0, row) }
@@ -356,7 +352,7 @@ struct FableHoverCheck {
               + String(format: "compact %.0fpt on main and %.0fpt here; hover adds ", before.width, after.width)
               + hoverExtra.joined(separator: ", "))
 
-        // g. The bubble sub-bar, from real drawing: Claude Fable 46 under the weekly Claude meter.
+        // g. Claude Fable 46 under the weekly Claude hero.
         let weeklyNow = now.addingTimeInterval(3 * 86400)
         func reading(_ label: String, _ provider: UsageReading.Provider, _ used: Double,
                      hours: Double, week: Bool = false, hoverOnly: Bool = false,
@@ -367,7 +363,7 @@ struct FableHoverCheck {
                          account: account, isWeekly: week && !hoverOnly)
         }
         let workColor = UsageReading.Provider.feed(colorHex: "#D9923F")
-        let claudeBubble = [reading("Claude 5h", .claude, 18, hours: 3, account: "claude"), reading("Claude", .claude, 41, hours: 0, week: true, account: "claude")]
+        let claudeBubble = [reading("Claude 5h", .claude, 18, hours: 3, account: "claude"), reading("Claude", .claude, 68, hours: 0, week: true, account: "claude")]
         let claudeFable = reading("Claude Fable", .claude, 46, hours: 0, week: true, hoverOnly: true, account: "claude")
         let claudeGroup = BubblePanel.groups(claudeBubble, fable: [claudeFable])
         assert(claudeGroup.count == 1 && claudeGroup[0].fable != nil && claudeGroup[0].fiveHour?.label == "Claude 5h"
@@ -375,7 +371,7 @@ struct FableHoverCheck {
         let claudeProof = proveSubBar(bubble: claudeBubble, fable: [claudeFable], index: 0, share: 0.46, now: now)
         assert(BubblePanel.normalMinimum(height: dockHeight, count: BubblePanel.groups(claudeBubble).count)
                == BubblePanel.normalMinimum(height: dockHeight, count: BubblePanel.groups(bubble(claudeBubble + [claudeFable])).count))
-        assert(describe(bubble(claudeBubble + [claudeFable])) == "Claude 5h=18 Claude=41")
+        assert(describe(bubble(claudeBubble + [claudeFable])) == "Claude 5h=18 Claude=68")
         let hoverClaude = hoverRowColors(claudeBubble + [claudeFable])
         assert(hoverClaude == [violet, "#E07850", "#FFB89D"], "\(hoverClaude)")
         print("g. Claude Fable 46 -> one Claude account (5h over weekly, widths unchanged); \(claudeProof); "
@@ -428,7 +424,7 @@ struct FableHoverCheck {
         assert(BubblePanel.groups([fiveOnly[0]], fable: fiveOnly.filter { $0.hoverOnly })[0].fable == nil)
         print("l. Fable-only Studio -> bubble Studio=--, no sub-bar (pixels identical), hover row Studio Fable kept")
 
-        // m. Render both single-window positions beside stacked accounts at every Dock height.
+        // m. Compare single and dual windows, with identical hero and header lanes.
         let codex = reading("Codex", .codex, 100, hours: 0, week: true, account: "feed:Codex")
         let gemini = reading("Gemini 5h", .gemini, 66, hours: 2, account: "feed:Gemini")
         let stackedBubble = claudeBubble + [codex, gemini]
@@ -439,7 +435,7 @@ struct FableHoverCheck {
                 let stacked = renderBubble(stackedBubble, fable: [claudeFable], now: now, height: height, theme: theme)
                 let single = renderBubble(singleClaude, fable: [claudeFable], now: now, height: height, theme: theme)
                 let layout = stacked.layout
-                let barW = (62 * s).rounded(), gap = (5 * s).rounded()
+                let barW = 80 * s
                 func bar(_ index: Int) -> ClosedRange<CGFloat> {
                     let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
                     return x...(x + barW)
@@ -448,40 +444,38 @@ struct FableHoverCheck {
                          _ y0: CGFloat, _ y1: CGFloat) -> Int {
                     count(rep, color, x: x, y: (y0 * s)...(y1 * s), height: height)
                 }
-                func clear(_ rep: NSBitmapImageRep, _ x: ClosedRange<CGFloat>, _ y0: CGFloat, _ y1: CGFloat) -> Bool {
-                    let columns = Int(x.upperBound * CGFloat(scale)) - Int(x.lowerBound * CGFloat(scale))
-                    return ink(rep, hex(canvas), x, y0, y1) == columns * rows(y0 * s, y1 * s, height: height).count
-                }
+                let context = "\(height)pt \(theme)"
                 let primary = "#F5F5F7"
                 let claude = bar(0)
-                let pct = (claude.upperBound + gap)...(claude.lowerBound + layout.columnWidth)
-                let context = "\(height)pt \(theme)"
-                assert(ink(stacked.rep, "#FFB89D", claude, 24.5, 28) > 20, "5h tint: \(context)")
-                assert(ink(stacked.rep, "#E07850", claude, 11.5, 15) > 20, "Weekly tint: \(context)")
-                assert(ink(stacked.rep, primary, claude, 22.25, 23.25) > 0, "5h needle overhang: \(context)")
-                assert(ink(stacked.rep, primary, claude, 9.25, 10.25) > 0, "Weekly needle overhang: \(context)")
-                assert(ink(stacked.rep, primary, claude, 34, 47.5) > 20, "Stacked header: \(context)")
-                assert(ink(stacked.rep, primary, pct, 20.5, 32) > 20 && ink(stacked.rep, primary, pct, 6.5, 18.5) > 20)
-                assert(clear(stacked.rep, pct, 19, 20), "Stacked percentages overlap: \(context)")
-                assert(ink(stacked.rep, violet, claude, 4, 6.5) > 0 && ink(single.rep, violet, claude, 7, 9.5) > 0)
-                assert(clear(stacked.rep, claude, 7.25, 8.5) && clear(stacked.rep, claude, 18, 21.5)
-                       && clear(stacked.rep, claude, 31, 33.5) && clear(single.rep, claude, 10.25, 13.5),
-                       "Bar, needle, Fable, or header overlap: \(context)")
-                for (rep, x, tint, barY, barHeight, headerY, microTop) in [
-                    (stacked.rep, bar(1), "#38D1C2", 13.5, 6.5, 27.0, 0.0),
-                    (stacked.rep, bar(2), "#E297FF", 13.5, 6.5, 27.0, 0.0),
-                    (single.rep, claude, "#E07850", 15.5, 6.0, 29.0, 9.5)
+                let pct = (claude.upperBound + 4 * s)...(claude.lowerBound + layout.columnWidth)
+                assert(ink(stacked.rep, "#FFB89D", claude, 28.5, 33.1) > 20, "5h rider: \(context)")
+                assert(ink(single.rep, "#FFB89D", claude, 28.5, 33.1) == 0, "Single window drew a rider")
+                assert(ink(stacked.rep, "#FFB89D", pct, 27.5, 35.5) > 20, "Missing 5h percentage: \(context)")
+                assert(ink(stacked.rep, primary, pct, 11.5, 25.5) > 20, "Missing weekly percentage: \(context)")
+                assert(difference(stacked.rep, single.rep, rows: rows(0.5, 26 * s, height: height)) == nil,
+                       "Single window moved the hero lane: \(context)")
+
+                for (rep, x, header, tint, pace) in [
+                    (stacked.rep, bar(0), "Claude", "#E07850", stackedBubble[1].pace(at: now)!),
+                    (single.rep, bar(0), "Claude", "#E07850", singleClaude[0].pace(at: now)!),
+                    (stacked.rep, bar(1), "Codex", "#38D1C2", codex.pace(at: now)!),
+                    (stacked.rep, bar(2), "Gemini", "#E297FF", gemini.pace(at: now)!)
                 ] {
-                    assert(ink(rep, tint, x, barY + 1, barY + barHeight - 1) > 20, "Centered single bar: \(context)")
-                    assert(ink(rep, tint, x, 10.75, barY - 0.5) == 0, "Single bar in stacked weekly lane: \(context)")
-                    assert(ink(rep, primary, x, barY - 1.25, barY - 0.25) > 0, "Single needle overhang: \(context)")
-                    assert(ink(rep, primary, x, headerY, headerY + 14.5) > 20, "Centered single header: \(context)")
-                    assert(clear(rep, x, barY + barHeight + 2, headerY - 0.25),
-                           "Single header and bar overlap: \(context)")
-                    assert(ink(rep, violet, x, microTop + 0.5, barY - 0.25) == 0, "Fable entered a needle gutter: \(context)")
+                    let paceX = x.lowerBound + barW * CGFloat(pace)
+                    let caretX = (paceX - 3 * s)...(paceX + 3 * s)
+                    assert(ink(rep, tint, x, 14.75, 23.75) > 20, "Missing hero fill for \(header): \(context)")
+                    assert(ink(rep, primary, caretX, 8.5, 11.75) > 15, "Missing caret for \(header): \(context)")
+                    assert(ink(rep, primary, caretX, 24.75, 25.75) > 0, "Missing needle overhang: \(context)")
+                    let headerX = x.lowerBound...(x.lowerBound + 48 * s)
+                    assert(ink(rep, primary, headerX, 36, 47.75) > 20, "Missing uniform header for \(header): \(context)")
+                    assert(ink(rep, violet, x, 6.75, 13.5) == 0, "Fable entered the needle gutter: \(context)")
+                    let rulerX = x.lowerBound + barW * 0.25
+                    assert(ink(rep, hex(canvas), (rulerX - 0.25 * s)...(rulerX + 0.25 * s), 16, 22) > 0,
+                           "Quarter cut did not reveal the backdrop: \(context)")
                 }
-                assert(ink(stacked.rep, violet, pct, 0.25, 49.75) == 0 && ink(single.rep, violet, pct, 0.25, 49.75) == 0,
-                       "Fable entered the percent column: \(context)")
+                let overshoot = hex(DocksidePalette.mix(DocksidePalette(dark: true).provider(.claude), .white, 0.28))
+                assert(ink(stacked.rep, overshoot, claude, 15, 23) > 20, "Missing over-pace highlight: \(context)")
+                assert(ink(stacked.rep, violet, pct, 0.25, 49.75) == 0, "Fable entered the percent column: \(context)")
             }
             _ = proveSubBar(bubble: stackedBubble, fable: [claudeFable], index: 0, share: 0.46, now: now, height: height)
             _ = proveSubBar(bubble: singleClaude, fable: [claudeFable], index: 0, share: 0.46, now: now, height: height)
@@ -494,9 +488,9 @@ struct FableHoverCheck {
         }
         let lightBubble = renderBubble([codex], fable: [], now: now, theme: .ticks, dark: false)
         let x = lightBubble.layout.inset
-        assert(count(lightBubble.rep, hex(nearLimit), x: (x + 67)...(x + 106), y: 9.5...24.5, height: 50) > 20,
-               "Centered percentage must use the accessible text tint")
-        print("m. stacked and centered single windows at 48/50/58pt, needle and Fable clearance, light text contrast passed")
+        assert(count(lightBubble.rep, hex(nearLimit), x: (x + 84)...(x + 122), y: 11.5...27.5, height: 50) > 20,
+               "Hero percentage must use the accessible text tint")
+        print("m. Uniform headers and heroes at 48/50/58pt, riders, quarter cuts, caret, Fable clearance, light text contrast passed")
 
         // j. Sample bubble for the designer, when a path is given.
         if let path = ProcessInfo.processInfo.environment["DOCKSIDE_SUBBAR_PNG"] {

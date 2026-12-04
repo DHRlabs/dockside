@@ -136,118 +136,78 @@ struct VMSample {
     }
 }
 
-enum SwapActivity: Int {
-    case cold, trickle, scratching, grinding
+enum MemoryTankStage: String, CaseIterable {
+    case roomy, packing, full, spilling, flooded
 
-    init(bytesPerSecond: Double?) {
-        switch (bytesPerSecond ?? 0) / 1_000_000 {
-        case 5...40: self = .scratching
-        case 0.2..<5: self = .trickle
-        case let rate where rate > 40: self = .grinding
-        default: self = .cold
-        }
-    }
-
-    var cycle: Double? {
-        switch self {
-        case .cold: nil
-        case .trickle: 2.5
-        case .scratching: 1.4
-        case .grinding: 0.65
-        }
-    }
-}
-
-enum MemoryDrag: Int {
-    case normal, tight, drag, high
-
-    init(_ reading: SystemStatsReading?) {
-        let read = (reading?.swapReadBytesPerSec ?? 0) / 1_000_000
-        let decompression = (reading?.decompressionBytesPerSec ?? 0) / 1_000_000
-        if reading?.memoryPressureLevel == .critical || read > 30 { self = .high }
-        else if reading?.memoryPressureLevel == .warning || read >= 5 { self = .drag }
-        else if read >= 0.5 || decompression >= 20 { self = .tight }
-        else { self = .normal }
-    }
-
-    var label: String {
-        switch self {
-        case .normal: "RAM"
-        case .tight: "TIGHT"
-        case .drag: "DRAG"
-        case .high: "HIGH"
-        }
-    }
-}
-
-/// What the RAM status pill announces. Compression shows even when kernel pressure says normal.
-enum MemoryStatus: Int {
-    case normal, compressed, tight, drag, high
-
-    var label: String {
-        switch self {
-        case .normal: "RAM"
-        case .compressed: "COMP"
-        case .tight: "TIGHT"
-        case .drag: "DRAG"
-        case .high: "HIGH"
-        }
-    }
+    var label: String { rawValue.uppercased() }
 }
 
 struct MemoryGauge {
-    static let wall = 0.72
-    static let wallPercent = 85.0
     let reading: SystemStatsReading?
+    var sustainedThrashCount = 0
+
     var percent: Double? { reading?.memoryPercent }
     var physical: UInt64 { reading?.physicalMemoryBytes ?? 0 }
     var headroom: UInt64? { reading?.memoryUsedBytes.map { physical - min(physical, $0) } }
+    var appAndWired: UInt64? {
+        guard let used = reading?.memoryUsedBytes, let compressed = reading?.compressedBytes else { return nil }
+        return used - min(used, compressed)
+    }
     var swap: UInt64 { reading?.swapUsedBytes ?? 0 }
-    var activity: SwapActivity { SwapActivity(bytesPerSecond: reading?.swapWriteBytesPerSec) }
-    var drag: MemoryDrag { MemoryDrag(reading) }
-    var showsHeadroom: Bool { (percent ?? Self.wallPercent) < Self.wallPercent && headroom != nil }
-    var showsOverflow: Bool {
-        guard let percent, percent >= Self.wallPercent else { return false }
-        return swap > 0 && (activity != .cold || drag != .normal)
-    }
-    var parkedSwap: UInt64? { swap > 0 && activity == .cold && !showsOverflow ? swap : nil }
-    var swapRate: Double? {
-        guard activity != .cold, (percent ?? 0) < Self.wallPercent || showsOverflow else { return nil }
-        return reading?.swapWriteBytesPerSec
-    }
     var compressed: UInt64 { reading?.compressedBytes ?? 0 }
-    /// 20%+ of physical RAM is compressed.
-    var heavilyCompressed: Bool { physical > 0 && compressed >= physical / 5 }
-    /// 10%+ of physical RAM is compressed, enough to caption the size.
-    var showsCompressedSize: Bool { physical > 0 && compressed >= physical / 10 }
-    var status: MemoryStatus {
-        switch drag {
-        case .tight: .tight
-        case .drag: .drag
-        case .high: .high
-        case .normal: heavilyCompressed ? .compressed : .normal
-        }
+    var usedFraction: Double { min(1, max(0, (percent ?? 0) / 100)) }
+    var compressedFraction: Double { physical > 0 ? min(1, Double(compressed) / Double(physical)) : 0 }
+
+    private var writes: Double? { Self.validRate(reading?.swapWriteBytesPerSec) }
+    private var reads: Double { Self.validRate(reading?.swapReadBytesPerSec) ?? 0 }
+    private var pressure: MemoryPressureLevel { reading?.memoryPressureLevel ?? .unknown }
+    private var underPressure: Bool { pressure == .warning || pressure == .critical }
+    var isWriting: Bool { (writes ?? 0) > 0 }
+
+    var isThrashingSample: Bool {
+        (writes ?? 0) >= 5_000_000 && reads >= 5_000_000 && underPressure
     }
 
-    var physicalEnd: Double { Self.wall * min(1, (percent ?? 0) / Self.wallPercent) }
-    var squeezeStart: Double {
-        guard let used = reading?.memoryUsedBytes, used > 0,
-              let compressed = reading?.compressedBytes else { return physicalEnd }
-        return physicalEnd * (1 - min(1, Double(compressed) / Double(used)))
+    var stage: MemoryTankStage? {
+        if (writes ?? 0) > 40_000_000 || (pressure == .critical && isWriting) || reads > 30_000_000
+            || (isThrashingSample && sustainedThrashCount >= 3) { return .flooded }
+        if isWriting || (reads >= 500_000 && underPressure) { return .spilling }
+        guard writes == 0, pressure != .unknown || reading?.swapUsedBytes != nil else { return nil }
+        let atCapacity = (percent ?? 0) >= 85
+        if underPressure || (atCapacity && (swap > 0 || pressure == .unknown)) { return .full }
+        guard pressure == .normal, percent != nil else { return nil }
+        if compressedFraction >= 0.20 || (atCapacity && reading?.swapUsedBytes == 0) { return .packing }
+        return atCapacity ? nil : .roomy
     }
-    var swapEnd: Double {
-        guard physical > 0 else { return Self.wall }
-        return Self.wall + (1 - Self.wall) * min(1, sqrt(Double(swap) / Double(physical)))
+
+    var stageLabel: String { stage?.label ?? "RAM" }
+    var parkedCaption: String? { stage == .full && swap > 0 ? Self.shortGB(swap) : nil }
+
+    var ssdCaption: String {
+        if let writes, writes > 0 { return Self.compactRate(writes) }
+        if stage == .spilling || stage == .flooded { return "R " + Self.compactRate(reads) }
+        guard stage != nil, writes == 0 else { return "--" }
+        return parkedCaption.map { "IDLE · " + $0 } ?? "IDLE"
     }
-    var readout: String {
-        guard let percent else { return "--" }
-        if percent < Self.wallPercent { return headroom.map(Self.shortGB) ?? "--" }
-        return showsOverflow ? "+" + Self.shortGB(swap) : "FULL"
+
+    var ssdFraction: Double {
+        let parked = physical > 0 ? sqrt(Double(swap) / Double(physical)) : 0
+        return min(1, max(isWriting ? 0.25 : 0, parked))
+    }
+
+    private static func validRate(_ value: Double?) -> Double? {
+        value.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+    }
+
+    private static func compactRate(_ bytesPerSecond: Double) -> String {
+        let rate = bytesPerSecond / 1_000_000
+        return rate < 1 ? "<1M/s" : String(format: "%.0fM/s", rate)
     }
 
     static func shortGB(_ bytes: UInt64) -> String {
         let value = Double(bytes) / 1_073_741_824
         return String(format: value < 9.95 ? "%.1fG" : "%.0fG", value)
+            .replacingOccurrences(of: ".0G", with: "G")
     }
 }
 
