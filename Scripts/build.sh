@@ -12,14 +12,15 @@ swift build -c release
 
 echo "Assembling ${APP}…"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp ".build/release/$BIN" "$APP/Contents/MacOS/$BIN"
+cp -R Sources/Dockside/AccountIcons "$APP/Contents/Resources/"
 
 ICON_KEY=""
 if [ -f docs/logo.png ]; then
     echo "Making app icon…"
     ICON_TMP="$(mktemp -d)"
-    mkdir -p "$ICON_TMP/AppIcon.iconset" "$APP/Contents/Resources"
+    mkdir -p "$ICON_TMP/AppIcon.iconset"
     for size in 16 32 128 256 512; do
         sips -z "$size" "$size" docs/logo.png --out "$ICON_TMP/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
         sips -z "$((size * 2))" "$((size * 2))" docs/logo.png --out "$ICON_TMP/AppIcon.iconset/icon_${size}x${size}@2x.png" >/dev/null
