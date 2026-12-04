@@ -9,7 +9,17 @@ public struct SystemStatsReading: Sendable {
     public var temperatureCelsius: Double?
     // The app that used the most GPU time since the last sample, with its share of the GPU.
     public var topGPUApp: (name: String, percent: Double)?
+    public var physicalMemoryBytes: UInt64
+    public var memoryUsedBytes: UInt64?
+    public var compressedBytes: UInt64?
     public var swapUsedBytes: UInt64?
+    public var swapTotalBytes: UInt64?
+    public var swapWriteBytesPerSec: Double?
+    public var swapReadBytesPerSec: Double?
+    public var swapWrittenSinceBootBytes: UInt64?
+    public var decompressionBytesPerSec: Double?
+    public var memoryPressureLevel: MemoryPressureLevel
+    public var temperatureSensorCount: Int?
     public var sampledAt: Date
 
     public init(
@@ -19,14 +29,34 @@ public struct SystemStatsReading: Sendable {
         temperatureCelsius: Double? = nil,
         topGPUApp: (name: String, percent: Double)? = nil,
         swapUsedBytes: UInt64? = nil,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        memoryUsedBytes: UInt64? = nil,
+        compressedBytes: UInt64? = nil,
+        swapTotalBytes: UInt64? = nil,
+        swapWriteBytesPerSec: Double? = nil,
+        swapReadBytesPerSec: Double? = nil,
+        swapWrittenSinceBootBytes: UInt64? = nil,
+        decompressionBytesPerSec: Double? = nil,
+        memoryPressureLevel: MemoryPressureLevel = .unknown,
+        temperatureSensorCount: Int? = nil,
         sampledAt: Date = Date()
     ) {
         self.cpuPercent = Self.percentage(cpuPercent)
         self.gpuPercent = Self.percentage(gpuPercent)
         self.memoryPercent = Self.percentage(memoryPercent)
-        self.temperatureCelsius = temperatureCelsius
+        self.temperatureCelsius = temperatureCelsius.flatMap { SystemStatsTemperature.isValid($0) ? $0 : nil }
         self.topGPUApp = topGPUApp
+        self.physicalMemoryBytes = physicalMemoryBytes
+        self.memoryUsedBytes = memoryUsedBytes
+        self.compressedBytes = compressedBytes
         self.swapUsedBytes = swapUsedBytes
+        self.swapTotalBytes = swapTotalBytes
+        self.swapWriteBytesPerSec = swapWriteBytesPerSec
+        self.swapReadBytesPerSec = swapReadBytesPerSec
+        self.swapWrittenSinceBootBytes = swapWrittenSinceBootBytes
+        self.decompressionBytesPerSec = decompressionBytesPerSec
+        self.memoryPressureLevel = memoryPressureLevel
+        self.temperatureSensorCount = temperatureSensorCount
         self.sampledAt = sampledAt
     }
 
@@ -36,11 +66,159 @@ public struct SystemStatsReading: Sendable {
     }
 }
 
+public enum MemoryPressureLevel: String, Sendable {
+    case normal, warning, critical, unknown
+
+    init(kernelValue: Int32) {
+        switch kernelValue {
+        case 1: self = .normal
+        case 2: self = .warning
+        case 4: self = .critical
+        default: self = .unknown
+        }
+    }
+
+    static func read() -> Self {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("kern.memorystatus_vm_pressure_level", &value, &size, nil, 0) == 0,
+              size == MemoryLayout<Int32>.size else { return .unknown }
+        return Self(kernelValue: value)
+    }
+}
+
+enum TemperatureUnit: String, CaseIterable {
+    case system, fahrenheit, celsius
+
+    static let preferenceKey = "DocksideTemperatureUnit"
+
+    func resolved(for locale: Locale = .current) -> Self {
+        guard self == .system else { return self }
+        return UnitTemperature(forLocale: locale) == .fahrenheit ? .fahrenheit : .celsius
+    }
+
+    var menuTitle: String { self == .system ? "System" : suffix }
+    var suffix: String { resolved() == .fahrenheit ? "°F" : "°C" }
+    var spokenUnit: String { resolved() == .fahrenheit ? "degrees Fahrenheit" : "degrees Celsius" }
+
+    func displayDegrees(_ celsius: Double) -> Double {
+        resolved() == .fahrenheit ? celsius * 9 / 5 + 32 : celsius
+    }
+
+    func formatted(_ celsius: Double?) -> String {
+        guard let celsius, SystemStatsTemperature.isValid(celsius) else { return "--" + suffix }
+        return "\(Int(displayDegrees(celsius).rounded()))" + suffix
+    }
+}
+
+struct VMSample {
+    let stats: vm_statistics64_data_t
+    let at: TimeInterval
+
+    func rates(since previous: Self?, pageSize: UInt64)
+        -> (written: Double, read: Double, decompressed: Double)? {
+        guard let previous else { return nil }
+        let elapsed = at - previous.at
+        guard elapsed > 0, elapsed <= 30, pageSize > 0,
+              stats.swapouts >= previous.stats.swapouts, stats.swapins >= previous.stats.swapins,
+              stats.decompressions >= previous.stats.decompressions else { return nil }
+        let scale = Double(pageSize) / elapsed
+        return (Double(stats.swapouts - previous.stats.swapouts) * scale,
+                Double(stats.swapins - previous.stats.swapins) * scale,
+                Double(stats.decompressions - previous.stats.decompressions) * scale)
+    }
+
+    func usedBytes(pageSize: UInt64, physicalMemory: UInt64) -> UInt64 {
+        let pages = Int64(stats.active_count) + Int64(stats.inactive_count) + Int64(stats.speculative_count)
+            + Int64(stats.wire_count) + Int64(stats.compressor_page_count)
+            - Int64(stats.purgeable_count) - Int64(stats.external_page_count)
+        return min(physicalMemory, UInt64(max(0, pages)) * pageSize)
+    }
+}
+
+enum MemoryTankStage: String, CaseIterable {
+    case roomy, packing, full, spilling, flooded
+
+    var label: String { rawValue.uppercased() }
+}
+
+struct MemoryGauge {
+    let reading: SystemStatsReading?
+    var sustainedThrashCount = 0
+
+    var percent: Double? { reading?.memoryPercent }
+    var physical: UInt64 { reading?.physicalMemoryBytes ?? 0 }
+    var headroom: UInt64? { reading?.memoryUsedBytes.map { physical - min(physical, $0) } }
+    var appAndWired: UInt64? {
+        guard let used = reading?.memoryUsedBytes, let compressed = reading?.compressedBytes else { return nil }
+        return used - min(used, compressed)
+    }
+    var swap: UInt64 { reading?.swapUsedBytes ?? 0 }
+    var compressed: UInt64 { reading?.compressedBytes ?? 0 }
+    var usedFraction: Double { min(1, max(0, (percent ?? 0) / 100)) }
+    var compressedFraction: Double { physical > 0 ? min(1, Double(compressed) / Double(physical)) : 0 }
+
+    private var writes: Double? { Self.validRate(reading?.swapWriteBytesPerSec) }
+    private var reads: Double { Self.validRate(reading?.swapReadBytesPerSec) ?? 0 }
+    private var pressure: MemoryPressureLevel { reading?.memoryPressureLevel ?? .unknown }
+    private var underPressure: Bool { pressure == .warning || pressure == .critical }
+    var isWriting: Bool { (writes ?? 0) > 0 }
+
+    var isThrashingSample: Bool {
+        (writes ?? 0) >= 5_000_000 && reads >= 5_000_000 && underPressure
+    }
+
+    var stage: MemoryTankStage? {
+        if (writes ?? 0) > 40_000_000 || (pressure == .critical && isWriting) || reads > 30_000_000
+            || (isThrashingSample && sustainedThrashCount >= 3) { return .flooded }
+        if isWriting || (reads >= 500_000 && underPressure) { return .spilling }
+        guard writes == 0, pressure != .unknown || reading?.swapUsedBytes != nil else { return nil }
+        let atCapacity = (percent ?? 0) >= 85
+        if underPressure || (atCapacity && (swap > 0 || pressure == .unknown)) { return .full }
+        guard pressure == .normal, percent != nil else { return nil }
+        if compressedFraction >= 0.20 || (atCapacity && reading?.swapUsedBytes == 0) { return .packing }
+        return atCapacity ? nil : .roomy
+    }
+
+    var stageLabel: String { stage?.label ?? "RAM" }
+    var parkedCaption: String? { stage == .full && swap > 0 ? Self.shortGB(swap) : nil }
+
+    var ssdCaption: String {
+        if let writes, writes > 0 { return Self.compactRate(writes) }
+        if stage == .spilling || stage == .flooded { return "R " + Self.compactRate(reads) }
+        guard stage != nil, writes == 0 else { return "--" }
+        return parkedCaption.map { "IDLE · " + $0 } ?? "IDLE"
+    }
+
+    var ssdFraction: Double {
+        let parked = physical > 0 ? sqrt(Double(swap) / Double(physical)) : 0
+        return min(1, max(isWriting ? 0.25 : 0, parked))
+    }
+
+    private static func validRate(_ value: Double?) -> Double? {
+        value.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+    }
+
+    private static func compactRate(_ bytesPerSecond: Double) -> String {
+        let rate = bytesPerSecond / 1_000_000
+        return rate < 1 ? "<1M/s" : String(format: "%.0fM/s", rate)
+    }
+
+    static func shortGB(_ bytes: UInt64) -> String {
+        let value = Double(bytes) / 1_073_741_824
+        return String(format: value < 9.95 ? "%.1fG" : "%.0fG", value)
+            .replacingOccurrences(of: ".0G", with: "G")
+    }
+}
+
 @MainActor
 public final class SystemStatsPoller {
     private let onUpdate: (SystemStatsReading) -> Void
+    private let queue = DispatchQueue(label: "Dockside.system-stats")
+    private let sampler = SystemStatsSampler()
     private var timer: DispatchSourceTimer?
     private var generation: UInt64 = 0
+    private var pressureSource: DispatchSourceMemoryPressure?
 
     public init(onUpdate: @escaping (SystemStatsReading) -> Void) {
         self.onUpdate = onUpdate
@@ -50,17 +228,27 @@ public final class SystemStatsPoller {
         guard timer == nil else { return }
         generation &+= 1
         let activeGeneration = generation
-        let sampler = SystemStatsSampler()
-        let source = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "Dockside.system-stats"))
-        source.schedule(deadline: .now(), repeating: .seconds(2), leeway: .milliseconds(200))
-        source.setEventHandler { [weak self, sampler] in
+        let sample: @Sendable () -> Void = { [weak self, sampler] in
             let reading = sampler.sample()
             Task { @MainActor [weak self] in
                 guard let self, self.generation == activeGeneration else { return }
                 self.onUpdate(reading)
             }
         }
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: queue)
+        pressure.setEventHandler { [weak pressure, sampler] in
+            guard let flags = pressure?.data else { return }
+            if flags.contains(.critical) { sampler.pressure = .critical }
+            else if flags.contains(.warning) { sampler.pressure = .warning }
+            else if flags.contains(.normal) { sampler.pressure = .normal }
+        }
+        pressureSource = pressure
+        pressure.resume()
+        let source = DispatchSource.makeTimerSource(queue: queue)
+        source.setEventHandler(handler: sample)
         timer = source
+        queue.async(execute: sample)
+        source.schedule(deadline: .now() + .milliseconds(500), repeating: .seconds(2), leeway: .milliseconds(100))
         source.resume()
     }
 
@@ -69,11 +257,15 @@ public final class SystemStatsPoller {
         timer?.setEventHandler {}
         timer?.cancel()
         timer = nil
+        pressureSource?.setEventHandler {}
+        pressureSource?.cancel()
+        pressureSource = nil
     }
 }
 
 private struct CPUCounters {
-    var states: [UInt32]
+    let states: [UInt32]
+    let at: TimeInterval
 }
 
 // The apps using the most CPU and the most memory right now, read on demand (only when someone hovers a
@@ -82,28 +274,73 @@ private struct CPUCounters {
 // the Activity Monitor Memory number, which includes memory macOS has compressed or swapped out; processes
 // of other users that macOS will not report are left out.
 public enum TopProcesses {
-    public static func read() -> (cpu: (name: String, percent: Double)?, memory: (name: String, bytes: UInt64)?) {
+    private struct Snapshot {
+        var cpu: (name: String, percent: Double)?
+        var memory: (name: String, bytes: UInt64)?
+        var cpuAt: TimeInterval = -.infinity
+        var memoryAt: TimeInterval = -.infinity
+    }
+
+    private static let queue = DispatchQueue(label: "Dockside.top-processes")
+    private static var snapshot = Snapshot()
+
+    static func topCPU() -> (name: String, percent: Double)? {
+        queue.sync {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - snapshot.cpuAt >= 2 {
+                snapshot.cpu = readCPU()
+                snapshot.cpuAt = now
+            }
+            return snapshot.cpu
+        }
+    }
+
+    static func topMemory() -> (name: String, bytes: UInt64)? {
+        queue.sync {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - snapshot.memoryAt >= 2 {
+                snapshot.memory = readMemory()
+                snapshot.memoryAt = now
+            }
+            return snapshot.memory
+        }
+    }
+
+    private static func readCPU() -> (name: String, percent: Double)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-Aeo", "pid=,pcpu=,comm="]
+        process.arguments = ["-Aeo", "pcpu=,comm="]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return (nil, nil) }
+        guard (try? process.run()) != nil else { return nil }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         var cpu: [String: Double] = [:]
-        var memory: [String: UInt64] = [:]
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            let fields = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
-            guard fields.count == 3, let pid = Int32(fields[0]), let percent = Double(fields[1]) else { continue }
-            let name = appName(String(fields[2]))
+            let fields = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard fields.count == 2, let percent = Double(fields[0]), percent.isFinite else { continue }
+            let name = appName(String(fields[1]))
             cpu[name, default: 0] += percent
-            if let bytes = footprint(pid) { memory[name, default: 0] += bytes }
         }
-        let topCPU = cpu.max { $0.value < $1.value }.map { (name: $0.key, percent: $0.value) }
-        let topMemory = memory.max { $0.value < $1.value }.map { (name: $0.key, bytes: $0.value) }
-        return (topCPU, topMemory)
+        return cpu.max { $0.value < $1.value }.map { (name: $0.key, percent: $0.value) }
+    }
+
+    private static func readMemory() -> (name: String, bytes: UInt64)? {
+        let count = Int(proc_listallpids(nil, 0))
+        guard count > 0 else { return nil }
+        var pids = [pid_t](repeating: 0, count: count + 64)
+        let filled = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard filled > 0 else { return nil }
+        var path = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        var memory: [String: UInt64] = [:]
+        for pid in pids.prefix(Int(filled)) where pid > 0 {
+            let length = path.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+            guard length > 0, let bytes = footprint(pid) else { continue }
+            let name = appName(String(decoding: path.prefix(Int(length)), as: UTF8.self))
+            memory[name, default: 0] += bytes
+        }
+        return memory.max { $0.value < $1.value }.map { (name: $0.key, bytes: $0.value) }
     }
 
     // The app a process belongs to: the outermost ".app" in its path, else the executable's own name.
@@ -126,64 +363,86 @@ public enum TopProcesses {
 // All sampler state is confined to the poller's serial sampling queue.
 private final class SystemStatsSampler: @unchecked Sendable {
     private var previousCPU: CPUCounters?
-    private var previousGPU: (busy: UInt64, at: UInt64)?
-    private var lastGPUPercent: Double?
-    private var previousGPUApps: [String: UInt64] = [:]
+    private var previousGPUAt: TimeInterval?
+    private var previousClientGPU: [UInt64: UInt64] = [:]
+    private var hasGPUClientCounters = false
+    private var previousVM: VMSample?
     private var topGPUApp: (name: String, percent: Double)?
-    // Share of each new reading blended in per sample: about a 6 second blend at the 2 s sample rate.
-    private static let smoothing = 0.3
-    private var smoothedCPU: Double?
-    private var smoothedGPU: Double?
-    private var smoothedMemory: Double?
-    private var smoothedTemperature: Double?
+    private var smoothedCPU = SmoothedMetric()
+    private var smoothedGPU = SmoothedMetric()
+    private var smoothedTemperature = SmoothedMetric()
+    private var sensorCount: Int?
     private let temperatures = SMCTemperatureReader()
-    private var hostPort: mach_port_t = 0
+    private let hostPort = mach_host_self()
+    private lazy var pageSize: UInt64 = {
+        var size: vm_size_t = 0
+        return host_page_size(hostPort, &size) == KERN_SUCCESS ? UInt64(size) : 0
+    }()
+    private let physicalMemory = ProcessInfo.processInfo.physicalMemory
+    private let clockStart = ContinuousClock.now
+    var pressure = MemoryPressureLevel.read()
 
-    deinit {
-        if hostPort != 0 { mach_port_deallocate(mach_task_self_, hostPort) }
-    }
+    deinit { mach_port_deallocate(mach_task_self_, hostPort) }
 
     func sample() -> SystemStatsReading {
-        if hostPort == 0 { hostPort = mach_host_self() }
-        let counters = readCPUCounters()
+        let time = clockStart.duration(to: .now).components
+        let now = Double(time.seconds) + Double(time.attoseconds) / 1e18
+        let counters = readCPUCounters(at: now)
         let cpuPercent = counters.flatMap { current -> Double? in
-            defer { previousCPU = current }
-            guard let previousCPU,
+            guard let previousCPU, now > previousCPU.at, now - previousCPU.at <= 30,
                   previousCPU.states.count == current.states.count else { return nil }
 
             var totalDelta: UInt64 = 0
             var idleDelta: UInt64 = 0
             let stateCount = Int(CPU_STATE_MAX)
             for index in current.states.indices {
-                let delta = UInt64(current.states[index] &- previousCPU.states[index])
+                let before = previousCPU.states[index]
+                guard current.states[index] >= before else { return nil }
+                let delta = UInt64(current.states[index] - before)
                 totalDelta += delta
                 if index % stateCount == Int(CPU_STATE_IDLE) { idleDelta += delta }
             }
             guard totalDelta > 0 else { return nil }
-            let busyDelta = totalDelta - min(totalDelta, idleDelta)
-            return 100 * Double(busyDelta) / Double(totalDelta)
+            return 100 * Double(totalDelta - min(totalDelta, idleDelta)) / Double(totalDelta)
         }
-        if counters == nil { previousCPU = nil }
+        previousCPU = counters
 
-        let gpuPercent = smooth(readGPUPercent(), &smoothedGPU)
+        let gpuPercent = smoothedGPU.update(readGPUPercent(now: now), at: now)
+        let vm = readVM(at: now)
+        let rates = vm?.rates(since: previousVM, pageSize: pageSize)
+        previousVM = vm
+        let used = vm.map { $0.usedBytes(pageSize: pageSize, physicalMemory: physicalMemory) }
+        let swap = readSwap()
+        let temperature = temperatures.readAverageCPU(at: now)
+        if let temperature { sensorCount = temperature.count }
+        let smoothed = smoothedTemperature.update(temperature?.value, at: now)
+        if smoothed == nil { sensorCount = nil }
+        let livePressure = MemoryPressureLevel.read()
+
         return SystemStatsReading(
-            cpuPercent: smooth(cpuPercent, &smoothedCPU),
+            cpuPercent: smoothedCPU.update(cpuPercent, at: now),
             gpuPercent: gpuPercent,
-            memoryPercent: smooth(readMemoryPercent(), &smoothedMemory),
-            temperatureCelsius: smooth(temperatures.readAverageCPU(), &smoothedTemperature),
+            memoryPercent: used.flatMap { physicalMemory > 0 ? 100 * Double($0) / Double(physicalMemory) : nil },
+            temperatureCelsius: smoothed,
             topGPUApp: topGPUApp,
-            swapUsedBytes: readSwapUsedBytes(),
-            sampledAt: Date()
+            swapUsedBytes: swap?.xsu_used,
+            physicalMemoryBytes: physicalMemory,
+            memoryUsedBytes: used,
+            compressedBytes: vm.map { UInt64($0.stats.compressor_page_count) * pageSize },
+            swapTotalBytes: swap?.xsu_total,
+            swapWriteBytesPerSec: rates?.written,
+            swapReadBytesPerSec: rates?.read,
+            swapWrittenSinceBootBytes: vm.flatMap {
+                let result = $0.stats.swapouts.multipliedReportingOverflow(by: pageSize)
+                return result.overflow ? nil : result.partialValue
+            },
+            decompressionBytesPerSec: rates?.decompressed,
+            memoryPressureLevel: livePressure == .unknown ? pressure : livePressure,
+            temperatureSensorCount: sensorCount
         )
     }
 
-    // A missing reading keeps the last blended value; the first reading is taken as-is.
-    private func smooth(_ raw: Double?, _ previous: inout Double?) -> Double? {
-        if let raw, raw.isFinite { previous = previous.map { $0 + Self.smoothing * (raw - $0) } ?? raw }
-        return previous
-    }
-
-    private func readCPUCounters() -> CPUCounters? {
+    private func readCPUCounters(at now: TimeInterval) -> CPUCounters? {
         var processorCount: natural_t = 0
         var info: processor_info_array_t?
         var infoCount: mach_msg_type_number_t = 0
@@ -207,86 +466,112 @@ private final class SystemStatsSampler: @unchecked Sendable {
         }
 
         let states = (0..<Int(infoCount)).map { UInt32(bitPattern: info[$0]) }
-        return CPUCounters(states: states)
+        return CPUCounters(states: states, at: now)
     }
 
-    // Total GPU time every app has used so far, in nanoseconds, from the accelerator's per-app counters,
-    // and the same total per app name (the name in each client's "pid N, name" creator).
-    private func readGPUBusyNanoseconds() -> (total: UInt64, apps: [String: UInt64])? {
+    private struct GPUClient {
+        let busy: UInt64
+        let app: String?
+    }
+
+    // AGX reports lifetime nanoseconds per client. Take deltas before grouping by app,
+    // so opening or closing a client doesn't change another client's utilization.
+    private func readGPUClients() -> [UInt64: GPUClient]? {
         var accelerators: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &accelerators) == KERN_SUCCESS else { return nil }
         defer { IOObjectRelease(accelerators) }
-        var total: UInt64 = 0
-        var perApp: [String: UInt64] = [:]
-        var found = false
+        var clients: [UInt64: GPUClient] = [:]
+        var scanned = false
         var accelerator = IOIteratorNext(accelerators)
         while accelerator != 0 {
             defer { IOObjectRelease(accelerator); accelerator = IOIteratorNext(accelerators) }
             var children: io_iterator_t = 0
             guard IORegistryEntryCreateIterator(accelerator, kIOServicePlane, IOOptionBits(kIORegistryIterateRecursively), &children) == KERN_SUCCESS else { continue }
             defer { IOObjectRelease(children) }
+            scanned = true
             var child = IOIteratorNext(children)
             while child != 0 {
                 defer { IOObjectRelease(child); child = IOIteratorNext(children) }
                 let property = IORegistryEntryCreateCFProperty(child, "AppUsage" as CFString, kCFAllocatorDefault, 0)
                 guard let apps = property?.takeRetainedValue() as? [[String: Any]] else { continue }
-                found = true
-                var clientTotal: UInt64 = 0
-                for app in apps { clientTotal &+= (app["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0 }
-                total &+= clientTotal
+                var id: UInt64 = 0
+                guard IORegistryEntryGetRegistryEntryID(child, &id) == KERN_SUCCESS else { continue }
+                hasGPUClientCounters = true
+                let busy = apps.reduce(UInt64(0)) { $0 + (($1["accumulatedGPUTime"] as? NSNumber)?.uint64Value ?? 0) }
                 let creator = IORegistryEntryCreateCFProperty(child, "IOUserClientCreator" as CFString, kCFAllocatorDefault, 0)?
                     .takeRetainedValue() as? String
-                if let name = creator?.split(separator: ",", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces),
-                   !name.isEmpty {
-                    perApp[name, default: 0] &+= clientTotal
-                }
+                let app = creator?.split(separator: ",", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces)
+                clients[id] = GPUClient(busy: busy, app: app)
             }
         }
-        return found ? (total, perApp) : nil
+        return scanned && hasGPUClientCounters ? clients : nil
     }
 
-    // ponytail: an app exiting drops its counter; that sample repeats the last percent instead of blanking.
-    private func readGPUPercent() -> Double? {
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard let busy = readGPUBusyNanoseconds() else { previousGPU = nil; previousGPUApps = [:]; topGPUApp = nil; return nil }
-        defer { previousGPU = (busy.total, now); previousGPUApps = busy.apps }
-        guard let previousGPU, now > previousGPU.at else { return nil }
-        let elapsed = Double(now - previousGPU.at)
-        // An app seen for the first time has no earlier count to compare, so it waits a sample.
-        var top: (name: String, used: UInt64)?
-        for (name, used) in busy.apps {
-            guard let before = previousGPUApps[name], used > before, used - before > (top?.used ?? 0) else { continue }
-            top = (name, used - before)
+    private func readGPUPercent(now: TimeInterval) -> Double? {
+        topGPUApp = nil
+        guard let clients = readGPUClients() else {
+            previousGPUAt = nil
+            previousClientGPU = [:]
+            return nil
         }
-        topGPUApp = top.map { (name: $0.name, percent: min(100, 100 * Double($0.used) / elapsed)) }
-        guard busy.total >= previousGPU.busy else { return lastGPUPercent }
-        lastGPUPercent = 100 * Double(busy.total - previousGPU.busy) / elapsed
-        return lastGPUPercent
+        defer { previousGPUAt = now; previousClientGPU = clients.mapValues(\.busy) }
+        guard let previousGPUAt, now > previousGPUAt, now - previousGPUAt <= 30 else { return nil }
+        let scale = 100 / ((now - previousGPUAt) * 1_000_000_000)
+        let deltas = GPUCounterDelta.deltas(current: clients.mapValues(\.busy), previous: previousClientGPU)
+        var byApp: [String: Double] = [:]
+        for (id, delta) in deltas where delta > 0 {
+            if let app = clients[id]?.app, !app.isEmpty { byApp[app, default: 0] += Double(delta) }
+        }
+        topGPUApp = byApp.max { $0.value < $1.value }.map { ($0.key, min(100, $0.value * scale)) }
+        return min(100, deltas.values.reduce(0.0) { $0 + Double($1) } * scale)
     }
 
-    private func readSwapUsedBytes() -> UInt64? {
+    private func readSwap() -> xsw_usage? {
         var usage = xsw_usage()
         var size = MemoryLayout<xsw_usage>.size
-        guard sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 else { return nil }
-        return usage.xsu_used
+        guard sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0,
+              size == MemoryLayout<xsw_usage>.size else { return nil }
+        return usage
     }
 
-    private func readMemoryPercent() -> Double? {
+    private func readVM(at now: TimeInterval) -> VMSample? {
+        guard pageSize > 0 else { return nil }
         var stats = vm_statistics64_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+        let capacity = MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
         let result = withUnsafeMutablePointer(to: &stats) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
                 host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
             }
         }
-        let totalBytes = ProcessInfo.processInfo.physicalMemory
-        guard result == KERN_SUCCESS, totalBytes > 0 else { return nil }
+        // REV1 supplies the compressor, swap and external-page fields used here.
+        let revision1Count = MemoryLayout<vm_statistics64_data_t>.offset(of: \.swapped_count)!
+            / MemoryLayout<integer_t>.size
+        guard result == KERN_SUCCESS, Int(count) >= revision1Count else { return nil }
+        return VMSample(stats: stats, at: now)
+    }
+}
 
-        let usedPages = Double(stats.active_count) + Double(stats.inactive_count) + Double(stats.speculative_count)
-            + Double(stats.wire_count) + Double(stats.compressor_page_count)
-            - Double(stats.purgeable_count) - Double(stats.external_page_count)
-        let usedBytes = max(0, usedPages * Double(vm_page_size))
-        return 100 * usedBytes / Double(totalBytes)
+enum GPUCounterDelta {
+    static func deltas(current: [UInt64: UInt64], previous: [UInt64: UInt64]) -> [UInt64: UInt64] {
+        current.reduce(into: [:]) { result, client in
+            guard let before = previous[client.key], client.value >= before else { return }
+            result[client.key] = client.value - before
+        }
+    }
+}
+
+struct SmoothedMetric {
+    private var value: Double?
+    private var lastValidAt: TimeInterval?
+
+    mutating func update(_ raw: Double?, at now: TimeInterval) -> Double? {
+        if let lastValidAt, now - lastValidAt > 10 { value = nil }
+        if let raw, raw.isFinite {
+            value = value.map { $0 + 0.3 * (raw - $0) } ?? raw
+            lastValidAt = now
+        }
+        return value
     }
 }
 
@@ -294,8 +579,10 @@ enum SystemStatsTemperature {
     // Highest sensor value the reader keeps; also the full scale of the temperature bar.
     static let fullScale: Double = 120
 
+    static func isValid(_ value: Double) -> Bool { value.isFinite && value > 0 && value < fullScale }
+
     static func average(_ values: [Double]) -> Double? {
-        let usable = values.filter { $0.isFinite && $0 > 0 && $0 < fullScale }
+        let usable = values.filter(isValid)
         guard !usable.isEmpty else { return nil }
         return usable.reduce(0, +) / Double(usable.count)
     }
@@ -314,7 +601,7 @@ enum SystemStatsTemperature {
         default:
             return nil
         }
-        guard value.isFinite, value > 0, value < fullScale else { return nil }
+        guard isValid(value) else { return nil }
         return value
     }
 }
@@ -349,17 +636,28 @@ private final class SMCTemperatureReader {
     // These are the CPU average sensor keys enabled for this M5 Mac in Stats.
     private let cpuKeys = ["Tp00", "Tp04", "Tp0C", "Tp0G", "Tp0O", "Tp0R", "Tp0X", "Tp0a", "Tp0p", "Tp0u", "Tp0y"]
     private var connection: io_connect_t = 0
+    private var keyInfo: [String: (size: UInt32, type: String)] = [:]
+    private var unavailableKeys: Set<String> = []
+    private var retryAt: TimeInterval = 0
 
     deinit { close() }
 
-    func readAverageCPU() -> Double? {
-        guard openIfNeeded() else { return nil }
+    func readAverageCPU(at now: TimeInterval) -> (value: Double, count: Int)? {
+        guard now >= retryAt else { return nil }
+        guard openIfNeeded() else {
+            retryAt = now + 60
+            return nil
+        }
         let readings = cpuKeys.compactMap { key -> Double? in
             guard let value = read(key), let decoded = SystemStatsTemperature.decode(type: value.type, bytes: value.bytes) else { return nil }
             return decoded
         }
-        if readings.isEmpty { close() }
-        return SystemStatsTemperature.average(readings)
+        guard let average = SystemStatsTemperature.average(readings) else {
+            close()
+            retryAt = now + 60
+            return nil
+        }
+        return (average, readings.count)
     }
 
     private func openIfNeeded() -> Bool {
@@ -374,24 +672,26 @@ private final class SMCTemperatureReader {
     }
 
     private func read(_ key: String) -> (type: String, bytes: [UInt8])? {
-        let keyBytes = Array(key.utf8)
-        guard keyBytes.count == 4 else { return nil }
+        guard !unavailableKeys.contains(key) else { return nil }
         var input = KeyData()
         var output = KeyData()
-        input.key = keyBytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        input.data8 = Command.readKeyInfo.rawValue
-        guard call(.kernelIndex, input: &input, output: &output) else { return nil }
-        let size = Int(output.keyInfo.dataSize)
-        guard (1...32).contains(size) else { return nil }
-        let dataType = output.keyInfo.dataType
-
-        input.keyInfo.dataSize = output.keyInfo.dataSize
+        input.key = key.utf8.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        if keyInfo[key] == nil {
+            input.data8 = Command.readKeyInfo.rawValue
+            guard call(.kernelIndex, input: &input, output: &output),
+                  (1...32).contains(output.keyInfo.dataSize) else {
+                unavailableKeys.insert(key)
+                return nil
+            }
+            let type = [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: output.keyInfo.dataType >> $0) }
+            keyInfo[key] = (output.keyInfo.dataSize, String(decoding: type, as: UTF8.self))
+        }
+        guard let info = keyInfo[key] else { return nil }
+        input.keyInfo.dataSize = info.size
         input.data8 = Command.readBytes.rawValue
         guard call(.kernelIndex, input: &input, output: &output) else { return nil }
-        let type = [24, 16, 8, 0].map { UInt8(truncatingIfNeeded: dataType >> $0) }
-        let typeString = String(bytes: type, encoding: .ascii) ?? ""
-        let bytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(size)) }
-        return (typeString, bytes)
+        let bytes = withUnsafeBytes(of: output.bytes) { Array($0.prefix(Int(info.size))) }
+        return (info.type, bytes)
     }
 
     private func call(_ command: Command, input: inout KeyData, output: inout KeyData) -> Bool {
@@ -411,5 +711,7 @@ private final class SMCTemperatureReader {
         guard connection != 0 else { return }
         IOServiceClose(connection)
         connection = 0
+        keyInfo.removeAll()
+        unavailableKeys.removeAll()
     }
 }

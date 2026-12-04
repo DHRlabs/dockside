@@ -24,7 +24,10 @@ if [ -f docs/logo.png ]; then
         sips -z "$size" "$size" docs/logo.png --out "$ICON_TMP/AppIcon.iconset/icon_${size}x${size}.png" >/dev/null
         sips -z "$((size * 2))" "$((size * 2))" docs/logo.png --out "$ICON_TMP/AppIcon.iconset/icon_${size}x${size}@2x.png" >/dev/null
     done
-    iconutil -c icns "$ICON_TMP/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+    if ! iconutil -c icns "$ICON_TMP/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null; then
+        echo "Using the source-size app icon…"
+        sips -s format icns docs/logo.png --out "$APP/Contents/Resources/AppIcon.icns" >/dev/null
+    fi
     rm -rf "$ICON_TMP"
     ICON_KEY="<key>CFBundleIconFile</key>            <string>AppIcon</string>"
 fi

@@ -1,9 +1,12 @@
+import Darwin
 import Foundation
+import os
 
-struct UsageReading {
-    enum Provider {
+struct UsageReading: Equatable {
+    enum Provider: Equatable {
         case claude
         case codex
+        case gemini
         /// Any other feed account; `colorHex` is the optional "#RRGGBB" the feed gave it.
         case feed(colorHex: String?)
     }
@@ -28,13 +31,20 @@ struct UsageReading {
         self.label = label
         self.provider = provider
         self.duration = duration
-        self.used = used
+        self.used = used.flatMap { (0...100).contains($0) ? $0 : nil }
         self.resetsAt = resetsAt
         self.observedAt = observedAt
         self.stateIsOK = stateIsOK
         self.hoverOnly = hoverOnly
         self.account = account
         self.isWeekly = isWeekly
+    }
+
+    /// An identified account with no duration has an empty placeholder.
+    var isFiveHour: Bool {
+        guard !isWeekly else { return false }
+        if let duration { return duration == 5 * 3600 }
+        return account == nil && label.hasSuffix(" 5h")
     }
 
     func isCurrent(at now: Date = Date()) -> Bool {
@@ -71,6 +81,17 @@ struct UsageReading {
         return "\(remainder)m"
     }
 
+    /// The reset countdown in its largest unit only: "3d", "2h", "47m".
+    func compactReset(at now: Date = Date()) -> String? {
+        guard isCurrent(at: now), let resetsAt else { return nil }
+        let remaining = resetsAt.timeIntervalSince(now)
+        guard remaining > 0 else { return nil }
+        let minutes = max(1, Int(remaining / 60))
+        if minutes >= 24 * 60 { return "\(minutes / (24 * 60))d" }
+        if minutes >= 60 { return "\(minutes / 60)h" }
+        return "\(minutes)m"
+    }
+
     func verdictLine(at now: Date = Date()) -> String? {
         guard isCurrent(at: now), let used, let pace = pace(at: now) else { return nil }
         let delta = Int(abs((used - pace * 100).rounded()))
@@ -79,9 +100,10 @@ struct UsageReading {
         return "\(delta)% \(direction) pace"
     }
 
-    static func empty(_ label: String, provider: Provider, duration: TimeInterval? = nil) -> UsageReading {
+    static func empty(_ label: String, provider: Provider, duration: TimeInterval? = nil,
+                      account: String? = nil) -> UsageReading {
         UsageReading(label: label, provider: provider, duration: duration, used: nil,
-                     resetsAt: nil, observedAt: nil, stateIsOK: false)
+                     resetsAt: nil, observedAt: nil, stateIsOK: false, account: account)
     }
 }
 
@@ -90,13 +112,17 @@ final class UsagePoller {
     private let onReadings: ([UsageReading]) -> Void
     private var claudeTimer: Timer?
     private var feedTimer: Timer?
+    private var antigravityTimer: Timer?
     private var claudeTask: Task<Void, Never>?
     private var feedTask: Task<Void, Never>?
+    private var antigravityTask: Task<Void, Never>?
     private var claudeReadings: [UsageReading]
     private var feedReadings: [UsageReading] = []
+    private var antigravityReadings: [UsageReading] = []
+    private var lastPublished: [UsageReading]?
 
     private static let emptyClaude = [
-        UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400)
+        UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400, account: UsageClient.claudeAccount)
     ]
 
     init(onReadings: @escaping ([UsageReading]) -> Void) {
@@ -108,12 +134,29 @@ final class UsagePoller {
         publish()
         fetchClaude()
         fetchFeed()
+        fetchAntigravity()
+    }
+
+    func stop() {
+        claudeTimer?.invalidate()
+        feedTimer?.invalidate()
+        antigravityTimer?.invalidate()
+        claudeTimer = nil
+        feedTimer = nil
+        antigravityTimer = nil
+        claudeTask?.cancel()
+        feedTask?.cancel()
+        antigravityTask?.cancel()
+        claudeTask = nil
+        feedTask = nil
+        antigravityTask = nil
     }
 
     private func fetchClaude() {
         guard claudeTask == nil else { return }
         claudeTask = Task {
             let result = await UsageClient.fetchClaude()
+            guard !Task.isCancelled else { return }
             claudeTask = nil
             switch result {
             case .readings(let readings):
@@ -135,9 +178,11 @@ final class UsagePoller {
         feedTask = Task {
             if let url = UsageClient.feedURL {
                 let names = UsageClient.feedAccountNames
-                if let accounts = await UsageClient.fetchFeed(from: url) {
+                let accounts = await UsageClient.fetchFeed(from: url)
+                guard !Task.isCancelled else { return }
+                if let accounts {
                     feedReadings = UsageClient.feedReadings(from: accounts, names: names)
-                } else {
+                } else if feedReadings.isEmpty {
                     feedReadings = UsageClient.feedReadings(from: [], names: names)
                 }
             } else {
@@ -152,61 +197,117 @@ final class UsagePoller {
         }
     }
 
+    private func fetchAntigravity() {
+        guard antigravityTask == nil else { return }
+        antigravityTask = Task {
+            let result = await UsageClient.fetchAntigravity()
+            guard !Task.isCancelled else { return }
+            antigravityTask = nil
+            if case .readings(let readings) = result {
+                antigravityReadings = readings
+            }
+            antigravityTimer?.invalidate()
+            antigravityTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.fetchAntigravity() }
+            }
+            publish()
+        }
+    }
+
     private func publish() {
-        onReadings(claudeReadings + feedReadings)
+        if !antigravityReadings.isEmpty && UsageClient.feedCoversAntigravity {
+            antigravityReadings = []
+        }
+        let readings = claudeReadings + feedReadings + antigravityReadings
+        guard lastPublished != readings else { return }
+        lastPublished = readings
+        onReadings(readings)
     }
 }
 
 private enum UsageClient {
-    enum ClaudeResult {
+    enum ReadResult {
         case readings([UsageReading])
         case unavailable
     }
 
     /// Optional Codex feed, set with `defaults write com.dhrlabs.dockside UsageFeedURL <url>`.
     static var feedURL: URL? {
-        guard let text = UserDefaults.standard.string(forKey: "UsageFeedURL"),
-              let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+        validatedFeedURL(UserDefaults.standard.string(forKey: "UsageFeedURL"))
+    }
+
+    static func validatedFeedURL(_ text: String?) -> URL? {
+        guard let text, let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              url.host?.isEmpty == false else { return nil }
+              url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
         return url
+    }
+
+    private static let feedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 10
+        return URLSession(configuration: config, delegate: FeedTransport(), delegateQueue: nil)
+    }()
+
+    private final class FeedTransport: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(UsageClient.validatedFeedURL(request.url?.absoluteString) == nil ? nil : request)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            let serverTrust = challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
+            completionHandler(serverTrust ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+        }
     }
 
     /// Account key of the main Claude readings; feed accounts are keyed "feed:<name>".
     static let claudeAccount = "claude"
 
-    static func fetchClaude() async -> ClaudeResult {
+    static func fetchClaude() async -> ReadResult {
         let scan = await Task.detached(priority: .utility) {
             ClaudeDesktopUsageCache().read()
         }.value
         guard let cached = scan.reading else { return .unavailable }
+        return .readings(claudeReadings(from: cached.response, observedAt: cached.savedAt))
+    }
+
+    fileprivate static func claudeReadings(from response: ClaudeResponse, observedAt: Date) -> [UsageReading] {
         // Accounts without a five-hour limit (Max) send no five_hour window; show no 5h meter for them.
         var readings: [UsageReading] = []
-        if let fiveHour = cached.response.fiveHour {
+        if let fiveHour = response.fiveHour {
             readings.append(claudeReading(fiveHour, label: "Claude 5h",
-                                          duration: 5 * 3600, observedAt: cached.savedAt))
+                                          duration: 5 * 3600, observedAt: observedAt))
         }
-        readings.append(claudeReading(cached.response.sevenDay, label: "Claude",
-                                      duration: 7 * 86400, observedAt: cached.savedAt, isWeekly: true))
-        if let fable = fableReading(from: cached.response.limits, observedAt: cached.savedAt) {
+        readings.append(claudeReading(response.sevenDay, label: "Claude",
+                                      duration: 7 * 86400, observedAt: observedAt, isWeekly: true))
+        if let fable = fableReading(from: response.limits, observedAt: observedAt) {
             readings.append(fable)
         }
-        return .readings(readings)
+        return readings
     }
 
     /// The weekly limit scoped to Fable, when the payload carries one with a number and a date.
     static func fableReading(from limits: [ClaudeLimit]?, observedAt: Date) -> UsageReading? {
         guard let limit = (limits ?? []).first(where: {
             $0.kind == "weekly_scoped" && $0.scope?.model?.displayName == "Fable"
-        }), let percent = limit.percent, percent.isFinite,
-              let resetsAt = parseDate(limit.resetsAt) else { return nil }
+        }), let percent = limit.percent, (0...100).contains(percent),
+              let resetsAt = UsageDate.parse(limit.resetsAt) else { return nil }
         return UsageReading(label: "Claude Fable", provider: .claude, duration: 7 * 86400,
                             used: percent, resetsAt: resetsAt, observedAt: observedAt,
                             stateIsOK: true, hoverOnly: true, account: claudeAccount)
     }
 
     static func fetchFeed(from url: URL) async -> [FeedAccount]? {
-        guard let (data, response) = try? await URLSession.shared.data(from: url),
+        guard let (data, response) = try? await feedSession.data(from: url),
               (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
               let feed = try? JSONDecoder().decode(UsageFeed.self, from: data)
         else { return nil }
@@ -219,9 +320,13 @@ private enum UsageClient {
     }
 
     static func accountNames(from text: String?) -> [String] {
-        let names = (text ?? "").split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        var names: [String] = []
+        for entry in (text ?? "").split(separator: ",") {
+            let name = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty, !names.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                names.append(name)
+            }
+        }
         return names.isEmpty ? ["Codex"] : names
     }
 
@@ -229,13 +334,140 @@ private enum UsageClient {
         names.flatMap { readings(from: accounts, name: $0) }
     }
 
-    private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {
-        let provider: UsageReading.Provider = name == "Codex"
-            ? .codex : .feed(colorHex: accounts.first(where: { $0.name == name })?.color)
-        guard let account = accounts.first(where: { $0.name == name }) else {
-            return [UsageReading.empty(name, provider: provider)]
+    static var feedCoversAntigravity: Bool {
+        feedCoversAntigravity(url: feedURL, names: feedAccountNames)
+    }
+
+    static func feedCoversAntigravity(url: URL?, names: [String]) -> Bool {
+        url != nil && names.contains { ["gemini", "antigravity"].contains($0.lowercased()) }
+    }
+
+    static func fetchAntigravity() async -> ReadResult {
+        guard !feedCoversAntigravity, !Task.isCancelled else { return .unavailable }
+        let run = OSAllocatedUnfairLock(initialState: AntigravityRun())
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .utility) { () -> ReadResult in
+                guard !run.withLock({ $0.cancelled }), let path = antigravityPath(),
+                      let output = await antigravityOutput(at: path, run: run) else { return .unavailable }
+                return parseAntigravity(output, now: Date())
+            }.value
+        } onCancel: {
+            // stop() can run during app termination, before the worker resumes.
+            run.withLock { state in
+                state.cancelled = true
+                state.terminate()
+            }
         }
-        let observedAt = parseDate(account.at)
+    }
+
+    private struct AntigravityRun {
+        var process: Process?
+        var cancelled = false
+
+        mutating func terminate() {
+            if let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            process = nil
+        }
+    }
+
+    private static func antigravityPath() -> String? {
+        let files = FileManager.default
+        return [files.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path,
+                "/opt/homebrew/bin/agy", "/usr/local/bin/agy"].first { path in
+            guard files.isExecutableFile(atPath: path) else { return false }
+            let target = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            return (try? target.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+        }
+    }
+
+    private static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<AntigravityRun>) async -> Data? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = ["usage", "--json"]
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        let descriptor = pipe.fileHandleForReading.fileDescriptor
+        // A stalled writer must leave the task free to check its deadline and cancellation.
+        guard fcntl(descriptor, F_SETFL, O_NONBLOCK) != -1 else { return nil }
+
+        let deadline = ContinuousClock.now + .seconds(15)
+        let launched = run.withLock { state in
+            guard !state.cancelled, (try? process.run()) != nil else { return false }
+            state.process = process
+            return true
+        }
+        guard launched else { return nil }
+        defer {
+            run.withLock { $0.terminate() }
+            process.waitUntilExit()
+        }
+
+        var output = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        var stdoutOpen = true
+        while !run.withLock({ $0.cancelled }) && ContinuousClock.now < deadline {
+            if stdoutOpen {
+                let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
+                if count > 0 {
+                    guard output.count + count <= 256 * 1024 else { return nil }
+                    output.append(contentsOf: buffer.prefix(count))
+                    continue
+                }
+                if count == 0 {
+                    stdoutOpen = false
+                } else if errno != EAGAIN && errno != EINTR {
+                    return nil
+                }
+            }
+            if !stdoutOpen && !process.isRunning {
+                return process.terminationStatus == 0 ? output : nil
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return nil
+    }
+
+    static func parseAntigravity(_ output: Data, now: Date) -> ReadResult {
+        guard let usage = try? JSONDecoder().decode(AntigravityUsage.self, from: output),
+              usage.status == "SUCCESS" else { return .unavailable }
+        let buckets = usage.command.data.groups.compactMap(\.value).flatMap { group in
+            let isGemini = group.name?.lowercased().contains("gemini") == true
+            return group.buckets.compactMap(\.value).filter { bucket in
+                isGemini || bucket.id?.lowercased().contains("gemini") == true
+            }
+        }
+        let windows: [(name: String, label: String, duration: TimeInterval, isWeekly: Bool)] = [
+            ("5h", "Gemini 5h", 5 * 3600, false),
+            ("weekly", "Gemini", 7 * 86400, true)
+        ]
+        let readings = windows.compactMap { window in
+            buckets.lazy.filter { $0.window == window.name }.compactMap { bucket -> UsageReading? in
+                let remaining = bucket.remainingFraction
+                guard remaining.isFinite, (0...1).contains(remaining),
+                      let resetsAt = UsageDate.parse(bucket.resetTime) else { return nil }
+                return UsageReading(label: window.label, provider: .gemini, duration: window.duration,
+                                    used: (1 - remaining) * 100, resetsAt: resetsAt, observedAt: now,
+                                    stateIsOK: true, account: "gemini", isWeekly: window.isWeekly)
+            }.first
+        }
+        return readings.isEmpty ? .unavailable : .readings(readings)
+    }
+
+    private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {
+        let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
+        let accountID = "feed:\(name)"
+        let provider: UsageReading.Provider
+        switch (account?.name ?? name).lowercased() {
+        case "codex": provider = .codex
+        case "gemini", "antigravity": provider = .gemini
+        default: provider = .feed(colorHex: account?.color)
+        }
+        guard let account else {
+            return [UsageReading.empty(name, provider: provider, account: accountID)]
+        }
+        let observedAt = UsageDate.parse(account.at)
         let windows = (account.windows ?? []).compactMap { window -> (FeedWindow, TimeInterval, Int)? in
             switch window.label {
             case "5 hours": return (window, 5 * 3600, 0)
@@ -254,16 +486,16 @@ private enum UsageClient {
             default: label = name
             }
             return UsageReading(label: label, provider: provider,
-                         duration: duration, used: window.used.map(Double.init),
-                         resetsAt: parseDate(window.resetsAt), observedAt: observedAt,
+                         duration: duration, used: window.used,
+                         resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
                          stateIsOK: account.state == "ok", hoverOnly: order == 2,
-                         account: "feed:\(name)", isWeekly: order == 1)
+                         account: accountID, isWeekly: order == 1)
         }
         // A Fable window never takes the place of a reading the account would show
         // without it: with no five-hour and no weekly window the account keeps its
         // one empty meter, and the Fable row follows it in the hover card only.
         guard rows.contains(where: { !$0.hoverOnly }) else {
-            return [UsageReading.empty(name, provider: provider)] + rows
+            return [UsageReading.empty(name, provider: provider, account: accountID)] + rows
         }
         return rows
     }
@@ -272,25 +504,73 @@ private enum UsageClient {
         _ window: ClaudeWindow?, label: String, duration: TimeInterval, observedAt: Date,
         isWeekly: Bool = false
     ) -> UsageReading {
-        guard let window else { return .empty(label, provider: .claude, duration: duration) }
+        guard let window else { return .empty(label, provider: .claude, duration: duration, account: claudeAccount) }
         return UsageReading(label: label, provider: .claude, duration: duration,
-                            used: window.utilization, resetsAt: parseDate(window.resetsAt),
+                            used: window.utilization, resetsAt: UsageDate.parse(window.resetsAt),
                             observedAt: observedAt, stateIsOK: true,
                             account: claudeAccount, isWeekly: isWeekly)
     }
 
-    private static func parseDate(_ value: String?) -> Date? {
+}
+
+enum UsageDate {
+    private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let plain = Date.ISO8601FormatStyle()
+
+    static func parse(_ value: String?) -> Date? {
         guard let value else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return fractional.date(from: value) ?? plain.date(from: value)
+        return (try? fractional.parse(value)) ?? (try? plain.parse(value))
+    }
+}
+
+private struct AntigravityUsage: Decodable {
+    let status: String
+    let command: Command
+
+    struct Command: Decodable {
+        let data: Payload
+    }
+
+    struct Payload: Decodable {
+        let groups: [UsageElement<Group>]
+    }
+
+    struct Group: Decodable {
+        let name: String?
+        let buckets: [UsageElement<Bucket>]
+    }
+
+    struct Bucket: Decodable {
+        let id: String?
+        let window: String
+        let remainingFraction: Double
+        let resetTime: String
+
+        private enum CodingKeys: String, CodingKey {
+            case id, window
+            case remainingFraction = "remaining_fraction"
+            case resetTime = "reset_time"
+        }
     }
 }
 
 private struct UsageFeed: Decodable {
     let accounts: [FeedAccount]?
+    private enum CodingKeys: String, CodingKey { case accounts }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        accounts = try container.decodeIfPresent([UsageElement<FeedAccount>].self, forKey: .accounts)?
+            .compactMap(\.value)
+    }
+}
+
+private struct UsageElement<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: Decoder) {
+        value = try? Value(from: decoder)
+    }
 }
 
 struct FeedAccount: Decodable {
@@ -313,12 +593,13 @@ struct FeedAccount: Decodable {
         state = try container.decodeIfPresent(String.self, forKey: .state)
         at = try container.decodeIfPresent(String.self, forKey: .at)
         color = try? container.decodeIfPresent(String.self, forKey: .color)
-        windows = try container.decodeIfPresent([FeedWindow].self, forKey: .windows)
+        windows = (try? container.decodeIfPresent([UsageElement<FeedWindow>].self, forKey: .windows))?
+            .compactMap(\.value)
     }
 }
 
 struct FeedWindow: Decodable {
     let label: String?
-    let used: Int?
+    let used: Double?
     let resetsAt: String?
 }

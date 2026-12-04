@@ -9,7 +9,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dockTracker: DockTracker!
     private var usagePoller: UsagePoller!
     private var systemStatsPoller: SystemStatsPoller!
-    private(set) var selectedTheme: DocksideTheme = .glass
+    private(set) var selectedTheme: DocksideTheme = .material
+    private(set) var selectedTemperatureUnit: TemperatureUnit = .system
+    private var localeObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var screensAsleep = false
+    private var dockState: DockState = .unavailable
 
     private static let loginRegistrationAttemptedKey = "DocksideLoginRegistrationAttempted"
     private static let themePreferenceKey = "DocksideTheme"
@@ -17,48 +22,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         registerLoginItemOnFirstLaunch()
-        selectedTheme = DocksideTheme(rawValue: UserDefaults.standard.string(forKey: Self.themePreferenceKey) ?? "") ?? .glass
+        selectedTheme = DocksideTheme(rawValue: UserDefaults.standard.string(forKey: Self.themePreferenceKey) ?? "") ?? .material
+        selectedTemperatureUnit = TemperatureUnit(rawValue: UserDefaults.standard.string(forKey: TemperatureUnit.preferenceKey) ?? "") ?? .system
         panel = BubblePanel()
         stripPanel = DockStripPanel()
         panel.setTheme(selectedTheme)
         stripPanel.setTheme(selectedTheme)
+        stripPanel.setTemperatureUnit(selectedTemperatureUnit)
+        localeObserver = NotificationCenter.default.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.stripPanel.setTemperatureUnit(self.selectedTemperatureUnit)
+            }
+        }
         panel.onGlassAppearanceRefresh = { [weak stripPanel = self.stripPanel] in
             stripPanel?.refreshGlassAppearance()
         }
         stripPanel.onInvoke = { [weak self] key in self?.buttonHost.invoke(key) }
         buttonHost = DockButtonHost { [weak self] buttons in self?.stripPanel.update(buttons) }
+        stripPanel.onHostedButtonsChanged = { [weak self] keys in self?.buttonHost.setHostedButtons(keys) }
         usagePoller = UsagePoller { [weak self] readings in
             self?.panel.update(readings)
         }
         systemStatsPoller = SystemStatsPoller { [weak self] reading in
             self?.stripPanel.updateStats(reading)
         }
+        stripPanel.onStatsVisibilityChanged = { [weak self] visible in
+            if visible { self?.systemStatsPoller.start() } else { self?.systemStatsPoller.stop() }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for (name, asleep) in [(NSWorkspace.screensDidSleepNotification, true),
+                               (NSWorkspace.screensDidWakeNotification, false)] {
+            workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.screensAsleep = asleep
+                    self.applyDockState()
+                }
+            })
+        }
         dockTracker = DockTracker { [weak self] state in
             guard let self else { return }
-            switch state {
-            case .visible(let location):
-                self.buttonHost.setCanHostButtons(true)
-                self.stripPanel.place(at: location)
-                self.panel.place(leftOf: location.orientation == .bottom ? location.frame : nil)
-            case .hidden:
-                self.buttonHost.setCanHostButtons(true)
-                self.stripPanel.place(at: nil)
-                self.panel.place(leftOf: nil)
-            case .unavailable:
-                self.buttonHost.setCanHostButtons(false)
-                self.stripPanel.hideBecauseDockUnavailable()
-                self.panel.place(leftOf: nil)
-            }
+            self.dockState = state
+            self.applyDockState()
         }
         usagePoller.start()
-        systemStatsPoller.start()
         dockTracker.start()
         buttonHost.start()
     }
 
+    private func applyDockState() {
+        if screensAsleep {
+            stripPanel.hideDuringTrackingError()
+            panel.place(leftOf: nil)
+            return
+        }
+        switch dockState {
+        case .visible(let location):
+            stripPanel.place(at: location)
+            panel.place(leftOf: location)
+        case .hidden:
+            stripPanel.hideWhileDockHidden()
+            panel.place(leftOf: nil)
+        case .indeterminate:
+            stripPanel.hideDuringTrackingError()
+            panel.place(leftOf: nil)
+        case .unavailable:
+            stripPanel.hideBecauseDockUnavailable()
+            panel.place(leftOf: nil)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        dockTracker?.stop()
+        panel?.stop()
         buttonHost?.stop()
         systemStatsPoller?.stop()
+        usagePoller?.stop()
+        if let localeObserver { NotificationCenter.default.removeObserver(localeObserver) }
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+    }
+
+    @objc func selectTemperatureUnit(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let unit = TemperatureUnit(rawValue: rawValue) else { return }
+        selectedTemperatureUnit = unit
+        UserDefaults.standard.set(unit.rawValue, forKey: TemperatureUnit.preferenceKey)
+        stripPanel.setTemperatureUnit(unit)
     }
 
     @objc func selectTheme(_ sender: NSMenuItem) {

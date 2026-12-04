@@ -11,9 +11,12 @@ trap 'rm -rf "$STAGE"' EXIT
 
 bash Scripts/build.sh "$VERSION"
 
-cp -R build/Dockside.app "$STAGE/Dockside.app"
-ln -s /Applications "$STAGE/Applications"
-rm -f "$DMG"
-hdiutil create -volname "Dockside" -srcfolder "$STAGE" -format UDZO -ov "$DMG" >/dev/null
+mkdir "$STAGE/volume"
+cp -R build/Dockside.app "$STAGE/volume/Dockside.app"
+ln -s /Applications "$STAGE/volume/Applications"
+# Build the filesystem without attaching a writable image to the host.
+hdiutil makehybrid -quiet -hfs -hfs-volume-name Dockside -o "$STAGE/volume.dmg" "$STAGE/volume"
+hdiutil convert -quiet "$STAGE/volume.dmg" -format UDZO -o "$STAGE/Dockside.dmg"
+mv -f "$STAGE/Dockside.dmg" "$DMG"
 
 echo "Done → $(pwd)/$DMG"
