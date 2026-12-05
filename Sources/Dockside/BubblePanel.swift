@@ -56,13 +56,16 @@ final class BubblePanel: NSPanel {
             case .claude: return .claude
             case .codex: return .codex
             case .gemini: return .antigravity
-            case .feed: return nil
+            case .feed: return lead?.isAnthropicFeedAccount == true ? .claude : nil
             }
         }
     }
 
     fileprivate enum AccountIcon: String, CaseIterable {
         case claude, codex, antigravity
+
+        static let height: CGFloat = 13
+        static let topInset: CGFloat = 4
 
         static let images: [Self: NSImage] = Dictionary(uniqueKeysWithValues: allCases.compactMap { icon in
             let fileExtension = icon == .claude ? "svg" : "png"
@@ -471,6 +474,9 @@ private final class UsageMetersView: NSView {
         let resetFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
         let headerHeight = 12.5 * s
         let resetHeight = headerHeight - (nameFont.ascender - resetFont.ascender)
+        let riderY = 27.25 * s
+        let riderHeight = 4.6 * s
+        let iconBottom = riderY + riderHeight + s
 
         for (index, group) in groups.enumerated() {
             let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
@@ -488,7 +494,8 @@ private final class UsageMetersView: NSView {
             let showsBanked = bankedWidth > 0 && bankedWidth + gap < available
             let nameWidth = showsBanked ? available - bankedWidth - gap : available
             let accountRect = NSRect(x: x, y: 35.5 * s, width: nameWidth, height: headerHeight)
-            let drawnNameWidth = drawAccountLabel(group, in: accountRect, font: nameFont, color: palette.primary)
+            let drawnNameWidth = drawAccountLabel(group, in: accountRect, font: nameFont, color: palette.primary,
+                                                  iconBottom: iconBottom)
             if showsBanked {
                 drawText(banked, in: NSRect(x: x + drawnNameWidth + gap, y: accountRect.minY,
                                             width: bankedWidth, height: resetHeight),
@@ -506,7 +513,7 @@ private final class UsageMetersView: NSView {
                 drawHero(lead, bar: bar, percentage: percentage, scale: s, now: now, palette: palette)
             }
             if let fiveHour = group.fiveHour, group.weekly != nil {
-                let bar = NSRect(x: x, y: 28.5 * s, width: 50 * s, height: 4.6 * s)
+                let bar = NSRect(x: x, y: riderY, width: 50 * s, height: riderHeight)
                 let percentX = bar.maxX + 6 * s
                 let percentage = NSRect(x: percentX, y: 26.5 * s, width: end - percentX, height: 10.5 * s)
                 drawRider(fiveHour, bar: bar, percentage: percentage, scale: s, now: now, palette: palette)
@@ -522,14 +529,15 @@ private final class UsageMetersView: NSView {
 
     @discardableResult
     private func drawAccountLabel(_ group: BubblePanel.UsageGroup, in rect: NSRect, font: NSFont,
-                                  color: NSColor, centered: Bool = false) -> CGFloat {
+                                  color: NSColor, iconBottom: CGFloat, centered: Bool = false) -> CGFloat {
         if let icon = group.icon, let image = BubblePanel.AccountIcon.images[icon] {
             let scale = BubblePanel.scale(bounds.height)
-            let iconHeight = min(rect.height - 2 * scale, font.pointSize)
+            let targetHeight = BubblePanel.AccountIcon.height * scale
+            let top = min(rect.midY + targetHeight / 2, bounds.maxY - BubblePanel.AccountIcon.topInset * scale)
+            let iconHeight = min(targetHeight, top - iconBottom)
             let iconWidth = iconHeight * image.size.width / image.size.height
-            if iconWidth <= rect.width {
+            if iconHeight > 0, iconWidth <= rect.width {
                 let x = centered ? rect.midX - iconWidth / 2 : rect.minX
-                let top = min(rect.midY + iconHeight / 2, bounds.maxY - 4 * scale)
                 let iconRect = NSRect(x: x, y: top - iconHeight, width: iconWidth, height: iconHeight)
                 image.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
                            respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
@@ -625,14 +633,15 @@ private final class UsageMetersView: NSView {
         let count = groups.count
         guard let layout = BubblePanel.compactMeterLayout(available: bounds.width, count: count) else { return }
         let height = bounds.height
+        let scale = BubblePanel.scale(height)
         let verticalInset = min(4, height * 0.07)
         let nameFont = NSFont.systemFont(ofSize: min(11, max(7.5, layout.meterWidth * 0.22)), weight: .medium)
         let percentFont = NSFont.monospacedDigitSystemFont(
             ofSize: min(12, max(8, layout.meterWidth * 0.22)), weight: .semibold)
-        let nameHeight = fontHeight(nameFont)
+        let nameHeight = max(fontHeight(nameFont), BubblePanel.AccountIcon.height * scale)
         let percentHeight = fontHeight(percentFont)
         let labelGap = max(1, height * 0.018)
-        let nameY = height - verticalInset - nameHeight
+        let nameY = height - BubblePanel.AccountIcon.topInset * scale - nameHeight
         let percentY = nameY - labelGap - percentHeight
         let meterGap = max(1, height * 0.02)
         let barHeight = max(0, percentY - meterGap - verticalInset)
@@ -654,7 +663,7 @@ private final class UsageMetersView: NSView {
             let cellX = layout.inset + CGFloat(index) * (layout.meterWidth + layout.gap)
             let cell = NSRect(x: cellX, y: 0, width: layout.meterWidth, height: height)
             drawAccountLabel(group, in: NSRect(x: cell.minX, y: nameY, width: cell.width, height: nameHeight),
-                             font: nameFont, color: palette.primary, centered: true)
+                             font: nameFont, color: palette.primary, iconBottom: nameY, centered: true)
 
             // "64 72": five-hour in its tint, weekly beside it; a single window is one number.
             let tint = palette.fiveHour(group.provider)

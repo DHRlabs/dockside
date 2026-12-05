@@ -20,7 +20,7 @@ The full-size weekly bar has a notch every 10%. The line and arrow mark expected
 
 - **Claude** 5-hour and weekly usage, each with a pace line showing whether you are ahead or behind, and a countdown to reset. Plans with no 5-hour limit show only the weekly meter.
 - **Codex** usage from an optional feed you point it at (see below). Without a feed that meter is simply not shown.
-- The normal and compact bubbles show the Claude, Codex, and Antigravity marks and use names for custom feed accounts. Hover and VoiceOver give the full account names.
+- The normal and compact bubbles show the Claude, Codex, and Antigravity marks. A feed account with `"maker": "Anthropic"` uses the same Claude mark. Other custom feed accounts show their names. Hover and VoiceOver give the full account names.
 - Hover for 0.3 seconds for details, such as "14% under pace".
 
 ### System stats

@@ -301,18 +301,22 @@ struct CompactLayoutCheck {
 
     @MainActor private static func checkAccountHeaders() {
         let accounts = try! JSONDecoder().decode([FeedAccount].self, from: Data("""
-        [{"name":"Team","maker":"Anthropic","state":"unavailable","color":"#267A54"},
+        [{"name":"Team","maker":"anthropic","state":"ok","at":"2099-12-04T20:00:00Z","color":"#267A54",
+          "windows":[{"label":"5 hours","used":42,"resetsAt":"2099-12-04T23:00:00Z"},
+                     {"label":"week","used":61,"resetsAt":"2099-12-09T20:00:00Z"}]},
+         {"name":"Studio","maker":"Anthropic","state":"unavailable"},
          {"name":"Work","maker":42}]
         """.utf8))
         let readings = [UsageReading.empty("Claude", provider: .claude)]
-            + UsageClient.feedReadings(from: accounts, names: ["Team", "Codex", "Gemini", "Work"])
+            + UsageClient.feedReadings(from: accounts, names: ["Team", "Studio", "Codex", "Gemini", "Work"])
         let groups = BubblePanel.groups(readings)
-        assert(groups.map(\.icon) == [.claude, nil, .codex, .antigravity, nil])
+        assert(groups.map(\.icon) == [.claude, .claude, .claude, .codex, .antigravity, nil])
         assert(groups[1].provider == .feed(colorHex: "#267A54"))
         let panel = BubblePanel()
         panel.update(readings)
         let bubble = panel.checkBubble
         let view = bubble.checkMeters
+        view.now = UsageDate.parse("2099-12-04T20:00:00Z")
         for dark in [true, false] {
             let palette = DocksidePalette(dark: dark)
             view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -321,7 +325,8 @@ struct CompactLayoutCheck {
                 let height: CGFloat = 50
                 let compact = stage == .compact
                 let normal = BubblePanel.normalLayout(height: height, count: groups.count)
-                let narrow = BubblePanel.compactMeterLayout(available: 240, count: groups.count)!
+                let compactWidth = BubblePanel.compactMinimum(count: groups.count)
+                let narrow = BubblePanel.compactMeterLayout(available: compactWidth, count: groups.count)!
                 let width = compact ? narrow.width : normal.width
                 let cellWidth = compact ? narrow.meterWidth : normal.columnWidth
                 let cellStep = cellWidth + (compact ? narrow.gap : normal.gap)
@@ -329,27 +334,38 @@ struct CompactLayoutCheck {
                 view.frame = NSRect(x: 0, y: 0, width: width, height: height)
                 let rendered = render(view)
                 func header(_ index: Int) -> NSRect {
-                    NSRect(x: inset + CGFloat(index) * cellStep + 1, y: compact ? 34 : 36,
-                           width: cellWidth - 2, height: 14)
+                    NSRect(x: inset + CGFloat(index) * cellStep, y: 33, width: min(cellWidth, 45), height: 13)
                 }
                 let claude = DocksidePalette.rgb(0xD97757)
                 assert(containsColor(claude, in: rendered, region: header(0), minimumAlpha: 0.9))
-                assert(!containsColor(claude, in: rendered, region: header(1), minimumAlpha: 0.9))
-                assert(containsColor(palette.primary, in: rendered, region: header(1), minimumAlpha: 0.9))
-                let codex = pixels(of: rendered, region: header(2), minimumAlpha: 0.9)
+                let claudeMark = pixels(of: rendered, region: header(0), minimumAlpha: 0.04)
+                for index in [1, 2] {
+                    assert(pixels(of: rendered, region: header(index), minimumAlpha: 0.04) == claudeMark,
+                           "Claude accounts use different marks in \(stage), dark=\(dark), index=\(index)")
+                }
+                let codex = pixels(of: rendered, region: header(3), minimumAlpha: 0.9)
                 assert(codex.contains { $0.blueComponent - $0.redComponent > 0.3 })
-                let antigravity = pixels(of: rendered, region: header(3), minimumAlpha: 0.9)
+                let antigravity = pixels(of: rendered, region: header(4), minimumAlpha: 0.9)
                 assert(antigravity.contains { $0.greenComponent - $0.redComponent > 0.2 })
                 assert(antigravity.contains { $0.redComponent - $0.greenComponent > 0.2 })
-                assert(containsColor(palette.primary, in: rendered, region: header(4), minimumAlpha: 0.9))
-                for index in [0, 2, 3] {
+                assert(containsColor(palette.primary, in: rendered, region: header(5), minimumAlpha: 0.9))
+                for index in 0..<5 {
                     let cell = header(index)
                     let top = NSRect(x: cell.minX, y: height - 4, width: cell.width, height: 4)
                     assert(pixels(of: rendered, region: top, minimumAlpha: 0.04).isEmpty,
                            "Provider mark is too high in \(stage), dark=\(dark), index=\(index)")
+                    let lower = NSRect(x: cell.minX, y: cell.minY, width: cell.width, height: 2)
+                    assert(!pixels(of: rendered, region: lower, minimumAlpha: 0.04).isEmpty,
+                           "Provider mark did not reach the lower header in \(stage), dark=\(dark), index=\(index)")
+                    let gap = NSRect(x: cell.minX, y: 32, width: cell.width, height: 1)
+                    assert(pixels(of: rendered, region: gap, minimumAlpha: 0.04).isEmpty,
+                           "Provider mark crowds the row below in \(stage), dark=\(dark), index=\(index)")
                 }
-                assert(bubble.accessibilityValue() as? String
-                       == "Claude unavailable. Team unavailable. Codex unavailable. Gemini unavailable. Work unavailable")
+                let spokenRows = (bubble.accessibilityValue() as? String ?? "").components(separatedBy: ". ")
+                let expectedRows = ["Claude unavailable", "Team 5h 42% used", "Team 61% used",
+                                    "Studio unavailable", "Codex unavailable", "Gemini unavailable", "Work unavailable"]
+                assert(spokenRows.count == expectedRows.count && zip(spokenRows, expectedRows).allSatisfy { $0.hasPrefix($1) },
+                       "VoiceOver account headers: \(spokenRows)")
             }
         }
         panel.stop()
@@ -385,7 +401,7 @@ struct CompactLayoutCheck {
                 view.readings = readings(resets)
                 let withCount = render(view)
                 let icon = BubblePanel.AccountIcon.images[.codex]!
-                let nameWidth = ceil(10.5 * s * icon.size.width / icon.size.height)
+                let nameWidth = ceil(13 * s * icon.size.width / icon.size.height)
                 let font = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
                 let timerWidth = ceil(textSize("3h · 5d", font: font).width)
                 let left = layout.inset + nameWidth + 2 * s

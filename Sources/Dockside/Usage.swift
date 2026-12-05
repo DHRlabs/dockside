@@ -50,10 +50,12 @@ struct UsageReading: Equatable {
     let isWeekly: Bool
     /// The account's banked resets, when supplied by the feed.
     let bankedResets: [BankedReset]?
+    let isAnthropicFeedAccount: Bool
 
     init(label: String, provider: Provider, duration: TimeInterval?, used: Double?,
          resetsAt: Date?, observedAt: Date?, stateIsOK: Bool, hoverOnly: Bool = false,
-         account: String? = nil, isWeekly: Bool = false, bankedResets: [BankedReset]? = nil) {
+         account: String? = nil, isWeekly: Bool = false, bankedResets: [BankedReset]? = nil,
+         isAnthropicFeedAccount: Bool = false) {
         self.label = label
         self.provider = provider
         self.duration = duration
@@ -65,6 +67,7 @@ struct UsageReading: Equatable {
         self.account = account
         self.isWeekly = isWeekly
         self.bankedResets = bankedResets
+        self.isAnthropicFeedAccount = isAnthropicFeedAccount
     }
 
     func availableResets(at now: Date) -> [BankedReset] {
@@ -132,9 +135,11 @@ struct UsageReading: Equatable {
     }
 
     static func empty(_ label: String, provider: Provider, duration: TimeInterval? = nil,
-                      account: String? = nil, bankedResets: [BankedReset]? = nil) -> UsageReading {
+                      account: String? = nil, bankedResets: [BankedReset]? = nil,
+                      isAnthropicFeedAccount: Bool = false) -> UsageReading {
         UsageReading(label: label, provider: provider, duration: duration, used: nil,
-                     resetsAt: nil, observedAt: nil, stateIsOK: false, account: account, bankedResets: bankedResets)
+                     resetsAt: nil, observedAt: nil, stateIsOK: false, account: account, bankedResets: bankedResets,
+                     isAnthropicFeedAccount: isAnthropicFeedAccount)
     }
 }
 
@@ -498,6 +503,7 @@ private enum UsageClient {
         guard let account else {
             return [UsageReading.empty(name, provider: provider, account: accountID)]
         }
+        let isAnthropic = account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
         let observedAt = UsageDate.parse(account.at)
         let windows = (account.windows ?? []).compactMap { window -> (FeedWindow, TimeInterval, Int)? in
             switch window.label {
@@ -520,13 +526,15 @@ private enum UsageClient {
                          duration: duration, used: window.used,
                          resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
                          stateIsOK: account.state == "ok", hoverOnly: order == 2,
-                         account: accountID, isWeekly: order == 1, bankedResets: account.resets)
+                         account: accountID, isWeekly: order == 1, bankedResets: account.resets,
+                         isAnthropicFeedAccount: isAnthropic)
         }
         // A Fable window never takes the place of a reading the account would show
         // without it: with no five-hour and no weekly window the account keeps its
         // one empty meter, and the Fable row follows it in the hover card only.
         guard rows.contains(where: { !$0.hoverOnly }) else {
-            return [UsageReading.empty(name, provider: provider, account: accountID, bankedResets: account.resets)] + rows
+            return [UsageReading.empty(name, provider: provider, account: accountID, bankedResets: account.resets,
+                                       isAnthropicFeedAccount: isAnthropic)] + rows
         }
         return rows
     }
@@ -606,6 +614,7 @@ private struct UsageElement<Value: Decodable>: Decodable {
 
 struct FeedAccount: Decodable {
     let name: String?
+    let maker: String?
     let state: String?
     let at: String?
     /// Optional "#RRGGBB" meter color for accounts other than Codex.
@@ -616,12 +625,13 @@ struct FeedAccount: Decodable {
     let resets: [BankedReset]?
 
     private enum CodingKeys: String, CodingKey {
-        case name, state, at, color, windows, resets
+        case name, maker, state, at, color, windows, resets
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         name = try container.decodeIfPresent(String.self, forKey: .name)
+        maker = try? container.decodeIfPresent(String.self, forKey: .maker)
         state = try container.decodeIfPresent(String.self, forKey: .state)
         at = try container.decodeIfPresent(String.self, forKey: .at)
         color = try? container.decodeIfPresent(String.self, forKey: .color)

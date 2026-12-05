@@ -454,13 +454,13 @@ struct FableHoverCheck {
                 let primary = "#F5F5F7"
                 let claude = bar(0)
                 let pct = (claude.upperBound + 4 * s)...(claude.lowerBound + layout.columnWidth)
-                assert(ink(stacked.rep, "#FFB89D", claude, 28.5, 33.1) > 20, "5h rider: \(context)")
-                assert(ink(single.rep, "#FFB89D", claude, 28.5, 33.1) == 0, "Single window drew a rider")
+                assert(ink(stacked.rep, "#FFB89D", claude, 27.25, 31.85) > 20, "5h rider: \(context)")
+                assert(ink(single.rep, "#FFB89D", claude, 27.25, 31.85) == 0, "Single window drew a rider")
                 assert(ink(stacked.rep, "#FFB89D", (claude.lowerBound + 55 * s)...(claude.lowerBound + layout.columnWidth), 27.5, 35.5) > 20,
                        "Missing 5h percentage: \(context)")
                 assert(ink(stacked.rep, primary, pct, 11.5, 25.5) > 20, "Missing weekly percentage: \(context)")
-                assert(difference(stacked.rep, single.rep, rows: rows(0.5, 26 * s, height: height)) == nil,
-                       "Single window moved the hero lane: \(context)")
+                let heroDifference = difference(stacked.rep, single.rep, rows: rows(0.5, 26 * s, height: height))
+                assert(heroDifference == nil, "Single window moved the hero lane: \(context), pixels \(String(describing: heroDifference))")
 
                 for (rep, x, header, tint, pace) in [
                     (stacked.rep, bar(0), "Claude", "#E07850", stackedBubble[1].pace(at: now)!),
@@ -501,17 +501,17 @@ struct FableHoverCheck {
                 assert(ghostMix > 0.15 && ghostMix < 0.35, "Weekly ghost track: \(context)")
                 do {
                     // At 18%, the second five-hour block fills 80% of its width.
-                    let riderGhost = sample(47, 30.8)
-                    assert(near(sample(2, 30.8), "#FFB89D") && near(sample(7, 30.8), "#FFB89D"),
+                    let riderGhost = sample(47, 29.55)
+                    assert(near(sample(2, 29.55), "#FFB89D") && near(sample(7, 29.55), "#FFB89D"),
                            "Rider full and partial blocks: \(context)")
-                    assert(near(sample(8.55, 30.8), riderGhost), "Rider partial block boundary: \(context)")
+                    assert(near(sample(8.55, 29.55), riderGhost), "Rider partial block boundary: \(context)")
                     let ghostMix = fraction(riderGhost, from: hex(canvas), to: "#FFB89D")
                     assert(ghostMix > 0.15 && ghostMix < 0.35, "Rider ghost blocks: \(context)")
                     let pace = 50 * CGFloat(stackedBubble[0].pace(at: now)!)
                     for index in 1..<10 {
                         let gap = CGFloat(index) * 5 - 0.55
                         guard abs(gap - pace) > 2 else { continue }
-                        assert(near(sample(gap, 30.8), hex(canvas)), "Rider gap \(index): \(context)")
+                        assert(near(sample(gap, 29.55), hex(canvas)), "Rider gap \(index): \(context)")
                     }
                     // The 5h percentage sits left-aligned 6pt past the 50pt rider.
                     let first = (claude.lowerBound + 50 * s + 5.5 * s)...(claude.lowerBound + 50 * s + 11 * s)
