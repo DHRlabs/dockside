@@ -148,6 +148,16 @@ final class BubblePanel: NSPanel {
         return (inset, gap, (width - 2 * inset - gap * CGFloat(count - 1)) / CGFloat(count), width)
     }
 
+    /// Compact stacks under each account: the footprint every cell shares, and how a pair splits it.
+    /// A single window fills the whole span. Pace ticks reach one point past each stack edge.
+    fileprivate static func compactStackLayout(meterWidth: CGFloat)
+        -> (span: CGFloat, gap: CGFloat, fiveHour: CGFloat, weekly: CGFloat) {
+        let span = min(36, (meterWidth * 0.7).rounded())
+        let gap: CGFloat = 4
+        let fiveHour = ((span - gap) * 0.36).rounded()
+        return (span, gap, fiveHour, span - gap - fiveHour)
+    }
+
     fileprivate static func barsWidth(count: Int) -> CGFloat { 10 + 12 * CGFloat(count) }
 
     static func stage(available: CGFloat, previous: DockStage?, height: CGFloat, readings: [UsageReading])
@@ -647,6 +657,8 @@ private final class UsageMetersView: NSView {
         let barHeight = max(0, percentY - meterGap - verticalInset)
         guard barHeight > 0 else { return }
         let palette = docksidePalette
+        let stack = BubblePanel.compactStackLayout(meterWidth: layout.meterWidth)
+        let pixel = 1 / max(1, window?.backingScaleFactor ?? 2)
 
         for index in 0..<max(0, count - 1) {
             let x = layout.inset + CGFloat(index + 1) * layout.meterWidth
@@ -688,16 +700,19 @@ private final class UsageMetersView: NSView {
                 cursor += width + space
             }
 
-            // Twin vertical bars: 5h 5pt wide, weekly 9pt wide, 2pt apart.
+            // Every cell's stacks share one footprint on whole pixels: a pair splits it, a single fills it.
             var bars: [(UsageReading, CGFloat, NSColor)] = []
-            if let fiveHour = group.fiveHour { bars.append((fiveHour, 5, tint)) }
-            if let weekly = group.weekly { bars.append((weekly, 9, rich)) }
-            let total = bars.map(\.1).reduce(0, +) + 2 * CGFloat(max(0, bars.count - 1))
-            var barX = cell.midX - total / 2
+            if let fiveHour = group.fiveHour {
+                bars.append((fiveHour, group.weekly == nil ? stack.span : stack.fiveHour, tint))
+            }
+            if let weekly = group.weekly {
+                bars.append((weekly, group.fiveHour == nil ? stack.span : stack.weekly, rich))
+            }
+            var barX = ((cell.midX - stack.span / 2) / pixel).rounded() * pixel
             for (reading, width, color) in bars {
                 drawCompactBar(reading, color: color, x: barX, y: verticalInset, width: width,
                                height: barHeight, now: now, palette: palette)
-                barX += width + 2
+                barX += width + stack.gap
             }
         }
     }
@@ -710,11 +725,13 @@ private final class UsageMetersView: NSView {
                                 height: CGFloat, now: Date, palette: DocksidePalette) {
         let share = reading.share(at: now) ?? 0
         if theme == .material {
-            let rail = max(1.5, width / 3)
+            // The rail takes the middle two thirds of its stack; whole-point margins keep its edges on pixels.
+            let margin = max(2, (width / 6).rounded())
+            let rail = width - 2 * margin
             palette.ghost(color).setFill()
-            NSRect(x: x + width / 2 - rail / 2, y: y, width: rail, height: height).fill()
+            NSRect(x: x + margin, y: y, width: rail, height: height).fill()
             color.setFill()
-            NSRect(x: x + width / 2 - rail / 2, y: y, width: rail, height: height * share).fill()
+            NSRect(x: x + margin, y: y, width: rail, height: height * share).fill()
         } else {
             let segments = 8
             let gap = min(1.3, max(0.65, bounds.height * 0.018))

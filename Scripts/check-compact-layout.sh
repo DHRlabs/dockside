@@ -90,6 +90,28 @@ struct CompactLayoutCheck {
         }
         assert(BubblePanel.barsWidth(count: 4) == 58)
 
+        // Compact stacks: 70% of the cell, capped at 36pt; a pair is five-hour, 4pt, weekly.
+        for (cell, span, fiveHour, weekly): (CGFloat, CGFloat, CGFloat, CGFloat) in
+            [(40, 28, 9, 15), (46, 32, 10, 18), (184.0 / 3, 36, 12, 20), (96, 36, 12, 20), (200, 36, 12, 20)] {
+            let stack = BubblePanel.compactStackLayout(meterWidth: cell)
+            assert(stack.span == span && stack.gap == 4 && stack.fiveHour == fiveHour && stack.weekly == weekly,
+                   "\(cell)pt cell: \(stack)")
+        }
+        for count in 1...7 {
+            for available in stride(from: BubblePanel.compactMinimum(count: count), through: 420, by: 0.5) {
+                let layout = BubblePanel.compactMeterLayout(available: available, count: count)!
+                let stack = BubblePanel.compactStackLayout(meterWidth: layout.meterWidth)
+                let context = "\(count) accounts in \(available)pt: \(stack)"
+                assert(stack.span >= 28 && stack.span <= 36 && stack.span == stack.span.rounded(), context)
+                assert(stack.fiveHour + stack.gap + stack.weekly == stack.span, context)
+                assert(stack.fiveHour >= 9 && stack.weekly >= stack.fiveHour * 1.5, context)
+                // Pace ticks reach 1pt past each stack: 2pt stays between a pair's ticks, and at
+                // least 4.5pt between a tick and its cell edge after quarter-point pixel snapping.
+                assert(stack.gap - 2 >= 2, context)
+                assert((layout.meterWidth - stack.span) / 2 - 1.25 >= 4.5, context)
+            }
+        }
+
         let height: CGFloat = 58
         func left(_ width: CGFloat, _ previous: DockStage? = nil) -> DockStage {
             BubblePanel.stage(available: width, previous: previous, height: height, readings: readings)
@@ -225,6 +247,7 @@ struct CompactLayoutCheck {
                 usage.stage = stage
                 assert(hasInk(usage, usage.bounds), "\(theme) \(stage) blanked the usage bubble")
             }
+            checkCompactStacks(theme: theme)
             checkCockpit(theme: theme)
             checkBankedResetCount(theme: theme)
         }
@@ -296,7 +319,7 @@ struct CompactLayoutCheck {
             assert(StripLayout.side(location: low, gap: 8, buttons: [desktop]).buttons.isEmpty)
             assert(StripLayout.side(location: high, gap: 8, buttons: [desktop]).buttons == [desktop])
         }
-        print("Dock ladders with and without desktop, four grouped accounts at 48/50/58pt, compact and pinched cells, never above the Dock, account headers, banked reset count and hover, hysteresis, backing pixels, hover clamping, glass corners, cockpit colors and disjoint bands, RAM colors and captions, retained stats and text alignment passed")
+        print("Dock ladders with and without desktop, four grouped accounts at 48/50/58pt, compact and pinched cells, compact stack widths and tick clearance, never above the Dock, account headers, banked reset count and hover, hysteresis, backing pixels, hover clamping, glass corners, cockpit colors and disjoint bands, RAM colors and captions, retained stats and text alignment passed")
     }
 
     @MainActor private static func checkAccountHeaders() {
@@ -369,6 +392,81 @@ struct CompactLayoutCheck {
             }
         }
         panel.stop()
+    }
+
+    /// Drawn compact stacks: one footprint per cell that a pair splits and a single window fills,
+    /// with every pace tick one point past its stack and clear of its neighbor and the cell edges.
+    @MainActor private static func checkCompactStacks(theme: DocksideTheme) {
+        let now = Date()
+        func live(_ label: String, _ provider: UsageReading.Provider, hours: Double, used: Double,
+                  pace: Double) -> UsageReading {
+            UsageReading(label: label, provider: provider, duration: hours * 3600, used: used,
+                         resetsAt: now.addingTimeInterval(hours * 3600 * (1 - pace)), observedAt: now,
+                         stateIsOK: true)
+        }
+        // Two paired accounts, one weekly-only and one five-hour-only.
+        let readings = [
+            live("Claude 5h", .claude, hours: 5, used: 64, pace: 0.45),
+            live("Claude", .claude, hours: 168, used: 72, pace: 0.6),
+            live("Work 5h", .feed(colorHex: nil), hours: 5, used: 88, pace: 0.5),
+            live("Work", .feed(colorHex: nil), hours: 168, used: 41, pace: 0.5),
+            live("Codex", .codex, hours: 168, used: 15, pace: 0.3),
+            live("Gemini 5h", .gemini, hours: 5, used: 100, pace: 0.4)
+        ]
+        let groups = BubblePanel.groups(readings)
+        assert(groups.map { ($0.fiveHour != nil ? 1 : 0) + ($0.weekly != nil ? 1 : 0) } == [2, 2, 1, 1])
+        let view = UsageMetersView(frame: .zero)
+        view.readings = readings
+        view.now = now
+        view.stage = .compact
+        view.theme = theme
+        for dark in [true, false] {
+            view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let tick = DocksidePalette(dark: dark).primary
+            for width: CGFloat in [194, 224] {
+                view.frame = NSRect(x: 0, y: 0, width: width, height: 50)
+                let layout = BubblePanel.compactMeterLayout(available: width, count: groups.count)!
+                let stack = BubblePanel.compactStackLayout(meterWidth: layout.meterWidth)
+                let image = render(view)
+                // The bars' band, below the percentage row; `row` is the bottom of every bar, under each tick.
+                let band = (y: CGFloat(3.5), height: CGFloat(13.5))
+                func ink(_ x: CGFloat, _ width: CGFloat, row: Bool = false) -> Bool {
+                    let region = NSRect(x: x, y: band.y, width: width, height: row ? 1 : band.height)
+                    return !pixels(of: image, region: region, minimumAlpha: 0.04).isEmpty
+                }
+                for (index, group) in groups.enumerated() {
+                    let context = "\(theme) \(width)pt dark=\(dark) \(group.name)"
+                    let cellX = layout.inset + CGFloat(index) * (layout.meterWidth + layout.gap)
+                    let left = cellX + (layout.meterWidth - stack.span) / 2
+                    let right = left + stack.span
+                    assert(left == left.rounded(), "Stack off whole points: \(context)")
+                    let pair = group.fiveHour != nil && group.weekly != nil
+                    let bars: [(x: CGFloat, width: CGFloat)] = pair
+                        ? [(left, stack.fiveHour), (left + stack.fiveHour + stack.gap, stack.weekly)]
+                        : [(left, stack.span)]
+                    assert(!ink(cellX, left - 1 - cellX) && !ink(right + 1, cellX + layout.meterWidth - right - 1),
+                           "Stack or tick crowds the cell edge: \(context)")
+                    if pair {
+                        assert(!ink(left + stack.fiveHour + 1, stack.gap - 2), "Paired ticks collide: \(context)")
+                    }
+                    for bar in bars {
+                        for edge in [bar.x - 1, bar.x + bar.width] {
+                            let overhang = NSRect(x: edge, y: band.y, width: 1, height: band.height)
+                            assert(containsColor(tick, in: image, region: overhang, minimumAlpha: 0.9),
+                                   "Pace tick does not reach past the stack: \(context)")
+                        }
+                        // Material draws a rail on the middle two thirds; the others fill the stack.
+                        let margin = theme == .material ? max(2, (bar.width / 6).rounded()) : 0
+                        assert(ink(bar.x + margin, 1, row: true) && ink(bar.x + bar.width - margin - 1, 1, row: true),
+                               "Stack narrower than its footprint: \(context)")
+                        if margin > 0 {
+                            assert(!ink(bar.x, margin, row: true) && !ink(bar.x + bar.width - margin, margin, row: true),
+                                   "Material rail off its margins: \(context)")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @MainActor private static func checkBankedResetCount(theme: DocksideTheme) {

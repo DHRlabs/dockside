@@ -239,9 +239,7 @@ final class UsagePoller {
             let result = await UsageClient.fetchAntigravity()
             guard !Task.isCancelled else { return }
             antigravityTask = nil
-            if case .readings(let readings) = result {
-                antigravityReadings = readings
-            }
+            antigravityReadings = UsageClient.antigravityReadings(after: result, previous: antigravityReadings)
             antigravityTimer?.invalidate()
             antigravityTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.fetchAntigravity() }
@@ -378,13 +376,19 @@ private enum UsageClient {
         url != nil && names.contains { ["gemini", "antigravity"].contains($0.lowercased()) }
     }
 
-    static func fetchAntigravity() async -> ReadResult {
+    /// A failed read keeps the last readings; a successful read, even an empty one, replaces them.
+    static func antigravityReadings(after result: ReadResult, previous: [UsageReading]) -> [UsageReading] {
+        if case .readings(let readings) = result { return readings }
+        return previous
+    }
+
+    static func fetchAntigravity(at path: String? = nil, timeout: Duration = .seconds(15)) async -> ReadResult {
         guard !feedCoversAntigravity, !Task.isCancelled else { return .unavailable }
         let run = OSAllocatedUnfairLock(initialState: AntigravityRun())
         return await withTaskCancellationHandler {
             await Task.detached(priority: .utility) { () -> ReadResult in
-                guard !run.withLock({ $0.cancelled }), let path = antigravityPath(),
-                      let output = await antigravityOutput(at: path, run: run) else { return .unavailable }
+                guard !run.withLock({ $0.cancelled }), let path = path ?? antigravityPath(),
+                      let output = await antigravityOutput(at: path, run: run, timeout: timeout) else { return .unavailable }
                 return parseAntigravity(output, now: Date())
             }.value
         } onCancel: {
@@ -396,13 +400,25 @@ private enum UsageClient {
         }
     }
 
-    private struct AntigravityRun {
-        var process: Process?
+    /// Only `reap()` waits on `pid`, under the run lock, so the kernel cannot recycle it while it is stored.
+    struct AntigravityRun {
+        var pid: pid_t?
         var cancelled = false
+        var exitStatus: Int32?
 
-        mutating func terminate() {
-            if let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            process = nil
+        func terminate() {
+            if let pid { kill(pid, SIGKILL) }
+        }
+
+        mutating func reap() {
+            guard let pid else { return }
+            var status: Int32 = 0
+            var result: pid_t
+            repeat { result = waitpid(pid, &status, WNOHANG) } while result == -1 && errno == EINTR
+            guard result != 0 else { return }
+            // A signal death, or a child that is no longer ours, is a failure.
+            exitStatus = result == pid && (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
+            self.pid = nil
         }
     }
 
@@ -416,60 +432,141 @@ private enum UsageClient {
         }
     }
 
-    private static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<AntigravityRun>) async -> Data? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = ["usage", "--json"]
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        let descriptor = pipe.fileHandleForReading.fileDescriptor
-        // A stalled writer must leave the task free to check its deadline and cancellation.
-        guard fcntl(descriptor, F_SETFL, O_NONBLOCK) != -1 else { return nil }
+    /// Runs `agy usage --json` without ever blocking a cooperative thread on the child, and reaps it before returning.
+    static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<AntigravityRun>,
+                                  timeout: Duration = .seconds(15)) async -> Data? {
+        var ends: [Int32] = [-1, -1]
+        guard pipe(&ends) == 0 else { return nil }
+        // With stdio closed (a launchd GUI app) pipe() can return fds 0-2, which the child's dup2/close
+        // file actions below would clobber, so move both ends above stderr.
+        for index in ends.indices where ends[index] <= STDERR_FILENO {
+            let moved = fcntl(ends[index], F_DUPFD_CLOEXEC, STDERR_FILENO + 1)
+            guard moved != -1 else {
+                ends.forEach { close($0) }
+                return nil
+            }
+            close(ends[index])
+            ends[index] = moved
+        }
+        let (readEnd, writeEnd) = (ends[0], ends[1])
+        defer { close(readEnd) }
+        // Close-on-exec keeps other spawns from holding the write end open; non-blocking reads leave
+        // the task free to check its deadline and cancellation.
+        guard fcntl(readEnd, F_SETFD, FD_CLOEXEC) != -1, fcntl(writeEnd, F_SETFD, FD_CLOEXEC) != -1,
+              fcntl(readEnd, F_SETFL, O_NONBLOCK) != -1 else {
+            close(writeEnd)
+            return nil
+        }
 
-        let deadline = ContinuousClock.now + .seconds(15)
-        let launched = run.withLock { state in
-            guard !state.cancelled, (try? process.run()) != nil else { return false }
-            state.process = process
+        var actions: posix_spawn_file_actions_t?
+        var attributes: posix_spawnattr_t?
+        guard posix_spawn_file_actions_init(&actions) == 0 else {
+            close(writeEnd)
+            return nil
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        guard posix_spawnattr_init(&attributes) == 0 else {
+            close(writeEnd)
+            return nil
+        }
+        defer { posix_spawnattr_destroy(&attributes) }
+        var noSignals = sigset_t()
+        sigemptyset(&noSignals)
+        var defaultSignals = sigset_t()
+        sigemptyset(&defaultSignals)
+        sigaddset(&defaultSignals, SIGPIPE)
+        let ready = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0
+            && posix_spawn_file_actions_adddup2(&actions, writeEnd, STDOUT_FILENO) == 0
+            && posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
+            && posix_spawn_file_actions_addclose(&actions, writeEnd) == 0
+            && posix_spawn_file_actions_addclose(&actions, readEnd) == 0
+            && posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK
+                                                          | POSIX_SPAWN_SETSIGDEF)) == 0
+            && posix_spawnattr_setsigmask(&attributes, &noSignals) == 0
+            && posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0
+        let arguments = ([path, "usage", "--json"] as [String]).map { strdup($0) }
+        defer { arguments.forEach { free($0) } }
+        let argv = arguments + [nil]
+
+        // The suspending clock stops during Mac sleep, so a call in flight across sleep is not expired.
+        let deadline = SuspendingClock.now + timeout
+        let launched = ready && run.withLockUnchecked { state in
+            var pid: pid_t = 0
+            guard !state.cancelled, posix_spawn(&pid, path, &actions, &attributes, argv, environ) == 0 else { return false }
+            state.pid = pid
             return true
         }
+        close(writeEnd)
         guard launched else { return nil }
-        defer {
-            run.withLock { $0.terminate() }
-            process.waitUntilExit()
+
+        func collect() async -> Data? {
+            var output = Data()
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            var stdoutOpen = true
+            while !Task.isCancelled && !run.withLock({ $0.cancelled }) && SuspendingClock.now < deadline {
+                while stdoutOpen {
+                    let count = buffer.withUnsafeMutableBytes { Darwin.read(readEnd, $0.baseAddress, $0.count) }
+                    if count > 0 {
+                        guard output.count + count <= 256 * 1024 else { return nil }
+                        output.append(contentsOf: buffer.prefix(count))
+                    } else if count == 0 {
+                        stdoutOpen = false
+                    } else if errno == EINTR {
+                        continue
+                    } else if errno == EAGAIN {
+                        break
+                    } else {
+                        return nil
+                    }
+                }
+                // A helper can still hold stdout after the child exits, so wait for both EOF and exit.
+                let exitStatus = run.withLock { state in
+                    state.reap()
+                    return state.exitStatus
+                }
+                if !stdoutOpen, let exitStatus { return exitStatus == 0 ? output : nil }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            return nil
         }
 
-        var output = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        var stdoutOpen = true
-        while !run.withLock({ $0.cancelled }) && ContinuousClock.now < deadline {
-            if stdoutOpen {
-                let count = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, $0.count) }
-                if count > 0 {
-                    guard output.count + count <= 256 * 1024 else { return nil }
-                    output.append(contentsOf: buffer.prefix(count))
-                    continue
-                }
-                if count == 0 {
-                    stdoutOpen = false
-                } else if errno != EAGAIN && errno != EINTR {
-                    return nil
-                }
+        let output = await collect()
+        await killAndReap(run)
+        return output
+    }
+
+    /// Kills a child still running and waits up to a second for it to be reaped, ignoring cancellation.
+    private static func killAndReap(_ run: OSAllocatedUnfairLock<AntigravityRun>) async {
+        run.withLock { $0.terminate() }
+        guard !reaped(run) else { return }
+        await Task.detached(priority: .utility) {
+            for _ in 0..<100 {
+                try? await Task.sleep(for: .milliseconds(10))
+                if reaped(run) { return }
             }
-            if !stdoutOpen && !process.isRunning {
-                return process.terminationStatus == 0 ? output : nil
+            // A child stuck in the kernel is handed to a blocking wait; terminate() can no longer reach it.
+            guard let pid = run.withLock({ state in defer { state.pid = nil }; return state.pid }) else { return }
+            DispatchQueue.global(qos: .utility).async {
+                var status: Int32 = 0
+                while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
             }
-            try? await Task.sleep(for: .milliseconds(50))
+        }.value
+    }
+
+    private static func reaped(_ run: OSAllocatedUnfairLock<AntigravityRun>) -> Bool {
+        run.withLock { state in
+            state.reap()
+            return state.pid == nil
         }
-        return nil
     }
 
     static func parseAntigravity(_ output: Data, now: Date) -> ReadResult {
         guard let usage = try? JSONDecoder().decode(AntigravityUsage.self, from: output),
               usage.status == "SUCCESS" else { return .unavailable }
-        let buckets = usage.command.data.groups.compactMap(\.value).flatMap { group in
+        var sawInvalid = false
+        let buckets = usage.command.data.groups.compactMap(\.value).flatMap { group -> [AntigravityUsage.Bucket] in
             let isGemini = group.name?.lowercased().contains("gemini") == true
+            if isGemini && group.buckets.contains(where: { $0.value == nil }) { sawInvalid = true }
             return group.buckets.compactMap(\.value).filter { bucket in
                 isGemini || bucket.id?.lowercased().contains("gemini") == true
             }
@@ -478,17 +575,34 @@ private enum UsageClient {
             ("5h", "Gemini 5h", 5 * 3600, false),
             ("weekly", "Gemini", 7 * 86400, true)
         ]
-        let readings = windows.compactMap { window in
-            buckets.lazy.filter { $0.window == window.name }.compactMap { bucket -> UsageReading? in
+        var readings: [UsageReading] = []
+        var sawWeeklyUnstarted = false
+        for window in windows {
+            for bucket in buckets where bucket.window == window.name {
                 let remaining = bucket.remainingFraction
                 guard remaining.isFinite, (0...1).contains(remaining),
-                      let resetsAt = UsageDate.parse(bucket.resetTime) else { return nil }
-                return UsageReading(label: window.label, provider: .gemini, duration: window.duration,
-                                    used: (1 - remaining) * 100, resetsAt: resetsAt, observedAt: now,
-                                    stateIsOK: true, account: "gemini", isWeekly: window.isWeekly)
-            }.first
+                      let resetsAt = UsageDate.parse(bucket.resetTime) else {
+                    sawInvalid = true
+                    continue
+                }
+                guard resetsAt.timeIntervalSince1970 > 0 else {
+                    // A full rolling window reports the epoch until it starts; any other epoch bucket is malformed.
+                    if resetsAt.timeIntervalSince1970 == 0 && remaining == 1 {
+                        if window.isWeekly { sawWeeklyUnstarted = true }
+                    } else {
+                        sawInvalid = true
+                    }
+                    continue
+                }
+                readings.append(UsageReading(label: window.label, provider: .gemini, duration: window.duration,
+                                             used: (1 - remaining) * 100, resetsAt: resetsAt, observedAt: now,
+                                             stateIsOK: true, account: "gemini", isWeekly: window.isWeekly))
+                break
+            }
         }
-        return readings.isEmpty ? .unavailable : .readings(readings)
+        // An unstarted weekly window with nothing malformed means a fresh reset: an empty result clears stale
+        // readings. An unstarted 5h window alone says nothing about the weekly one.
+        return readings.isEmpty && !(sawWeeklyUnstarted && !sawInvalid) ? .unavailable : .readings(readings)
     }
 
     private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {

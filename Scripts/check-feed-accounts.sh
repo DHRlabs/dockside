@@ -81,7 +81,12 @@ private func hexOf(_ color: NSColor) -> String {
 @main
 struct FeedAccountsCheck {
     @MainActor
-    static func main() {
+    static func main() async {
+        // A hang regression fails fast instead of stalling the script.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 60) {
+            fputs("TIMEOUT: check-feed-accounts hung\n", stderr)
+            _exit(124)
+        }
         let all = accounts(sample)
         let unique = UsageClient.accountNames(from: " Work, codex, WORK, CoDeX, work ")
         assert(unique == ["Work", "codex"], "Expected one configured account per case-insensitive name")
@@ -299,6 +304,167 @@ struct FeedAccountsCheck {
             }
         }
         print("agy usage -> Gemini bucket IDs and group names matched; malformed buckets, out-of-range fractions and non-SUCCESS rejected")
+
+        // Epoch-0 reset_time marks an unstarted window; it is omitted, not shown as "--".
+        let unstarted = antigravitySample.replacingOccurrences(of: "2026-12-04T18:48:27Z", with: "1970-01-01T00:00:00Z")
+            .replacingOccurrences(of: "0.662023", with: "1")
+        assert(localReadings(unstarted) == [gemini[1]], describe(localReadings(unstarted)))
+        print("agy usage -> unstarted epoch-0 5h bucket omitted; weekly kept")
+
+        // A fresh reset (every Gemini window unstarted) clears a stale reading; failures keep it.
+        func isUnavailable(_ result: UsageClient.ReadResult) -> Bool {
+            if case .unavailable = result { return true }
+            return false
+        }
+        let stale = [UsageReading(label: "Gemini", provider: .gemini, duration: 7 * 86400, used: 100,
+                                  resetsAt: UsageDate.parse("2026-12-05T07:21:12Z"), observedAt: now,
+                                  stateIsOK: true, account: "gemini", isWeekly: true)]
+        let reset = antigravitySample.replacingOccurrences(of: "2026-12-04T18:48:27Z", with: "1970-01-01T00:00:00Z")
+            .replacingOccurrences(of: "2026-12-08T07:21:12Z", with: "1970-01-01T00:00:00Z")
+            .replacingOccurrences(of: "0.662023", with: "1").replacingOccurrences(of: "0.286947", with: "1")
+        let resetResult = UsageClient.parseAntigravity(Data(reset.utf8), now: now)
+        guard case .readings(let resetReadings) = resetResult, resetReadings.isEmpty else {
+            fatalError("A full reset should parse to empty readings")
+        }
+        assert(UsageClient.antigravityReadings(after: resetResult, previous: stale) == [])
+        let epochNotFull = reset.replacingOccurrences(of: "\"remaining_fraction\": 1,", with: "\"remaining_fraction\": 0.5,")
+        let failures = [noValidBuckets, reset.replacingOccurrences(of: "SUCCESS", with: "ERROR"), epochNotFull,
+                        reset.replacingOccurrences(of: "1970-01-01T00:00:00Z", with: "invalid"), "{\"status\":"]
+        for failure in failures {
+            let result = UsageClient.parseAntigravity(Data(failure.utf8), now: now)
+            assert(isUnavailable(result), failure)
+            assert(UsageClient.antigravityReadings(after: result, previous: stale) == stale)
+        }
+        print("agy usage -> full reset clears a stale 100% reading; ERROR, malformed, epoch-not-full and bad JSON keep it")
+
+        // A full weekly dated before the epoch is malformed, not unstarted: it keeps the stale reading.
+        let preEpoch = antigravitySample.replacingOccurrences(of: "2026-12-04T18:48:27Z", with: "1970-01-01T00:00:00Z")
+            .replacingOccurrences(of: "2026-12-08T07:21:12Z", with: "1969-12-31T23:59:59Z")
+            .replacingOccurrences(of: "0.662023", with: "1").replacingOccurrences(of: "0.286947", with: "1")
+        let preEpochResult = UsageClient.parseAntigravity(Data(preEpoch.utf8), now: now)
+        assert(isUnavailable(preEpochResult), preEpoch)
+        assert(UsageClient.antigravityReadings(after: preEpochResult, previous: stale) == stale)
+        print("agy usage -> pre-epoch full weekly is malformed and keeps the stale 100% reading")
+
+        // An unstarted 5h window alone never proves the weekly window reset: stale weekly usage stays.
+        let fiveHourUnstarted = antigravitySample.replacingOccurrences(of: "2026-12-04T18:48:27Z", with: "1970-01-01T00:00:00Z")
+            .replacingOccurrences(of: "0.662023", with: "1")
+        let bothEpoch = fiveHourUnstarted.replacingOccurrences(of: "2026-12-08T07:21:12Z", with: "1970-01-01T00:00:00Z")
+        let unstartedFiveHourOnly = [
+            bothEpoch.replacingOccurrences(of: "0.286947", with: "0.5"),
+            bothEpoch.replacingOccurrences(of: "0.286947", with: "true"),
+            bothEpoch.replacingOccurrences(of: "\"window\": \"weekly\"", with: "\"window\": \"monthly\""),
+            fiveHourUnstarted.replacingOccurrences(of: "2026-12-08T07:21:12Z", with: "invalid"),
+            fiveHourUnstarted.replacingOccurrences(of: "0.286947", with: "1.01")
+        ]
+        for failure in unstartedFiveHourOnly {
+            let result = UsageClient.parseAntigravity(Data(failure.utf8), now: now)
+            assert(isUnavailable(result), failure)
+            assert(UsageClient.antigravityReadings(after: result, previous: stale) == stale)
+        }
+        let bothUnstarted = UsageClient.parseAntigravity(Data(reset.utf8), now: now)
+        guard case .readings(let bothUnstartedReadings) = bothUnstarted, bothUnstartedReadings.isEmpty else {
+            fatalError("Both windows unstarted should parse to empty readings")
+        }
+        assert(UsageClient.antigravityReadings(after: bothUnstarted, previous: stale) == [])
+        print("agy usage -> unstarted 5h with a started, malformed or missing weekly keeps a stale reading; both unstarted clears it")
+
+        // antigravityOutput against real child scripts: never blocks, always kills and reaps.
+        let scripts = FileManager.default.temporaryDirectory.appendingPathComponent("agy-check-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scripts) }
+        func script(_ name: String, _ body: String) -> String {
+            let url = scripts.appendingPathComponent(name)
+            try! "#!/bin/bash\n\(body)\n".write(to: url, atomically: true, encoding: .utf8)
+            try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url.path
+        }
+        func output(_ path: String, timeout: Duration = .seconds(10)) async -> Data? {
+            await UsageClient.antigravityOutput(at: path, run: OSAllocatedUnfairLock(initialState: UsageClient.AntigravityRun()),
+                                                timeout: timeout)
+        }
+        func seconds(_ d: Duration) -> Double { Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18 }
+        // The child must already be reaped when the call returns, so no polling.
+        func childGone(_ pidFile: String) -> Bool {
+            let pid = Int32(((try? String(contentsOfFile: pidFile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines))!
+            return kill(pid, 0) == -1 && errno == ESRCH
+        }
+        func waitForFile(_ path: String) async {
+            for _ in 0..<100 where !FileManager.default.fileExists(atPath: path) { try? await Task.sleep(for: .milliseconds(50)) }
+            assert(FileManager.default.fileExists(atPath: path), "child never started")
+        }
+        let clock = ContinuousClock()
+
+        // a. Normal exit with valid JSON.
+        let jsonFile = scripts.appendingPathComponent("usage.json")
+        try! antigravitySample.write(to: jsonFile, atomically: true, encoding: .utf8)
+        let normal = await output(script("normal.sh", "cat '\(jsonFile.path)'"))
+        assert(normal != nil && localReadings(String(decoding: normal!, as: UTF8.self)) == gemini)
+        print("agy child -> normal exit parsed to Gemini 5h=34% Gemini=71%")
+
+        // b. A child that outlives the timeout is killed and the call returns promptly.
+        let slowPID = scripts.appendingPathComponent("slow.pid").path
+        var slow: Data?
+        let slowTime = await clock.measure { slow = await output(script("slow.sh", "echo $$ > '\(slowPID)'\nexec sleep 60"), timeout: .seconds(1)) }
+        assert(slow == nil && seconds(slowTime) < 4, "timeout took \(slowTime)")
+        assert(childGone(slowPID), "timed-out child still alive")
+        print("agy child -> timeout returns nil in \(String(format: "%.1f", seconds(slowTime)))s and the child is gone")
+
+        // c. Cancelling the production entry point mid-run kills the child and returns promptly.
+        let cancelPID = scripts.appendingPathComponent("cancel.pid").path
+        let cancelPath = script("cancel.sh", "echo $$ > '\(cancelPID)'\nexec sleep 60")
+        let worker = Task.detached { await UsageClient.fetchAntigravity(at: cancelPath, timeout: .seconds(10)) }
+        await waitForFile(cancelPID)
+        var cancelled = false
+        let cancelTime = await clock.measure {
+            worker.cancel()
+            cancelled = isUnavailable(await worker.value)
+        }
+        assert(cancelled && seconds(cancelTime) < 3, "cancel took \(cancelTime)")
+        assert(childGone(cancelPID), "cancelled child still alive")
+        print("agy child -> fetchAntigravity cancel returns unavailable in \(String(format: "%.2f", seconds(cancelTime)))s and the child is gone")
+
+        // d. A helper still writing after the wrapper exits is read to EOF, not truncated.
+        let delayedPath = script("delayed.sh", "( sleep 0.25; cat '\(jsonFile.path)' ) &\nexit 0")
+        let delayed = await output(delayedPath)
+        assert(delayed.map { String(decoding: $0, as: UTF8.self) } == antigravitySample, "delayed output truncated")
+        print("agy child -> late helper output after wrapper exit read in full (\(delayed!.count) bytes)")
+
+        // e0. Parent stdout closed (launchd GUI app): pipe() hands out fd 1, yet the child still gets its stdout.
+        let closedStdoutPath = script("closed-stdout.sh", "cat '\(jsonFile.path)'")
+        let savedStdout = dup(STDOUT_FILENO)
+        assert(savedStdout > STDERR_FILENO)
+        var closedStdout: Data?
+        do {
+            defer {
+                dup2(savedStdout, STDOUT_FILENO)
+                close(savedStdout)
+            }
+            close(STDOUT_FILENO)
+            closedStdout = await output(closedStdoutPath)
+        }
+        assert(closedStdout.map { String(decoding: $0, as: UTF8.self) } == antigravitySample, "closed stdout lost child output")
+        assert(localReadings(String(decoding: closedStdout!, as: UTF8.self)) == gemini)
+        print("agy child -> output read in full with the parent's stdout closed")
+
+        // e. Rapid repeats of instant exits, self-killed children and output never hang or leave a child.
+        let burstPID = scripts.appendingPathComponent("burst.pid").path
+        let instant = script("instant.sh", "echo $$ > '\(burstPID)'\nexit 0")
+        let failing = script("failing.sh", "echo $$ > '\(burstPID)'\nexit 3")
+        let selfKill = script("selfkill.sh", "echo $$ > '\(burstPID)'\nkill -9 $$")
+        let chatty = script("chatty.sh", "echo $$ > '\(burstPID)'\nprintf '{\"ok\":1}'")
+        let burst = await clock.measure {
+            for round in 0..<40 {
+                let kinds: [(String, Data?)] = [(instant, Data()), (failing, nil), (selfKill, nil),
+                                                (chatty, Data("{\"ok\":1}".utf8))]
+                let (path, expected) = kinds[round % 4]
+                let result = await output(path, timeout: .seconds(5))
+                assert(result == expected, "round \(round): \(String(describing: result))")
+                assert(childGone(burstPID), "round \(round): child not reaped")
+            }
+        }
+        assert(seconds(burst) < 20, "burst took \(burst)")
+        print("agy child -> 40 rapid instant/failing/self-killed/output runs reaped and finished in \(String(format: "%.1f", seconds(burst)))s")
 
         let feedURL = UsageClient.validatedFeedURL("https://example.invalid/feed")!
         for setting in ["Codex, Gemini", " aNtIgRaViTy "] {
