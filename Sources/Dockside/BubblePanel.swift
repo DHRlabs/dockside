@@ -154,7 +154,7 @@ final class BubblePanel: NSPanel {
         -> (span: CGFloat, gap: CGFloat, fiveHour: CGFloat, weekly: CGFloat) {
         let span = min(36, (meterWidth * 0.7).rounded())
         let gap: CGFloat = 4
-        let fiveHour = ((span - gap) * 0.36).rounded()
+        let fiveHour = max(6, ((span - gap) * 0.25).rounded())
         return (span, gap, fiveHour, span - gap - fiveHour)
     }
 
@@ -659,6 +659,8 @@ private final class UsageMetersView: NSView {
         let palette = docksidePalette
         let stack = BubblePanel.compactStackLayout(meterWidth: layout.meterWidth)
         let pixel = 1 / max(1, window?.backingScaleFactor ?? 2)
+        let barY = (verticalInset / pixel).rounded() * pixel
+        let barTop = ((verticalInset + barHeight) / pixel).rounded() * pixel
 
         for index in 0..<max(0, count - 1) {
             let x = layout.inset + CGFloat(index + 1) * layout.meterWidth
@@ -710,8 +712,8 @@ private final class UsageMetersView: NSView {
             }
             var barX = ((cell.midX - stack.span / 2) / pixel).rounded() * pixel
             for (reading, width, color) in bars {
-                drawCompactBar(reading, color: color, x: barX, y: verticalInset, width: width,
-                               height: barHeight, now: now, palette: palette)
+                let track = NSRect(x: barX, y: barY, width: width, height: barTop - barY)
+                drawCompactBar(reading, color: color, in: track, pixel: pixel, now: now, palette: palette)
                 barX += width + stack.gap
             }
         }
@@ -721,42 +723,27 @@ private final class UsageMetersView: NSView {
         percent.hasSuffix("%") ? String(percent.dropLast()) : percent
     }
 
-    private func drawCompactBar(_ reading: UsageReading, color: NSColor, x: CGFloat, y: CGFloat, width: CGFloat,
-                                height: CGFloat, now: Date, palette: DocksidePalette) {
+    private func drawCompactBar(_ reading: UsageReading, color: NSColor, in track: NSRect,
+                                pixel: CGFloat, now: Date, palette: DocksidePalette) {
         let share = reading.share(at: now) ?? 0
-        if theme == .material {
-            // The rail takes the middle two thirds of its stack; whole-point margins keep its edges on pixels.
-            let margin = max(2, (width / 6).rounded())
-            let rail = width - 2 * margin
+        let radius = min(track.width / 2, reading.isFiveHour ? 2.5 : 3)
+        CockpitDraw.clipping(to: track, radius: radius) {
             palette.ghost(color).setFill()
-            NSRect(x: x + margin, y: y, width: rail, height: height).fill()
+            track.fill()
+            guard share > 0 else { return }
+            let fill = NSRect(x: track.minX, y: track.minY, width: track.width, height: track.height * share)
             color.setFill()
-            NSRect(x: x + margin, y: y, width: rail, height: height * share).fill()
-        } else {
-            let segments = 8
-            let gap = min(1.3, max(0.65, bounds.height * 0.018))
-            let segmentHeight = (height - gap * CGFloat(segments - 1)) / CGFloat(segments)
-            guard segmentHeight > 0 else { return }
-            for index in 0..<segments {
-                let rect = NSRect(x: x, y: y + CGFloat(index) * (segmentHeight + gap),
-                                  width: width, height: segmentHeight)
-                let alpha = CockpitDraw.litAlpha(index: index, count: segments, fraction: share)
-                let path = theme == .pixel || theme == .ticks
-                    ? NSBezierPath(rect: rect)
-                    : NSBezierPath(roundedRect: rect, xRadius: min(1.5, segmentHeight / 2), yRadius: min(1.5, segmentHeight / 2))
-                palette.ghost(color).setFill()
-                path.fill()
-                if alpha > 0 {
-                    color.withAlphaComponent(alpha).setFill()
-                    path.fill()
-                }
-            }
+            fill.fill()
+            let capHeight = min(1.5, fill.height)
+            DocksidePalette.mix(color, .white, 0.45).setFill()
+            NSRect(x: fill.minX, y: fill.maxY - capHeight, width: fill.width, height: capHeight).fill()
         }
         if let pace = reading.pace(at: now) {
-            let tickHeight = min(2, max(1, bounds.height * 0.014))
-            let tickY = min(y + height - tickHeight, max(y, y + height * pace - tickHeight / 2))
+            let tickHeight = min(1.5, track.height)
+            let desiredY = track.minY + track.height * pace - tickHeight / 2
+            let tickY = min(track.maxY - tickHeight, max(track.minY, (desiredY / pixel).rounded() * pixel))
             palette.primary.setFill()
-            NSRect(x: x - 1, y: tickY, width: width + 2, height: tickHeight).fill()
+            NSRect(x: track.minX - 1, y: tickY, width: track.width + 2, height: tickHeight).fill()
         }
     }
 

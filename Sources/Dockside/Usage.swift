@@ -203,7 +203,7 @@ final class UsagePoller {
             }
             publish()
             claudeTimer?.invalidate()
-            claudeTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+            claudeTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.fetchClaude() }
             }
         }
@@ -227,7 +227,7 @@ final class UsagePoller {
             feedTask = nil
             publish()
             feedTimer?.invalidate()
-            feedTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+            feedTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.fetchFeed() }
             }
         }
@@ -241,7 +241,7 @@ final class UsagePoller {
             antigravityTask = nil
             antigravityReadings = UsageClient.antigravityReadings(after: result, previous: antigravityReadings)
             antigravityTimer?.invalidate()
-            antigravityTimer = Timer.scheduledTimer(withTimeInterval: 180, repeats: false) { [weak self] _ in
+            antigravityTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.fetchAntigravity() }
             }
             publish()

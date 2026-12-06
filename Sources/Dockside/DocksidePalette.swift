@@ -129,14 +129,6 @@ struct DocksidePalette {
         return Self.mix(stops[lower], stops[upper], (celsius - at[lower]) / (at[upper] - at[lower]))
     }
 
-    /// Piecewise blend through evenly spaced colors, `t` in 0...1.
-    static func ramp(_ colors: [NSColor], at t: Double) -> NSColor {
-        guard colors.count > 1 else { return colors.first ?? .white }
-        let scaled = min(1, max(0, t)) * Double(colors.count - 1)
-        let lower = min(colors.count - 2, Int(scaled))
-        return mix(colors[lower], colors[lower + 1], scaled - Double(lower))
-    }
-
     static func mix(_ a: NSColor, _ b: NSColor, _ t: Double) -> NSColor {
         guard let x = a.usingColorSpace(.sRGB), let y = b.usingColorSpace(.sRGB) else { return a }
         let t = CGFloat(min(1, max(0, t)))

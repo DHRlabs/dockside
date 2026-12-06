@@ -41,10 +41,8 @@ The full-size weekly bar has a notch every 10%. The line and arrow mark expected
 - Sizes itself to the Dock and follows its position.
 - Hides and shows with the Dock, including in full-screen apps.
 - Three themes: **Glass**, **Pixel**, and **Rounded Ticks**. Right-click the bubble or strip and choose **Theme**.
-- A compact layout kicks in automatically when the room beside the Dock gets tight.
-- When CPU or GPU stays pinned at 100% for 15 seconds, a light sweeps its meter while the whole arc
-  heats from its own color through yellow and orange to red over 3 minutes, sweeping faster the longer it stays pinned.
-  It stops the moment the meter drops off pinned.
+- A compact layout kicks in automatically when the room beside the Dock gets tight, using smooth solid vertical capsules (thin five-hour bar beside a wider weekly bar) with a bright fill cap and pace tick.
+- CPU and GPU render as centered split-orbit halo rings that warm amber at 80%, orange at 92%, and glow red at 100%; if either stays pinned at 100% for 5 seconds, a white-hot comet sweeps the ring until load drops.
 - RAM rarely reads past 85% (macOS compresses and swaps first), so the RAM arc past 85% shows swap: while
   memory is swapped out it lights up, yellow with a little swap through orange to red once swap equals the
   installed RAM.
@@ -89,9 +87,9 @@ Point Dockside at a JSON feed you host:
 defaults write com.dhrlabs.dockside UsageFeedURL "https://your-host/usage.json"
 ```
 
-The URL must be http or https. Dockside picks it up within a minute. To turn the feed off, run `defaults delete com.dhrlabs.dockside UsageFeedURL`.
+The URL must be http or https. Dockside picks it up within 15 seconds. To turn the feed off, run `defaults delete com.dhrlabs.dockside UsageFeedURL`.
 
-Dockside reads the feed once a minute. The shape it expects:
+Dockside reads the feed and local Claude cache every 15 seconds (and Antigravity every 60 seconds). The shape it expects:
 
 ```json
 {

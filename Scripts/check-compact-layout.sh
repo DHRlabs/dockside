@@ -6,7 +6,8 @@ temp_dir="$(mktemp -d)"
 trap 'rm -rf "$temp_dir"' EXIT
 
 cat "$repo_root/Sources/Dockside/Usage.swift" \
-    "$repo_root/Sources/Dockside/BubblePanel.swift" > "$temp_dir/BubblePanelCheck.swift"
+    "$repo_root/Sources/Dockside/BubblePanel.swift" \
+    "$repo_root/Sources/Dockside/SystemStatsView.swift" > "$temp_dir/BubblePanelCheck.swift"
 cat >> "$temp_dir/BubblePanelCheck.swift" <<'SWIFT'
 import CoreText
 
@@ -21,6 +22,54 @@ extension BubbleView {
 
 extension HoverCardView {
     fileprivate var checkRows: HoverCardRowsView { rows }
+}
+
+extension SystemStatsView {
+    fileprivate func checkCometTimer() {
+        let at = Date()
+        var reading = SystemStatsReading(cpuPercent: 99.5, gpuPercent: 92, sampledAt: at)
+        setStage(.compact, location: nil)
+        update(reading)
+        let start = pinnedSince[.cpu]!
+        updateAnimations(now: start + 4.99, allowsMotion: true)
+        assert(animationTimer == nil && nextEngagementAt == start + 5,
+               "A brief spike must glow without running a comet timer")
+        updateAnimations(now: start + 5, allowsMotion: true)
+        let comet = animationTimer!
+        assert(comet.isValid && comet.timeInterval == 1.0 / 24.0 && engagementTimer == nil)
+        assert(cometPhase(.cpu, now: start + 5) == 0 && cometPhase(.gpu, now: start + 5) == nil)
+        assert(abs(cometPhase(.cpu, now: start + 5.8)! - 0.5) < 0.0001)
+
+        // Apply the motion preference through the same update path as the workspace notification.
+        updateAnimations(now: start + 5.8, allowsMotion: false)
+        assert(!comet.isValid && animationTimer == nil && engagementTimer == nil)
+        assert(cometPhase(.cpu, now: start + 5.8) == nil)
+
+        updateAnimations(now: start + 5.8, allowsMotion: true)
+        let hiddenComet = animationTimer!
+        isHidden = true
+        assert(!hiddenComet.isValid && animationTimer == nil && engagementTimer == nil)
+        isHidden = false
+
+        reading.swapWriteBytesPerSec = 64_000_000
+        update(reading)
+        updateAnimations(now: start + 6, allowsMotion: true)
+        let overlappingComet = animationTimer!
+        reading.cpuPercent = 99
+        self.reading = reading
+        pinnedSince[.cpu] = nil
+        updateAnimations(now: start + 6, allowsMotion: true)
+        assert(!overlappingComet.isValid && animationTimer?.timeInterval == 1,
+               "Swap chevrons alone should only tick once per second")
+        visibilityChanged(reset: true)
+        assert(animationTimer == nil && engagementTimer == nil)
+    }
+
+    fileprivate func startCheckComet() {
+        let now = ProcessInfo.processInfo.systemUptime
+        pinnedSince[.cpu] = now - 5.45
+        updateAnimations(now: now, allowsMotion: true)
+    }
 }
 
 @MainActor
@@ -92,7 +141,7 @@ struct CompactLayoutCheck {
 
         // Compact stacks: 70% of the cell, capped at 36pt; a pair is five-hour, 4pt, weekly.
         for (cell, span, fiveHour, weekly): (CGFloat, CGFloat, CGFloat, CGFloat) in
-            [(40, 28, 9, 15), (46, 32, 10, 18), (184.0 / 3, 36, 12, 20), (96, 36, 12, 20), (200, 36, 12, 20)] {
+            [(40, 28, 6, 18), (46, 32, 7, 21), (184.0 / 3, 36, 8, 24), (96, 36, 8, 24), (200, 36, 8, 24)] {
             let stack = BubblePanel.compactStackLayout(meterWidth: cell)
             assert(stack.span == span && stack.gap == 4 && stack.fiveHour == fiveHour && stack.weekly == weekly,
                    "\(cell)pt cell: \(stack)")
@@ -104,7 +153,7 @@ struct CompactLayoutCheck {
                 let context = "\(count) accounts in \(available)pt: \(stack)"
                 assert(stack.span >= 28 && stack.span <= 36 && stack.span == stack.span.rounded(), context)
                 assert(stack.fiveHour + stack.gap + stack.weekly == stack.span, context)
-                assert(stack.fiveHour >= 9 && stack.weekly >= stack.fiveHour * 1.5, context)
+                assert((6...8).contains(stack.fiveHour) && stack.weekly >= stack.fiveHour * 2.5, context)
                 // Pace ticks reach 1pt past each stack: 2pt stays between a pair's ticks, and at
                 // least 4.5pt between a tick and its cell edge after quarter-point pixel snapping.
                 assert(stack.gap - 2 >= 2, context)
@@ -249,6 +298,7 @@ struct CompactLayoutCheck {
             }
             checkCompactStacks(theme: theme)
             checkCockpit(theme: theme)
+            checkUtilizationLoad(theme: theme)
             checkBankedResetCount(theme: theme)
         }
         checkAccountHeaders()
@@ -270,6 +320,7 @@ struct CompactLayoutCheck {
         assert(statsView.peakPercent(for: .cpu) == 8 && statsView.peakPercent(for: .gpu) == 12)
         statsView.visibilityChanged(reset: true)
         assert(statsView.peakPercent(for: .cpu) == nil && statsView.peakPercent(for: .gpu) == nil)
+        SystemStatsView(frame: NSRect(x: 0, y: 0, width: 290, height: 50)).checkCometTimer()
 
         var load = SystemStatsReading(memoryPercent: 91, temperatureCelsius: 51.7, swapUsedBytes: 0,
                                       swapWriteBytesPerSec: 5_000_000, swapReadBytesPerSec: 5_000_000,
@@ -406,11 +457,11 @@ struct CompactLayoutCheck {
         }
         // Two paired accounts, one weekly-only and one five-hour-only.
         let readings = [
-            live("Claude 5h", .claude, hours: 5, used: 64, pace: 0.45),
-            live("Claude", .claude, hours: 168, used: 72, pace: 0.6),
+            live("Claude 5h", .claude, hours: 5, used: 64, pace: 0.3),
+            live("Claude", .claude, hours: 168, used: 72, pace: 0.4),
             live("Work 5h", .feed(colorHex: nil), hours: 5, used: 88, pace: 0.5),
-            live("Work", .feed(colorHex: nil), hours: 168, used: 41, pace: 0.5),
-            live("Codex", .codex, hours: 168, used: 15, pace: 0.3),
+            live("Work", .feed(colorHex: nil), hours: 168, used: 41, pace: 0.65),
+            live("Codex", .codex, hours: 168, used: 20, pace: 0.4),
             live("Gemini 5h", .gemini, hours: 5, used: 100, pace: 0.4)
         ]
         let groups = BubblePanel.groups(readings)
@@ -422,16 +473,16 @@ struct CompactLayoutCheck {
         view.theme = theme
         for dark in [true, false] {
             view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let tick = DocksidePalette(dark: dark).primary
+            let palette = DocksidePalette(dark: dark)
             for width: CGFloat in [194, 224] {
                 view.frame = NSRect(x: 0, y: 0, width: width, height: 50)
                 let layout = BubblePanel.compactMeterLayout(available: width, count: groups.count)!
                 let stack = BubblePanel.compactStackLayout(meterWidth: layout.meterWidth)
                 let image = render(view)
-                // The bars' band, below the percentage row; `row` is the bottom of every bar, under each tick.
-                let band = (y: CGFloat(3.5), height: CGFloat(13.5))
-                func ink(_ x: CGFloat, _ width: CGFloat, row: Bool = false) -> Bool {
-                    let region = NSRect(x: x, y: band.y, width: width, height: row ? 1 : band.height)
+                let atOneX = render(view, scale: 1)
+                let band = NSRect(x: 0, y: 3.5, width: width, height: 16)
+                func ink(_ x: CGFloat, _ width: CGFloat) -> Bool {
+                    let region = NSRect(x: x, y: band.minY, width: width, height: band.height)
                     return !pixels(of: image, region: region, minimumAlpha: 0.04).isEmpty
                 }
                 for (index, group) in groups.enumerated() {
@@ -441,9 +492,9 @@ struct CompactLayoutCheck {
                     let right = left + stack.span
                     assert(left == left.rounded(), "Stack off whole points: \(context)")
                     let pair = group.fiveHour != nil && group.weekly != nil
-                    let bars: [(x: CGFloat, width: CGFloat)] = pair
-                        ? [(left, stack.fiveHour), (left + stack.fiveHour + stack.gap, stack.weekly)]
-                        : [(left, stack.span)]
+                    let bars: [(x: CGFloat, width: CGFloat, reading: UsageReading)] = pair
+                        ? [(left, stack.fiveHour, group.fiveHour!), (left + stack.fiveHour + stack.gap, stack.weekly, group.weekly!)]
+                        : [(left, stack.span, (group.weekly ?? group.fiveHour)!)]
                     assert(!ink(cellX, left - 1 - cellX) && !ink(right + 1, cellX + layout.meterWidth - right - 1),
                            "Stack or tick crowds the cell edge: \(context)")
                     if pair {
@@ -451,17 +502,24 @@ struct CompactLayoutCheck {
                     }
                     for bar in bars {
                         for edge in [bar.x - 1, bar.x + bar.width] {
-                            let overhang = NSRect(x: edge, y: band.y, width: 1, height: band.height)
-                            assert(containsColor(tick, in: image, region: overhang, minimumAlpha: 0.9),
+                            let overhang = NSRect(x: edge, y: band.minY, width: 1, height: band.height)
+                            assert(containsColor(palette.primary, in: image, region: overhang, minimumAlpha: 0.9),
                                    "Pace tick does not reach past the stack: \(context)")
                         }
-                        // Material draws a rail on the middle two thirds; the others fill the stack.
-                        let margin = theme == .material ? max(2, (bar.width / 6).rounded()) : 0
-                        assert(ink(bar.x + margin, 1, row: true) && ink(bar.x + bar.width - margin - 1, 1, row: true),
-                               "Stack narrower than its footprint: \(context)")
-                        if margin > 0 {
-                            assert(!ink(bar.x, margin, row: true) && !ink(bar.x + bar.width - margin, margin, row: true),
-                                   "Material rail off its margins: \(context)")
+                        let color = bar.reading.isFiveHour ? palette.fiveHour(group.provider) : palette.provider(group.provider)
+                        let cap = DocksidePalette.mix(color, .white, 0.45)
+                        let body = NSRect(x: bar.x + 1, y: band.minY, width: bar.width - 2, height: band.height)
+                        assert(containsColor(cap, in: image, region: body, minimumAlpha: 0.9),
+                               "Missing bright fill cap: \(context) \(bar.reading.label)")
+                        for edge in [bar.x, bar.x + bar.width - 1] {
+                            let side = NSRect(x: edge, y: 9, width: 1, height: 4)
+                            assert(!pixels(of: atOneX, region: side, minimumAlpha: 0.18).isEmpty,
+                                   "Capsule narrower than its footprint: \(context)")
+                        }
+                        for y in stride(from: 6.0, through: 16.0, by: 1.0 / 3.0) {
+                            let row = NSRect(x: bar.x + bar.width / 2 - 0.5, y: y, width: 1, height: 1.0 / 3.0)
+                            assert(pixels(of: image, region: row, minimumAlpha: 0.18).count == pixels(of: image, region: row, minimumAlpha: 0).count,
+                                   "Capsule has a break: \(context)")
                         }
                     }
                 }
@@ -648,7 +706,7 @@ struct CompactLayoutCheck {
                     assert(!pixels(of: image, region: tempReadout, minimumAlpha: 0.5).isEmpty, "Missing TEMP value: \(context)")
                     assert((view.accessibilityValue() as? String)?.contains("PACKING, SSD IDLE") == true)
 
-                    // A prior 54% CPU sample puts the pip above the ghost portion of the arch (or on the rail).
+                    // A prior 54% CPU sample puts the peak tick on the ghost portion of the ring or rail.
                     var spike = reading
                     spike.sampledAt = now.addingTimeInterval(1)
                     spike.cpuPercent = 54
@@ -662,19 +720,20 @@ struct CompactLayoutCheck {
                         marker = NSRect(x: cpu.minX + cpu.width * 0.54 - 1.2 * s, y: 26 * s,
                                         width: 2.4 * s, height: 1.4 * s)
                     } else {
-                        let radius = min((cpu.width - 4) / 2, 26.5 * s) + s
-                        let angle = Double.pi * (1 - 0.54)
+                        let radius = min((cpu.width - 3) / 2, height / 2 - 3 * s) - 1.8 * s
+                        let angle = (-95 - (0.54 - 0.5) * 340) * Double.pi / 180
                         let x = cpu.midX + radius * cos(angle)
-                        let y = 16.5 * s + radius * sin(angle)
+                        let y = height / 2 + radius * sin(angle)
                         marker = NSRect(x: x - 0.8 * s, y: y - 0.8 * s, width: 1.6 * s, height: 1.6 * s)
                     }
                     let withPeak = render(view)
-                    assert(containsColor(palette.primary, in: withPeak, region: marker, minimumAlpha: 0.7),
+                    let tick = palette.primary
+                    assert(containsColor(tick, in: withPeak, region: marker, minimumAlpha: 0.7),
                            "Missing CPU peak marker: \(context)")
-                    assert(!has(palette.primary, marker, alpha: 0.7), "Peak marker present without prior spike: \(context)")
+                    assert(!has(tick, marker, alpha: 0.7), "Peak marker present without prior spike: \(context)")
                     assert(view.peakPercent(for: .gpu) == 84)
-                    let topEdge = NSRect(x: cpu.minX, y: height - 2, width: cpu.width, height: 2)
-                    assert(pixels(of: withPeak, region: topEdge, minimumAlpha: 0.05).isEmpty, "Arch touches the top edge: \(context)")
+                    let topEdge = NSRect(x: cpu.minX, y: height - 1, width: cpu.width, height: 1)
+                    assert(pixels(of: withPeak, region: topEdge, minimumAlpha: 0.05).isEmpty, "Gauge touches the top edge: \(context)")
                 }
             }
 
@@ -691,9 +750,76 @@ struct CompactLayoutCheck {
         }
     }
 
-    @MainActor private static func render(_ view: NSView) -> NSBitmapImageRep {
+    @MainActor private static func checkUtilizationLoad(theme: DocksideTheme) {
+        let view = SystemStatsView(frame: NSRect(x: 0, y: 0, width: 290, height: 50))
+        view.setStage(.compact, location: nil)
+        view.setTheme(theme)
+        for dark in [true, false] {
+            let palette = DocksidePalette(dark: dark)
+            view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let expected: [(Double, NSColor, NSColor)] = [
+                (50, palette.cpu, palette.gpu), (79.9, palette.cpu, palette.gpu),
+                (80, palette.memory(.full), palette.memory(.full)),
+                (91.9, palette.memory(.full), palette.memory(.full)),
+                (92, palette.memory(.spilling), palette.memory(.spilling)),
+                (99.49, palette.memory(.spilling), palette.memory(.spilling)),
+                (99.5, palette.memory(.flooded), palette.memory(.flooded)),
+                (100, palette.memory(.flooded), palette.memory(.flooded))
+            ]
+            for (load, cpu, gpu) in expected {
+                view.visibilityChanged(reset: true)
+                view.update(SystemStatsReading(cpuPercent: load, gpuPercent: load))
+                let image = render(view, scale: 1)
+                for (x, color): (CGFloat, NSColor) in [(10, cpu), (65, gpu)] {
+                    let context = "\(theme) dark=\(dark) load=\(load) x=\(x)"
+                    let region = theme == .material
+                        ? NSRect(x: x, y: 20, width: 21, height: 7)
+                        : NSRect(x: x + 40, y: 22, width: 5, height: 6)
+                    assert(containsColor(color, in: image, region: region, minimumAlpha: 0.9),
+                           "Wrong utilization color: \(context)")
+                    guard theme != .material, load == 50 else { continue }
+                    let left = NSRect(x: x, y: 22, width: 5, height: 6)
+                    assert(containsColor(color, in: image, region: left, minimumAlpha: 0.18)
+                           && !containsColor(color, in: image, region: left, minimumAlpha: 0.9),
+                           "50% must fill only the right half: \(context)")
+                    for y: CGFloat in [3, 44] {
+                        let gap = NSRect(x: x + 22, y: y, width: 1, height: 3)
+                        let besideGap = NSRect(x: x + 25, y: y, width: 3, height: 4)
+                        assert(pixels(of: image, region: gap, minimumAlpha: 0.5).isEmpty
+                               && containsColor(color, in: image, region: besideGap, minimumAlpha: 0.65),
+                               "Missing centered split at y=\(y): \(context)")
+                    }
+                    let label = NSRect(x: x + 13, y: 26, width: 19, height: 8)
+                    let value = NSRect(x: x + 10, y: 14, width: 25, height: 11)
+                    let caption = NSRect(x: x + 13, y: 7, width: 19, height: 6)
+                    assert(containsColor(palette.secondary, in: image, region: label, minimumAlpha: 0.65)
+                           && containsColor(palette.primary, in: image, region: value, minimumAlpha: 0.8)
+                           && !containsColor(palette.secondary, in: image, region: caption, minimumAlpha: 0.65),
+                           "Utilization text should be stacked inside the ring: \(context)")
+                }
+            }
+            if theme != .material {
+                let center = NSRect(x: 20, y: 13, width: 25, height: 24)
+                let rightOrbit = NSRect(x: 50, y: 17, width: 5, height: 12)
+                let outerGlow = NSRect(x: 54.25, y: 24, width: 1.5, height: 2)
+                let steady = render(view)
+                view.startCheckComet()
+                let moving = render(view)
+                view.visibilityChanged(reset: true)
+                assert(containsColor(palette.memory(.flooded), in: steady, region: outerGlow, minimumAlpha: 0.35),
+                       "Full load should glow before comet engagement")
+                assert(!containsColor(.white, in: steady, region: rightOrbit, minimumAlpha: 0.9)
+                       && containsColor(.white, in: moving, region: rightOrbit, minimumAlpha: 0.9),
+                       "The pinned comet should draw a white-hot head")
+                assert(pixels(of: steady, region: center, minimumAlpha: 0)
+                       == pixels(of: moving, region: center, minimumAlpha: 0),
+                       "The pinned comet should leave the 100 readout and label steady")
+            }
+        }
+    }
+
+    @MainActor private static func render(_ view: NSView, scale: Int = 3) -> NSBitmapImageRep {
         let size = view.bounds.size
-        let scale = 3
         let width = Int(size.width.rounded(.up))
         let height = Int(size.height.rounded(.up))
         let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * scale, pixelsHigh: height * scale,
@@ -796,7 +922,7 @@ SWIFT
 source_files=()
 for source in "$repo_root"/Sources/Dockside/*.swift; do
     case "$source" in
-        */Usage.swift|*/BubblePanel.swift|*/main.swift) continue ;;
+        */Usage.swift|*/BubblePanel.swift|*/SystemStatsView.swift|*/main.swift) continue ;;
     esac
     source_files+=("$source")
 done

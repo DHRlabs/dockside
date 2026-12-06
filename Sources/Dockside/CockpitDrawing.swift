@@ -2,16 +2,6 @@ import AppKit
 
 /// Shared instrument drawing for the usage bubble and system strip.
 enum CockpitDraw {
-    /// How lit tick `index` of `count` is for a fill `fraction` of the whole. A partly
-    /// covered leading tick takes its coverage as alpha with a 0.35 floor, so the fill
-    /// still reads honestly; an uncovered tick is 0.
-    static func litAlpha(index: Int, count: Int, fraction: Double) -> CGFloat {
-        let coverage = min(1, max(0, fraction)) * Double(count) - Double(index)
-        if coverage >= 1 { return 1 }
-        if coverage <= 0 { return 0 }
-        return CGFloat(max(0.35, coverage))
-    }
-
     /// A line with round caps whose cap ends stay inside `from`...`to`.
     static func roundTick(from: NSPoint, to: NSPoint, width: CGFloat, color: NSColor) {
         let length = hypot(to.x - from.x, to.y - from.y)
