@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import os
 
 struct ClaudeResponse: Decodable, Sendable {
     let fiveHour: ClaudeWindow?
@@ -69,6 +70,7 @@ struct ClaudeDesktopUsageCache: Sendable {
     struct Reading: Sendable {
         let response: ClaudeResponse
         let savedAt: Date
+        let savedAtSpec: (seconds: Int, nanoseconds: Int)
     }
 
     struct Scan: Sendable {
@@ -82,7 +84,6 @@ struct ClaudeDesktopUsageCache: Sendable {
 
     static let headerBytes = 24
     static let maxEntryBytes = 512 * 1024
-    static let maxEntriesExamined = 400
     static let maxKeyBytes = 8 * 1024
     static let maxDecompressedBytes = 256 * 1024
 
@@ -91,54 +92,119 @@ struct ClaudeDesktopUsageCache: Sendable {
     private static let zstdMagic: [UInt8] = [0x28, 0xb5, 0x2f, 0xfd]
     private static let eofBytes = 24
     private static let keySHA256Bytes = 32
+    private static let modificationDateTolerance: TimeInterval = 1
+
+    private enum Entry {
+        case other
+        case usage(Reading?)
+    }
+
+    private struct ScanState {
+        var knownEntries: Set<URL> = []
+        var lastScanStarted: Date?
+        var lastSavedAtSpec: (seconds: Int, nanoseconds: Int)?
+    }
 
     let directory: URL
+    let organizationID: String?
+    private let scanState = OSAllocatedUnfairLock(initialState: ScanState())
 
-    init(directory: URL = ClaudeDesktopUsageCache.defaultDirectory) {
+    init(directory: URL = ClaudeDesktopUsageCache.defaultDirectory, organizationID: String? = nil) {
         self.directory = directory
+        let trimmed = organizationID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.organizationID = trimmed?.isEmpty == true ? nil : trimmed
     }
 
-    func read() -> Scan {
-        let entries = recentEntries()
-        for (index, entry) in entries.enumerated() {
-            if let reading = reading(from: entry) {
-                return Scan(reading: reading, filesScanned: index + 1)
+    func read(now: () -> Date = Date.init) -> Scan {
+        scanState.withLock { state in
+            let scanStarted = now()
+            var freshest: (url: URL, reading: Reading)?
+            var filesScanned = 0
+
+            func inspect(_ url: URL) {
+                filesScanned += 1
+                switch entry(at: url) {
+                case .other:
+                    state.knownEntries.remove(url)
+                case .usage(let reading):
+                    state.knownEntries.insert(url)
+                    guard let reading else { return }
+                    if let current = freshest {
+                        let isNewer = reading.savedAtSpec > current.reading.savedAtSpec
+                        let winsTie = reading.savedAtSpec == current.reading.savedAtSpec
+                            && url.lastPathComponent < current.url.lastPathComponent
+                        guard isNewer || winsTie else { return }
+                    }
+                    freshest = (url, reading)
+                }
             }
+
+            let inspectedKnownURLs = state.knownEntries
+            for url in inspectedKnownURLs { inspect(url) }
+
+            // If the latest remembered reading disappeared or regressed, older files can win again.
+            // Start the overlap at the previous enumeration's start to cover concurrent cache writes.
+            let regressed = state.lastSavedAtSpec.map { previous in
+                freshest.map { $0.reading.savedAtSpec < previous } ?? true
+            } ?? false
+            var modifiedSince: Date?
+            if let lastScanStarted = state.lastScanStarted, scanStarted >= lastScanStarted, !regressed {
+                modifiedSince = lastScanStarted.addingTimeInterval(-2)
+            }
+            // Directory dates are approximate. Rank decoded entries by the descriptor's exact mtime.
+            let candidateCutoff = freshest?.reading.savedAt.addingTimeInterval(-Self.modificationDateTolerance)
+            if let entries = recentEntries(modifiedSince: modifiedSince, candidateCutoff: candidateCutoff,
+                                           excluding: inspectedKnownURLs) {
+                for (url, modified) in entries {
+                    if let freshest,
+                       modified < freshest.reading.savedAt.addingTimeInterval(-Self.modificationDateTolerance) {
+                        break
+                    }
+                    inspect(url)
+                }
+                state.lastScanStarted = scanStarted
+                state.lastSavedAtSpec = freshest?.reading.savedAtSpec
+            }
+            return Scan(reading: freshest?.reading, filesScanned: filesScanned)
         }
-        return Scan(reading: nil, filesScanned: entries.count)
     }
 
-    private func recentEntries() -> [URL] {
+    private func recentEntries(modifiedSince: Date?, candidateCutoff: Date?,
+                               excluding inspectedKnownURLs: Set<URL>) -> [(URL, Date)]? {
         let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
-        ) else { return [] }
+        ) else { return nil }
 
         return files.compactMap { url -> (URL, Date)? in
             guard url.lastPathComponent.hasSuffix("_0"),
+                  !inspectedKnownURLs.contains(url),
                   let values = try? url.resourceValues(forKeys: keys),
                   values.isRegularFile == true,
                   let size = values.fileSize,
                   size > Self.headerBytes, size <= Self.maxEntryBytes,
-                  let modified = values.contentModificationDate
+                  let modified = values.contentModificationDate,
+                  modifiedSince.map({ modified >= $0 }) ?? true,
+                  candidateCutoff.map({ modified >= $0 }) ?? true
             else { return nil }
             return (url, modified)
         }
         .sorted { $0.1 > $1.1 }
-        .prefix(Self.maxEntriesExamined)
-        .map(\.0)
     }
 
-    private func reading(from entry: URL) -> Reading? {
-        guard let handle = try? FileHandle(forReadingFrom: entry) else { return nil }
+    private func entry(at url: URL) -> Entry {
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return .other }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
 
         var originalInfo = stat()
-        guard fstat(handle.fileDescriptor, &originalInfo) == 0,
+        guard fstat(descriptor, &originalInfo) == 0,
+              originalInfo.st_mode & S_IFMT == S_IFREG,
               originalInfo.st_size >= off_t(Self.headerBytes),
               originalInfo.st_size <= off_t(Self.maxEntryBytes)
-        else { return nil }
+        else { return .other }
 
         // Read exactly the fixed header and its declared key; a short key must
         // never make this prefix read spill into an unrelated response body.
@@ -148,9 +214,13 @@ struct ClaudeDesktopUsageCache: Sendable {
               let keyData = try? handle.read(upToCount: keyLength),
               keyData.count == keyLength,
               let key = String(bytes: keyData, encoding: .utf8),
-              Self.isUsageEndpoint(key)
-        else { return nil }
+              Self.isUsageEndpoint(key, organizationID: organizationID)
+        else { return .other }
 
+        return .usage(reading(from: handle, originalInfo: originalInfo, keyLength: keyLength))
+    }
+
+    private func reading(from handle: FileHandle, originalInfo: stat, keyLength: Int) -> Reading? {
         let bodyStart = Self.headerBytes + keyLength
         do {
             try handle.seek(toOffset: UInt64(originalInfo.st_size - off_t(Self.eofBytes)))
@@ -215,18 +285,21 @@ struct ClaudeDesktopUsageCache: Sendable {
         let savedAt = Date(timeIntervalSince1970:
             TimeInterval(originalInfo.st_mtimespec.tv_sec)
             + TimeInterval(originalInfo.st_mtimespec.tv_nsec) / 1_000_000_000)
-        return Reading(response: response, savedAt: savedAt)
+        return Reading(response: response, savedAt: savedAt,
+                       savedAtSpec: (originalInfo.st_mtimespec.tv_sec, originalInfo.st_mtimespec.tv_nsec))
     }
 
-    private static func isUsageEndpoint(_ key: String) -> Bool {
+    private static func isUsageEndpoint(_ key: String, organizationID: String? = nil) -> Bool {
         let prefix = "1/0/https://claude.ai/api/organizations/"
         guard key.hasPrefix(prefix) else { return false }
         let suffix = key.dropFirst(prefix.count)
         let path = suffix.prefix { $0 != "?" && $0 != "#" }
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
         let remainder = suffix.dropFirst(path.count)
-        return components.count == 2 && !components[0].isEmpty && components[1] == "usage"
-            && (remainder.isEmpty || remainder.first == "?")
+        guard components.count == 2, !components[0].isEmpty, components[1] == "usage",
+              remainder.isEmpty || remainder.first == "?" else { return false }
+        guard let organizationID else { return true }
+        return components[0].caseInsensitiveCompare(organizationID) == .orderedSame
     }
 
     private static func keyLength(in header: [UInt8]) -> Int? {

@@ -146,12 +146,14 @@ struct UsageReading: Equatable {
 @MainActor
 final class UsagePoller {
     private let onReadings: ([UsageReading]) -> Void
+    private let defaults: UserDefaults
     private var claudeTimer: Timer?
     private var feedTimer: Timer?
     private var antigravityTimer: Timer?
     private var claudeTask: Task<Void, Never>?
     private var feedTask: Task<Void, Never>?
     private var antigravityTask: Task<Void, Never>?
+    private var claudeCache: ClaudeDesktopUsageCache
     private var claudeReadings: [UsageReading]
     private var feedReadings: [UsageReading] = []
     private var antigravityReadings: [UsageReading] = []
@@ -161,8 +163,13 @@ final class UsagePoller {
         UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400, account: UsageClient.claudeAccount)
     ]
 
-    init(onReadings: @escaping ([UsageReading]) -> Void) {
+    init(defaults: UserDefaults = .standard,
+         claudeCacheDirectory: URL = ClaudeDesktopUsageCache.defaultDirectory,
+         onReadings: @escaping ([UsageReading]) -> Void) {
+        self.defaults = defaults
         self.onReadings = onReadings
+        claudeCache = ClaudeDesktopUsageCache(directory: claudeCacheDirectory,
+                                              organizationID: UsageClient.claudeOrganizationID(in: defaults))
         claudeReadings = Self.emptyClaude
     }
 
@@ -190,30 +197,35 @@ final class UsagePoller {
 
     private func fetchClaude() {
         guard claudeTask == nil else { return }
-        claudeTask = Task {
-            let result = await UsageClient.fetchClaude()
+        let organizationID = UsageClient.claudeOrganizationID(in: defaults)
+        let organizationChanged = claudeCache.organizationID != organizationID
+        if organizationChanged {
+            claudeCache = ClaudeDesktopUsageCache(directory: claudeCache.directory, organizationID: organizationID)
+            claudeReadings = Self.emptyClaude
+        }
+        claudeTask = Task { [claudeCache] in
+            let result = await UsageClient.fetchClaude(cache: claudeCache)
             guard !Task.isCancelled else { return }
             claudeTask = nil
-            switch result {
-            case .readings(let readings):
-                claudeReadings = readings
-            case .unavailable:
-                // ponytail: reader scans only the newest 400 cache entries, so a fresh launch after long idle can start blank until Claude is used.
-                break
+            guard UsageClient.claudeOrganizationID(in: defaults) == organizationID else {
+                fetchClaude()
+                return
             }
-            publish()
+            claudeReadings = UsageClient.claudeReadings(after: result, previous: claudeReadings)
             claudeTimer?.invalidate()
             claudeTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.fetchClaude() }
             }
+            publish()
         }
+        if organizationChanged { publish() }
     }
 
     private func fetchFeed() {
         guard feedTask == nil else { return }
         feedTask = Task {
-            if let url = UsageClient.feedURL {
-                let names = UsageClient.feedAccountNames
+            if let url = UsageClient.feedURL(in: defaults) {
+                let names = UsageClient.feedAccountNames(in: defaults)
                 let accounts = await UsageClient.fetchFeed(from: url)
                 guard !Task.isCancelled else { return }
                 if let accounts {
@@ -236,7 +248,7 @@ final class UsagePoller {
     private func fetchAntigravity() {
         guard antigravityTask == nil else { return }
         antigravityTask = Task {
-            let result = await UsageClient.fetchAntigravity()
+            let result = await UsageClient.fetchAntigravity(defaults: defaults)
             guard !Task.isCancelled else { return }
             antigravityTask = nil
             antigravityReadings = UsageClient.antigravityReadings(after: result, previous: antigravityReadings)
@@ -249,10 +261,15 @@ final class UsagePoller {
     }
 
     private func publish() {
-        if !antigravityReadings.isEmpty && UsageClient.feedCoversAntigravity {
+        let feedURL = UsageClient.feedURL(in: defaults)
+        let feedAccountNames = UsageClient.feedAccountNames(in: defaults)
+        if feedURL == nil { feedReadings = [] }
+        if !antigravityReadings.isEmpty && UsageClient.feedCoversAntigravity(url: feedURL, names: feedAccountNames) {
             antigravityReadings = []
         }
-        let readings = claudeReadings + feedReadings + antigravityReadings
+        let readings = UsageClient.mergedReadings(localClaude: claudeReadings, feed: feedReadings,
+                                                  feedURL: feedURL, feedAccountNames: feedAccountNames)
+            + antigravityReadings
         guard lastPublished != readings else { return }
         lastPublished = readings
         onReadings(readings)
@@ -265,9 +282,9 @@ private enum UsageClient {
         case unavailable
     }
 
-    /// Optional Codex feed, set with `defaults write com.dhrlabs.dockside UsageFeedURL <url>`.
-    static var feedURL: URL? {
-        validatedFeedURL(UserDefaults.standard.string(forKey: "UsageFeedURL"))
+    /// Optional usage feed, set with `defaults write com.dhrlabs.dockside UsageFeedURL <url>`.
+    static func feedURL(in defaults: UserDefaults) -> URL? {
+        validatedFeedURL(defaults.string(forKey: "UsageFeedURL"))
     }
 
     static func validatedFeedURL(_ text: String?) -> URL? {
@@ -303,15 +320,30 @@ private enum UsageClient {
         }
     }
 
-    /// Account key of the main Claude readings; feed accounts are keyed "feed:<name>".
+    /// Account key shared by the desktop cache and the main Claude feed account.
     static let claudeAccount = "claude"
 
-    static func fetchClaude() async -> ReadResult {
+    static func claudeOrganizationID(in defaults: UserDefaults) -> String? {
+        guard let id = defaults.string(forKey: "ClaudeOrganizationID")?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+        return id.lowercased()
+    }
+
+    static func fetchClaude(cache: ClaudeDesktopUsageCache) async -> ReadResult {
         let scan = await Task.detached(priority: .utility) {
-            ClaudeDesktopUsageCache().read()
+            cache.read()
         }.value
         guard let cached = scan.reading else { return .unavailable }
         return .readings(claudeReadings(from: cached.response, observedAt: cached.savedAt))
+    }
+
+    static func claudeReadings(after result: ReadResult, previous: [UsageReading]) -> [UsageReading] {
+        guard case .readings(let readings) = result,
+              let observedAt = latestObservation(in: readings) else { return previous }
+        if let previousObservedAt = latestObservation(in: previous), previousObservedAt > observedAt {
+            return previous
+        }
+        return readings
     }
 
     fileprivate static func claudeReadings(from response: ClaudeResponse, observedAt: Date) -> [UsageReading] {
@@ -349,8 +381,8 @@ private enum UsageClient {
     }
 
     /// Feed accounts to show, in order, from `defaults write com.dhrlabs.dockside UsageFeedAccounts "Codex,Work"`.
-    static var feedAccountNames: [String] {
-        accountNames(from: UserDefaults.standard.string(forKey: "UsageFeedAccounts"))
+    static func feedAccountNames(in defaults: UserDefaults) -> [String] {
+        accountNames(from: defaults.string(forKey: "UsageFeedAccounts"))
     }
 
     static func accountNames(from text: String?) -> [String] {
@@ -368,8 +400,41 @@ private enum UsageClient {
         names.flatMap { readings(from: accounts, name: $0) }
     }
 
-    static var feedCoversAntigravity: Bool {
-        feedCoversAntigravity(url: feedURL, names: feedAccountNames)
+    static func mergedReadings(localClaude: [UsageReading], feed: [UsageReading], feedURL: URL?,
+                               feedAccountNames: [String], now: Date = Date()) -> [UsageReading] {
+        guard feedURL != nil else { return localClaude }
+        let otherFeed = feed.filter { $0.account != claudeAccount }
+        guard let claudeIndex = feedAccountNames.firstIndex(where: { $0.lowercased() == claudeAccount }) else {
+            return localClaude + otherFeed
+        }
+
+        let feedClaude = feed.filter { $0.account == claudeAccount }
+        let localIsCurrent = localClaude.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
+        let feedIsCurrent = feedClaude.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
+        let claude: [UsageReading]
+        if localIsCurrent != feedIsCurrent {
+            claude = localIsCurrent ? localClaude : feedClaude
+        } else if let localAt = latestObservation(in: localClaude),
+                  latestObservation(in: feedClaude).map({ localAt > $0 }) ?? true {
+            claude = localClaude
+        } else {
+            claude = feedClaude.isEmpty ? localClaude : feedClaude
+        }
+        let precedingAccounts = Set(feedAccountNames[..<claudeIndex].map { "feed:\($0.lowercased())" })
+        var beforeClaude: [UsageReading] = []
+        var afterClaude: [UsageReading] = []
+        for reading in otherFeed {
+            if let account = reading.account, precedingAccounts.contains(account.lowercased()) {
+                beforeClaude.append(reading)
+            } else {
+                afterClaude.append(reading)
+            }
+        }
+        return beforeClaude + claude + afterClaude
+    }
+
+    private static func latestObservation(in readings: [UsageReading]) -> Date? {
+        readings.compactMap { $0.stateIsOK ? $0.observedAt : nil }.max()
     }
 
     static func feedCoversAntigravity(url: URL?, names: [String]) -> Bool {
@@ -382,8 +447,10 @@ private enum UsageClient {
         return previous
     }
 
-    static func fetchAntigravity(at path: String? = nil, timeout: Duration = .seconds(15)) async -> ReadResult {
-        guard !feedCoversAntigravity, !Task.isCancelled else { return .unavailable }
+    static func fetchAntigravity(at path: String? = nil, timeout: Duration = .seconds(15),
+                                 defaults: UserDefaults = .standard) async -> ReadResult {
+        guard !feedCoversAntigravity(url: feedURL(in: defaults), names: feedAccountNames(in: defaults)),
+              !Task.isCancelled else { return .unavailable }
         let run = OSAllocatedUnfairLock(initialState: AntigravityRun())
         return await withTaskCancellationHandler {
             await Task.detached(priority: .utility) { () -> ReadResult in
@@ -607,17 +674,20 @@ private enum UsageClient {
 
     private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {
         let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
-        let accountID = "feed:\(name)"
         let provider: UsageReading.Provider
         switch (account?.name ?? name).lowercased() {
+        case "claude": provider = .claude
         case "codex": provider = .codex
         case "gemini", "antigravity": provider = .gemini
         default: provider = .feed(colorHex: account?.color)
         }
+        let displayName = provider == .claude ? "Claude" : name
+        let accountID = provider == .claude ? claudeAccount : "feed:\(name)"
         guard let account else {
-            return [UsageReading.empty(name, provider: provider, account: accountID)]
+            return [UsageReading.empty(displayName, provider: provider, account: accountID,
+                                       isAnthropicFeedAccount: provider == .claude)]
         }
-        let isAnthropic = account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
+        let isAnthropic = provider == .claude || account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
         let observedAt = UsageDate.parse(account.at)
         let windows = (account.windows ?? []).compactMap { window -> (FeedWindow, TimeInterval, Int)? in
             switch window.label {
@@ -632,9 +702,9 @@ private enum UsageClient {
         let rows = windows.map { window, duration, order -> UsageReading in
             let label: String
             switch order {
-            case 0: label = "\(name) 5h"
-            case 2: label = "\(name) Fable"
-            default: label = name
+            case 0: label = "\(displayName) 5h"
+            case 2: label = "\(displayName) Fable"
+            default: label = displayName
             }
             return UsageReading(label: label, provider: provider,
                          duration: duration, used: window.used,
@@ -647,7 +717,7 @@ private enum UsageClient {
         // without it: with no five-hour and no weekly window the account keeps its
         // one empty meter, and the Fable row follows it in the hover card only.
         guard rows.contains(where: { !$0.hoverOnly }) else {
-            return [UsageReading.empty(name, provider: provider, account: accountID, bankedResets: account.resets,
+            return [UsageReading.empty(displayName, provider: provider, account: accountID, bankedResets: account.resets,
                                        isAnthropicFeedAccount: isAnthropic)] + rows
         }
         return rows

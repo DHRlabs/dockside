@@ -78,6 +78,265 @@ private func hexOf(_ color: NSColor) -> String {
                   Int((color.blueComponent * 255).rounded()))
 }
 
+private func usageCacheEntry(key: String, used: Int, directory: URL) throws -> Data {
+    let input = directory.appendingPathComponent("payload.json")
+    try Data("""
+    {"seven_day":{"utilization":\(used),"resets_at":"2099-11-17T01:00:00Z"}}
+    """.utf8).write(to: input)
+    let zstd = Process()
+    let paths = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"]
+    guard let executable = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        fatalError("zstd is required to generate the Claude cache fixtures")
+    }
+    zstd.executableURL = URL(fileURLWithPath: executable)
+    zstd.arguments = ["-q", "-c", input.path]
+    let output = Pipe()
+    zstd.standardOutput = output
+    try zstd.run()
+    let body = output.fileHandleForReading.readDataToEndOfFile()
+    zstd.waitUntilExit()
+    precondition(zstd.terminationStatus == 0 && !body.isEmpty)
+
+    var entry = Data()
+    func appendLE<T: FixedWidthInteger>(_ value: T) {
+        withUnsafeBytes(of: value.littleEndian) { entry.append(contentsOf: $0) }
+    }
+    func appendEOF(flags: UInt32, crc: UInt32) {
+        appendLE(UInt64(0xf4fa_6f45_970d_41d8))
+        appendLE(flags)
+        appendLE(crc)
+        appendLE(UInt32(0))
+        appendLE(UInt32(0))
+    }
+    let crc = ~body.reduce(UInt32.max) { accumulator, byte in
+        var value = accumulator ^ UInt32(byte)
+        for _ in 0..<8 { value = (value >> 1) ^ (value & 1 == 0 ? 0 : 0xedb8_8320) }
+        return value
+    }
+    appendLE(UInt64(0xfcfb_6d1b_a772_5c30))
+    appendLE(UInt32(5))
+    appendLE(UInt32(key.utf8.count))
+    appendLE(UInt64(0))
+    entry.append(contentsOf: key.utf8)
+    entry.append(body)
+    appendEOF(flags: 1, crc: crc)
+    appendEOF(flags: 0, crc: 0)
+    return entry
+}
+
+private func checkClaudeUsage(in directory: URL) async throws {
+    let files = FileManager.default
+    let orgA = "fixture-org-a"
+    let orgB = "fixture-org-b"
+    func fixture(_ org: String, _ used: Int) throws -> Data {
+        try usageCacheEntry(key: "1/0/https://claude.ai/api/organizations/\(org)/usage",
+                            used: used, directory: directory)
+    }
+    func write(_ data: Data, to url: URL, at modified: Date) throws {
+        try data.write(to: url, options: .atomic)
+        try files.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+    }
+    func write(_ data: Data, to url: URL, at modified: timespec) throws {
+        try data.write(to: url, options: .atomic)
+        precondition(utimensat(AT_FDCWD, url.path, [modified, modified], 0) == 0)
+        var info = stat()
+        precondition(lstat(url.path, &info) == 0 && info.st_mtimespec.tv_sec == modified.tv_sec
+                     && info.st_mtimespec.tv_nsec == modified.tv_nsec, "Fixture filesystem lost mtime precision")
+    }
+    let feedAt = "2026-11-17T01:01:21Z"
+    let olderAt = UsageDate.parse(feedAt)!.addingTimeInterval(-3_600)
+    let older = try fixture(orgA.uppercased(), 68)
+    let other = try fixture(orgB, 98)
+    try write(older, to: directory.appendingPathComponent("org-a_0"), at: olderAt)
+    try write(other, to: directory.appendingPathComponent("org-b_0"), at: olderAt.addingTimeInterval(1))
+    let filtered = ClaudeDesktopUsageCache(directory: directory, organizationID: orgA)
+    assert(filtered.read().reading?.response.sevenDay?.utilization == 68)
+    assert(ClaudeDesktopUsageCache(directory: directory).read().reading?.response.sevenDay?.utilization == 98)
+    let whitespace = ClaudeDesktopUsageCache(directory: directory, organizationID: "  ")
+    assert(whitespace.organizationID == nil && whitespace.read().reading?.response.sevenDay?.utilization == 98)
+    let padded = ClaudeDesktopUsageCache(directory: directory, organizationID: " \(orgA)\n")
+    assert(padded.read().reading?.response.sevenDay?.utilization == 68)
+    guard case .readings(let olderLocal) = await UsageClient.fetchClaude(cache: filtered) else {
+        fatalError("Filtered cache reading did not reach the usage client")
+    }
+    print("Claude cache -> case-insensitive, trimmed org finds 68%; unset and whitespace-only org find 98%")
+
+    let crowded = directory.appendingPathComponent("crowded")
+    try files.createDirectory(at: crowded, withIntermediateDirectories: false)
+    let target = crowded.appendingPathComponent("org-a_0")
+    try write(older, to: target, at: olderAt)
+    for index in 1...450 {
+        try write(other, to: crowded.appendingPathComponent("unrelated-\(index)_0"),
+                  at: olderAt.addingTimeInterval(TimeInterval(index)))
+    }
+    let emptyCache = ClaudeDesktopUsageCache(directory: crowded, organizationID: "fixture-org-missing")
+    let scanStarted = Date()
+    let initialMiss = emptyCache.read(now: { scanStarted })
+    let repeatMiss = emptyCache.read(now: { scanStarted.addingTimeInterval(15) })
+    assert(initialMiss.filesScanned == 451 && initialMiss.reading == nil)
+    assert(repeatMiss.filesScanned == 0 && repeatMiss.reading == nil)
+    print("Claude cache -> org with no match scans 451 files initially and 0 on the next poll")
+
+    let rollbackTime = scanStarted.addingTimeInterval(-60)
+    let rollbackEntry = crowded.appendingPathComponent("clock-rollback_0")
+    try write(fixture("fixture-org-missing", 55), to: rollbackEntry, at: rollbackTime)
+    let rollback = emptyCache.read(now: { rollbackTime })
+    assert(rollback.reading?.response.sevenDay?.utilization == 55 && rollback.filesScanned == 1)
+    try files.removeItem(at: rollbackEntry)
+    print("Claude cache -> wall-clock rollback finds a matching file outside the previous scan overlap")
+
+    let cache = ClaudeDesktopUsageCache(directory: crowded, organizationID: orgA)
+    let refreshedSecond = Int(Date().timeIntervalSince1970) - 1
+    let refreshedSpec = timespec(tv_sec: refreshedSecond, tv_nsec: 500_000_000)
+    let refreshedAt = Date(timeIntervalSince1970: Double(refreshedSecond) + 0.5)
+    let full = cache.read(now: { refreshedAt.addingTimeInterval(-0.25) })
+    assert(full.filesScanned == 451 && full.reading?.response.sevenDay?.utilization == 68)
+    let updated = try fixture(orgA, 72)
+    try write(updated, to: target, at: refreshedSpec)
+    let incremental = cache.read(now: { refreshedAt })
+    assert(incremental.filesScanned == 1 && incremental.reading?.response.sevenDay?.utilization == 72)
+
+    let sameTimeTarget = crowded.appendingPathComponent("first-org-a_0")
+    try write(fixture(orgA, 74), to: sameTimeTarget, at: refreshedSpec)
+    let sameTime = cache.read(now: { refreshedAt.addingTimeInterval(0.1) })
+    assert(sameTime.filesScanned == 2 && sameTime.reading?.response.sevenDay?.utilization == 74)
+
+    let newTarget = crowded.appendingPathComponent("z-new-org-a_0")
+    let newerSpec = timespec(tv_sec: refreshedSecond, tv_nsec: refreshedSpec.tv_nsec + 50)
+    try write(fixture(orgA, 75), to: newTarget, at: newerSpec)
+    let next = cache.read(now: { refreshedAt.addingTimeInterval(0.2) })
+    assert(next.filesScanned == 3 && next.reading?.response.sevenDay?.utilization == 75)
+    assert(next.reading?.savedAt == sameTime.reading?.savedAt, "Fixture must exercise Date rounding")
+    guard case .readings(let newerLocal) = await UsageClient.fetchClaude(cache: cache) else {
+        fatalError("Incremental cache reading did not reach the usage client")
+    }
+    try write(updated, to: target, at: refreshedAt.addingTimeInterval(-30))
+    try write(older, to: crowded.appendingPathComponent("older-org-a_0"), at: refreshedAt.addingTimeInterval(-20))
+    try files.removeItem(at: sameTimeTarget)
+    try files.removeItem(at: newTarget)
+    let olderResult = await UsageClient.fetchClaude(cache: cache)
+    guard case .readings(let fallback) = olderResult, fallback.first?.used == 68 else {
+        fatalError("Deleting the newest entry did not rediscover the best older entry")
+    }
+    assert(UsageClient.claudeReadings(after: olderResult, previous: newerLocal) == newerLocal)
+    print("Claude cache -> rank 451 found; live update scans one file; equal and 50ns-newer mtimes both decode")
+    print("Claude polling -> older cache reading cannot replace the newer 75% reading")
+
+    let names = UsageClient.accountNames(from: "Claude,Work,Codex")
+    let feedURL = UsageClient.validatedFeedURL("https://example.invalid/feed")
+    let now = UsageDate.parse("2026-12-04T17:00:00Z")!
+    func merge(_ local: [UsageReading], _ json: String = sample, at time: Date? = nil) -> [UsageReading] {
+        UsageClient.mergedReadings(localClaude: local, feed: UsageClient.feedReadings(from: accounts(json), names: names),
+                                   feedURL: feedURL, feedAccountNames: names, now: time ?? now)
+    }
+    let merged = merge(olderLocal)
+    assert(describe(merged) == "Claude 5h=100 Claude=52 Work 5h=7 Work=3 Codex=61", describe(merged))
+    let claude = merged.filter { $0.account == UsageClient.claudeAccount }
+    assert(claude.count == 2 && claude.allSatisfy { $0.provider == .claude && $0.isAnthropicFeedAccount })
+    assert(hex(claude[1]) == "#E07850")
+    assert(hexOf(DocksidePalette(dark: true).fiveHour(claude[0].provider)) == "#FFB89D")
+    print("Claude,Work,Codex -> one Claude group; newer feed wins (weekly #E07850, 5h #FFB89D)")
+
+    let remainder = Array(merged.dropFirst(2))
+    assert(merge(newerLocal) == newerLocal + remainder)
+    let loggedOut = sample.replacingOccurrences(of: "\"name\":\"Claude\",\"state\":\"ok\"",
+                                                 with: "\"name\":\"Claude\",\"state\":\"logged_out\"")
+    assert(merge(olderLocal, loggedOut) == olderLocal + remainder)
+    assert(merge(olderLocal, "{\"accounts\":[]}").first == olderLocal.first)
+    let hoverOnly = """
+    {"accounts":[{"name":"Claude","state":"ok","at":"\(feedAt)","windows":[
+      {"label":"Fable","used":99,"resetsAt":"2099-11-20T11:00:00Z"}]}]}
+    """
+    assert(merge(olderLocal, hoverOnly).first == olderLocal.first)
+    let equalTime = sample.replacingOccurrences(of: feedAt, with: Date.ISO8601FormatStyle().format(olderAt))
+    assert(describe(merge(olderLocal, equalTime)) == describe(merged))
+    let expiredLocal = UsageDate.parse("2099-11-17T01:00:01Z")!
+    assert(merge(newerLocal, at: expiredLocal) == merged)
+    let otherNames = UsageClient.accountNames(from: "Work,Codex")
+    let otherFeed = UsageClient.feedReadings(from: accounts(sample), names: otherNames)
+    assert(UsageClient.mergedReadings(localClaude: olderLocal, feed: otherFeed, feedURL: feedURL,
+                                      feedAccountNames: otherNames, now: now) == olderLocal + remainder)
+    let mixedCase = UsageClient.accountNames(from: " cLaUdE , Work, Codex ")
+    let mixedFeed = UsageClient.feedReadings(from: accounts(sample), names: mixedCase)
+    assert(UsageClient.mergedReadings(localClaude: newerLocal, feed: mixedFeed, feedURL: feedURL,
+                                      feedAccountNames: mixedCase, now: now) == newerLocal + remainder)
+    let mixedMerged = UsageClient.mergedReadings(localClaude: olderLocal, feed: mixedFeed, feedURL: feedURL,
+                                                  feedAccountNames: mixedCase, now: now)
+    assert(mixedMerged == merged, describe(mixedMerged))
+    assert(UsageClient.feedReadings(from: accounts(hoverOnly), names: mixedCase).prefix(2).map(\.label)
+        == ["Claude", "Claude Fable"])
+    let workFirst = UsageClient.accountNames(from: "Work,Claude,Codex")
+    let workFirstFeed = UsageClient.feedReadings(from: accounts(sample), names: workFirst)
+    for feed in [workFirstFeed, mixedFeed] {
+        let workFirstMerged = UsageClient.mergedReadings(localClaude: olderLocal, feed: feed, feedURL: feedURL,
+                                                         feedAccountNames: workFirst, now: now)
+        assert(describe(workFirstMerged) == "Work 5h=7 Work=3 Claude 5h=100 Claude=52 Codex=61", describe(workFirstMerged))
+    }
+    let workFirstLocal = UsageClient.mergedReadings(localClaude: newerLocal, feed: workFirstFeed, feedURL: feedURL,
+                                                     feedAccountNames: workFirst, now: now)
+    assert(workFirstLocal == Array(remainder.prefix(2)) + newerLocal + Array(remainder.suffix(1)))
+    print("Claude merge -> newer local wins; logged-out and missing feed keep valid local; ties and expired local favor current feed")
+    print("Claude merge -> Work,Claude,Codex keeps Claude in the middle; mixed-case settings use canonical Claude labels")
+    await checkClaudePolling(in: directory, orgA: orgA, orgB: orgB)
+}
+
+private final class FixtureDefaults: UserDefaults {
+    var values: [String: String] = [:]
+
+    override func string(forKey defaultName: String) -> String? { values[defaultName] }
+}
+
+private extension UsagePoller {
+    func beginClaudeCheck() -> Task<Void, Never> {
+        fetchClaude()
+        return claudeTask!
+    }
+
+    func finishClaudeCheck() async {
+        await claudeTask?.value
+    }
+
+    func publishFeedCheck(_ readings: [UsageReading]? = nil) {
+        if let readings { feedReadings = readings }
+        publish()
+    }
+}
+
+@MainActor
+private func checkClaudePolling(in directory: URL, orgA: String, orgB: String) async {
+    let defaults = FixtureDefaults()
+    defaults.values["ClaudeOrganizationID"] = orgA.uppercased()
+    var published: [[UsageReading]] = []
+    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory) { published.append($0) }
+    defer { poller.stop() }
+
+    let oldOrgTask = poller.beginClaudeCheck()
+    defaults.values["ClaudeOrganizationID"] = orgB
+    await oldOrgTask.value
+    await poller.finishClaudeCheck()
+    assert(!published.joined().contains { $0.used == 68 }, "Poller published a result from the old org")
+    let local = published.last ?? []
+    assert(describe(local) == "Claude=98", "Poller did not immediately read the new org: \(describe(local))")
+    print("Claude polling -> a pending old-org result is discarded and the new org is read immediately")
+
+    defaults.values["UsageFeedURL"] = "https://example.invalid/feed"
+    defaults.values["UsageFeedAccounts"] = "Claude,Work,Codex"
+    let staleFeed = UsageClient.feedReadings(from: accounts(sample), names: ["Claude", "Work", "Codex"])
+    poller.publishFeedCheck(staleFeed)
+    assert(published.last == staleFeed, "Fixture must first publish Claude from the feed")
+    defaults.values["UsageFeedAccounts"] = "Work,Codex"
+    poller.publishFeedCheck()
+    assert(published.last == local + Array(staleFeed.dropFirst(2)), "Removed feed Claude survived in the published rows")
+
+    defaults.values["UsageFeedAccounts"] = "Claude,Work,Codex"
+    poller.publishFeedCheck(staleFeed)
+    assert(published.last == staleFeed)
+    defaults.values.removeValue(forKey: "UsageFeedURL")
+    poller.publishFeedCheck()
+    assert(published.last == local, "Deleted feed URL left stale feed rows visible")
+    print("Claude polling -> removing Claude or deleting the feed URL publishes one local Claude group")
+}
+
 @main
 struct FeedAccountsCheck {
     @MainActor
@@ -87,6 +346,7 @@ struct FeedAccountsCheck {
             fputs("TIMEOUT: check-feed-accounts hung\n", stderr)
             _exit(124)
         }
+        try! await checkClaudeUsage(in: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
         let all = accounts(sample)
         let unique = UsageClient.accountNames(from: " Work, codex, WORK, CoDeX, work ")
         assert(unique == ["Work", "codex"], "Expected one configured account per case-insensitive name")
@@ -523,4 +783,4 @@ for source in "$repo_root"/Sources/Dockside/*.swift; do
 done
 
 swiftc -module-cache-path "$temp_dir/modules" -parse-as-library "$temp_dir/FeedAccountsCheck.swift" "${source_files[@]}" -o "$temp_dir/check"
-"$temp_dir/check"
+"$temp_dir/check" "$temp_dir"

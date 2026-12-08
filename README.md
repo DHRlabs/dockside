@@ -75,11 +75,12 @@ To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Do
 ## Requirements and notes
 
 - **Claude meters** read the usage numbers the Claude desktop app already saves on your Mac. You need the Claude desktop app, and Homebrew `zstd` to decode them: `brew install zstd`.
+- Set `ClaudeOrganizationID` to select one organization from the desktop cache. An unset or blank value lets Dockside read the latest usage entry for any organization.
 - Dockside never asks for or reads keys, tokens, cookies, passwords, or keychain items. For Claude it reads only the saved usage numbers and nothing else from that app.
 - CPU, GPU, and RAM come from system counters. Temperature uses CPU sensor keys verified on Apple M5; other hardware may show `--`.
 - Accessibility is the only permission Dockside needs.
 
-### Optional Codex feed
+### Optional usage feed
 
 Point Dockside at a JSON feed you host:
 
@@ -107,7 +108,7 @@ Dockside reads the feed and local Claude cache every 15 seconds (and Antigravity
 }
 ```
 
-- `name` is matched exactly against the accounts you asked for; other accounts are ignored. `state` must be `ok` for the reading to count.
+- `name` is matched case-insensitively against the configured account names. `state` must be `ok` for the reading to count.
 - `at` is when the numbers were taken. `used` is a whole-number percent. `resetsAt` is when the window resets. Dates are ISO 8601.
 - Each account uses its `5 hours` and `week` windows, shown as `<name> 5h` and `<name>`.
 - An optional `Fable` window is a second weekly number for that model. It shows as `<name> Fable` in the hover card only, after the weekly row, and never in the bubble row.
@@ -120,7 +121,9 @@ To show more than one account, and to set the order:
 defaults write com.dhrlabs.dockside UsageFeedAccounts "Work,Codex"
 ```
 
-Unset or empty means `Codex` alone. An account with an optional `"color": "#RRGGBB"` field uses that color for its meters; without it, or with anything else there, the meters take a neutral color. Codex always keeps its teal. The color is used as given for both the percent text and the bar, so pick one that reads on light and dark backgrounds.
+Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid.
+
+Include `Claude` in `UsageFeedAccounts` to use the feed and desktop cache for the same Claude meters. Dockside shows the source with current usage and the newer reading when both are current. The Claude meters use their configured position and keep the same labels, colors, and icon. When the feed is disabled or its account list omits Claude, the local Claude meters appear first.
 
 ## Buttons from other apps
 
