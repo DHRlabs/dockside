@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import Foundation
 import os
@@ -8,6 +9,12 @@ struct BankedReset: Decodable, Equatable {
     let expiresAt: Date
 
     private enum CodingKeys: String, CodingKey { case kind, title, expiresAt }
+
+    init(kind: String, title: String, expiresAt: Date) {
+        self.kind = kind
+        self.title = title
+        self.expiresAt = expiresAt
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -48,7 +55,7 @@ struct UsageReading: Equatable {
     let account: String?
     /// True for the reading an account's weekly window made, the one meter a Fable sub-bar can sit under.
     let isWeekly: Bool
-    /// The account's banked resets, when supplied by the feed.
+    /// The account's banked resets, when supplied by the source.
     let bankedResets: [BankedReset]?
     let isAnthropicFeedAccount: Bool
 
@@ -105,8 +112,8 @@ struct UsageReading: Equatable {
     func resetLine(at now: Date = Date()) -> String? {
         guard isCurrent(at: now), let resetsAt else { return nil }
         let remaining = resetsAt.timeIntervalSince(now)
-        guard remaining > 0 else { return nil }
-        let minutes = max(1, Int(remaining / 60))
+        guard remaining > 0, let roundedMinutes = Int(exactly: (remaining / 60).rounded(.towardZero)) else { return nil }
+        let minutes = max(1, roundedMinutes)
         let days = minutes / (24 * 60)
         let hours = minutes % (24 * 60) / 60
         let remainder = minutes % 60
@@ -119,8 +126,8 @@ struct UsageReading: Equatable {
     func compactReset(at now: Date = Date()) -> String? {
         guard isCurrent(at: now), let resetsAt else { return nil }
         let remaining = resetsAt.timeIntervalSince(now)
-        guard remaining > 0 else { return nil }
-        let minutes = max(1, Int(remaining / 60))
+        guard remaining > 0, let roundedMinutes = Int(exactly: (remaining / 60).rounded(.towardZero)) else { return nil }
+        let minutes = max(1, roundedMinutes)
         if minutes >= 24 * 60 { return "\(minutes / (24 * 60))d" }
         if minutes >= 60 { return "\(minutes / 60)h" }
         return "\(minutes)m"
@@ -149,14 +156,17 @@ final class UsagePoller {
     private let defaults: UserDefaults
     private var claudeTimer: Timer?
     private var feedTimer: Timer?
+    private var codexTimer: Timer?
     private var antigravityTimer: Timer?
     private var claudeTask: Task<Void, Never>?
     private var feedTask: Task<Void, Never>?
+    private var codexTask: Task<Void, Never>?
     private var antigravityTask: Task<Void, Never>?
     private var claudeCache: ClaudeDesktopUsageCache
     private var claudeReadings: [UsageReading]
     private var feedReadings: [UsageReading] = []
     private var lastFeedURL: URL?
+    private var codexReadings: [UsageReading] = []
     private var antigravityReadings: [UsageReading] = []
     private var lastPublished: [UsageReading]?
 
@@ -178,21 +188,26 @@ final class UsagePoller {
         publish()
         fetchClaude()
         fetchFeed()
+        fetchCodex()
         fetchAntigravity()
     }
 
     func stop() {
         claudeTimer?.invalidate()
         feedTimer?.invalidate()
+        codexTimer?.invalidate()
         antigravityTimer?.invalidate()
         claudeTimer = nil
         feedTimer = nil
+        codexTimer = nil
         antigravityTimer = nil
         claudeTask?.cancel()
         feedTask?.cancel()
+        codexTask?.cancel()
         antigravityTask?.cancel()
         claudeTask = nil
         feedTask = nil
+        codexTask = nil
         antigravityTask = nil
     }
 
@@ -251,6 +266,21 @@ final class UsagePoller {
         if lastFeedURL != url { publish() }
     }
 
+    private func fetchCodex(at path: String? = nil) {
+        guard codexTask == nil else { return }
+        codexTask = Task {
+            let result = await UsageClient.fetchCodex(at: path)
+            guard !Task.isCancelled else { return }
+            codexTask = nil
+            codexReadings = UsageClient.codexReadings(after: result, previous: codexReadings)
+            codexTimer?.invalidate()
+            codexTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.fetchCodex() }
+            }
+            publish()
+        }
+    }
+
     private func fetchAntigravity(at path: String? = nil) {
         guard antigravityTask == nil else { return }
         antigravityTask = Task {
@@ -277,7 +307,7 @@ final class UsagePoller {
         if !antigravityReadings.isEmpty && UsageClient.feedCoversAntigravity(url: feedURL, names: feedAccountNames) {
             antigravityReadings = []
         }
-        let readings = UsageClient.mergedReadings(localClaude: claudeReadings, feed: feedReadings,
+        let readings = UsageClient.mergedReadings(localClaude: claudeReadings, localCodex: codexReadings, feed: feedReadings,
                                                   feedURL: feedURL, feedAccountNames: feedAccountNames)
             + antigravityReadings
         guard lastPublished != readings else { return }
@@ -332,6 +362,7 @@ private enum UsageClient {
 
     /// Account key shared by the desktop cache and the main Claude feed account.
     static let claudeAccount = "claude"
+    static let codexAccount = "codex"
 
     static func claudeOrganizationID(in defaults: UserDefaults) -> String? {
         guard let id = defaults.string(forKey: "ClaudeOrganizationID")?
@@ -431,28 +462,41 @@ private enum UsageClient {
         }
     }
 
-    static func mergedReadings(localClaude: [UsageReading], feed: [UsageReading], feedURL: URL?,
+    static func mergedReadings(localClaude: [UsageReading], localCodex: [UsageReading] = [],
+                               feed: [UsageReading], feedURL: URL?,
                                feedAccountNames: [String], now: Date = Date()) -> [UsageReading] {
-        guard feedURL != nil else { return localClaude }
-        guard let claudeIndex = feedAccountNames.firstIndex(where: { $0.lowercased() == claudeAccount }) else {
-            return localClaude + configuredFeedReadings(feed, names: feedAccountNames)
+        let currentLocalCodex = localCodex.filter { !$0.hoverOnly && $0.isCurrent(at: now) }
+        guard feedURL != nil else { return localClaude + currentLocalCodex }
+        let accounts = feedAccountNames.map { $0.lowercased() }
+        let includesClaude = accounts.contains(claudeAccount)
+        let claude = includesClaude
+            ? preferredClaudeReadings(local: localClaude, feed: configuredFeedReadings(feed, names: [claudeAccount]), now: now)
+            : localClaude
+        let codexAfterClaude = accounts.contains(codexAccount) ? [] : currentLocalCodex
+        let first = includesClaude ? [] : claude + codexAfterClaude
+        return first + feedAccountNames.flatMap { name -> [UsageReading] in
+            switch name.lowercased() {
+            case claudeAccount:
+                return claude + codexAfterClaude
+            case codexAccount where !currentLocalCodex.isEmpty:
+                return currentLocalCodex
+            default:
+                return configuredFeedReadings(feed, names: [name])
+            }
         }
+    }
 
-        let feedClaude = feed.filter { $0.account == claudeAccount }
-        let localIsCurrent = localClaude.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
-        let feedIsCurrent = feedClaude.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
-        let claude: [UsageReading]
+    private static func preferredClaudeReadings(local: [UsageReading], feed: [UsageReading], now: Date) -> [UsageReading] {
+        let localIsCurrent = local.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
+        let feedIsCurrent = feed.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
         if localIsCurrent != feedIsCurrent {
-            claude = localIsCurrent ? localClaude : feedClaude
-        } else if let localAt = latestObservation(in: localClaude),
-                  latestObservation(in: feedClaude).map({ localAt > $0 }) ?? true {
-            claude = localClaude
-        } else {
-            claude = feedClaude.isEmpty ? localClaude : feedClaude
+            return localIsCurrent ? local : feed
         }
-        let beforeClaude = configuredFeedReadings(feed, names: feedAccountNames[..<claudeIndex])
-        let afterClaude = configuredFeedReadings(feed, names: feedAccountNames.dropFirst(claudeIndex + 1))
-        return beforeClaude + claude + afterClaude
+        if let localAt = latestObservation(in: local),
+           latestObservation(in: feed).map({ localAt > $0 }) ?? true {
+            return local
+        }
+        return feed.isEmpty ? local : feed
     }
 
     private static func latestObservation(in readings: [UsageReading]) -> Date? {
@@ -461,6 +505,153 @@ private enum UsageClient {
 
     static func feedCoversAntigravity(url: URL?, names: [String]) -> Bool {
         url != nil && names.contains { ["gemini", "antigravity"].contains($0.lowercased()) }
+    }
+
+    static func codexReadings(after result: ReadResult, previous: [UsageReading],
+                              now: Date = Date()) -> [UsageReading] {
+        if case .readings(let readings) = result {
+            let current = readings.filter { $0.isCurrent(at: now) }
+            if !current.isEmpty { return current }
+        }
+        return previous.filter { $0.isCurrent(at: now) }
+    }
+
+    static func fetchCodex(at path: String? = nil, timeout: Duration = .seconds(15)) async -> ReadResult {
+        guard !Task.isCancelled else { return .unavailable }
+        let run = OSAllocatedUnfairLock(initialState: CLIRun())
+        let result = await withTaskCancellationHandler {
+            await Task.detached(priority: .utility) { () -> ReadResult in
+                guard let path = path ?? codexPath(),
+                      let output = await codexOutput(at: path, run: run, timeout: timeout) else { return .unavailable }
+                return parseCodex(output, now: Date())
+            }.value
+        } onCancel: {
+            run.withLock { state in
+                state.cancelled = true
+                state.terminate(using: SIGTERM)
+            }
+        }
+        return Task.isCancelled ? .unavailable : result
+    }
+
+    static func codexPath() -> String? { usageCLIPath(named: "codex") }
+
+    // App-server keeps stdout open after answering. Read only through the rate-limit reply.
+    static func codexOutput(at path: String, run: OSAllocatedUnfairLock<CLIRun>,
+                            timeout: Duration = .seconds(15)) async -> Data? {
+        guard let output = usagePipe() else { return nil }
+        guard let input = usagePipe(nonblockingRead: false) else {
+            close(output.read)
+            close(output.write)
+            return nil
+        }
+        let deadline = SuspendingClock.now + timeout
+        // The npm launcher uses /usr/bin/env to find Node, even when Dockside starts outside a shell.
+        let inheritedPath = getenv("PATH").map { String(cString: $0) } ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        let searchPath = ([inheritedPath] + usageCLIDirectories).joined(separator: ":")
+        let launched = fcntl(input.write, F_SETNOSIGPIPE, 1) != -1
+            && fcntl(input.write, F_SETFL, O_NONBLOCK) != -1
+            && spawnUsageCLI(at: path, arguments: ["app-server"], input: input, output: output,
+                             searchPath: searchPath, run: run)
+        close(input.read)
+        close(output.write)
+
+        func collect() async -> Data? {
+            let requests = """
+                {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"dockside","version":"0.1.0"}}}
+                {"jsonrpc":"2.0","method":"initialized"}
+                {"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}
+
+                """
+            // The full handshake fits in one atomic pipe write.
+            let bytes = Data(requests.utf8)
+            let written = bytes.withUnsafeBytes { buffer in
+                var count: Int
+                repeat { count = Darwin.write(input.write, buffer.baseAddress, buffer.count) } while count == -1 && errno == EINTR
+                return count
+            }
+            guard written == bytes.count else { return nil }
+
+            let decoder = JSONDecoder()
+            var pending = Data()
+            var received = 0
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            let limit = 1024 * 1024
+            while received < limit && !Task.isCancelled && !run.withLock({ $0.cancelled }) && SuspendingClock.now < deadline {
+                let count = buffer.withUnsafeMutableBytes {
+                    Darwin.read(output.read, $0.baseAddress, min($0.count, limit - received))
+                }
+                if count > 0 {
+                    received += count
+                    pending.append(contentsOf: buffer.prefix(count))
+                    while let newline = pending.firstIndex(of: 0x0A) {
+                        let line = pending.prefix(upTo: newline)
+                        if (try? decoder.decode(CodexReply.ID.self, from: line))?.id == 2 { return line }
+                        pending.removeSubrange(pending.startIndex...newline)
+                    }
+                } else if count == 0 {
+                    return (try? decoder.decode(CodexReply.ID.self, from: pending))?.id == 2 ? pending : nil
+                } else if errno == EINTR {
+                    continue
+                } else if errno == EAGAIN {
+                    try? await Task.sleep(for: .milliseconds(20))
+                } else {
+                    return nil
+                }
+            }
+            return nil
+        }
+
+        let reply = launched ? await collect() : nil
+        close(input.write)
+        close(output.read)
+        if launched { await terminateAndReap(run, using: SIGTERM) }
+        return reply
+    }
+
+    static func parseCodex(_ output: Data, now: Date) -> ReadResult {
+        guard let reply = try? JSONDecoder().decode(CodexReply.self, from: output), reply.id == 2,
+              let result = reply.result else { return .unavailable }
+        let resets = codexBankedResets(in: output, now: now)
+        var slots: [Bool: UsageReading] = [:]
+        for window in [result.rateLimits.primary?.value, result.rateLimits.secondary?.value].compactMap({ $0 }) {
+            let isWeekly: Bool
+            switch window.windowDurationMins {
+            case 300: isWeekly = false
+            case 10080: isWeekly = true
+            default: continue
+            }
+            guard window.usedPercent.isFinite, (0...100).contains(window.usedPercent),
+                  window.resetsAt.isFinite, window.resetsAt > 0 else { continue }
+            let reading = UsageReading(label: isWeekly ? "Codex" : "Codex 5h", provider: .codex,
+                                       duration: isWeekly ? 7 * 86400 : 5 * 3600, used: window.usedPercent,
+                                       resetsAt: Date(timeIntervalSince1970: window.resetsAt), observedAt: now,
+                                       stateIsOK: true, account: codexAccount, isWeekly: isWeekly, bankedResets: resets)
+            guard reading.isCurrent(at: now) else { continue }
+            if slots[isWeekly] == nil { slots[isWeekly] = reading }
+        }
+        let readings = [slots[false], slots[true]].compactMap { $0 }
+        return readings.isEmpty ? .unavailable : .readings(readings)
+    }
+
+    private static func codexBankedResets(in output: Data, now: Date) -> [BankedReset]? {
+        guard let reply = (try? JSONSerialization.jsonObject(with: output)) as? [String: Any],
+              let result = reply["result"] as? [String: Any],
+              let resetCredits = result["rateLimitResetCredits"] as? [String: Any],
+              let number = resetCredits["availableCount"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(), !["d", "f"].contains(String(cString: number.objCType)),
+              let count = Int(number.stringValue), count >= 0 else { return nil }
+        guard let credits = resetCredits["credits"] as? [Any] else { return nil }
+        let available = credits.compactMap { value -> BankedReset? in
+            guard let credit = value as? [String: Any], credit["status"] as? String == "available",
+                  let expiry = credit["expiresAt"] as? NSNumber, CFGetTypeID(expiry) != CFBooleanGetTypeID(),
+                  expiry.doubleValue.isFinite, expiry.doubleValue > now.timeIntervalSince1970,
+                  let title = credit["title"] as? String,
+                  let kind = title == "Full reset" ? "full" : credit["resetType"] as? String else { return nil }
+            return BankedReset(kind: kind, title: title, expiresAt: Date(timeIntervalSince1970: expiry.doubleValue))
+        }
+        guard available.count == count else { return nil }
+        return available.sorted { $0.expiresAt < $1.expiresAt }
     }
 
     /// A failed read keeps the last readings; a successful read, even an empty one, replaces them.
@@ -473,7 +664,7 @@ private enum UsageClient {
                                  defaults: UserDefaults = .standard) async -> ReadResult {
         guard !feedCoversAntigravity(url: feedURL(in: defaults), names: feedAccountNames(in: defaults)),
               !Task.isCancelled else { return .unavailable }
-        let run = OSAllocatedUnfairLock(initialState: AntigravityRun())
+        let run = OSAllocatedUnfairLock(initialState: CLIRun())
         return await withTaskCancellationHandler {
             await Task.detached(priority: .utility) { () -> ReadResult in
                 guard !run.withLock({ $0.cancelled }), let path = path ?? antigravityPath(),
@@ -484,19 +675,19 @@ private enum UsageClient {
             // stop() can run during app termination, before the worker resumes.
             run.withLock { state in
                 state.cancelled = true
-                state.terminate()
+                state.terminate(using: SIGKILL)
             }
         }
     }
 
     /// Only `reap()` waits on `pid`, under the run lock, so the kernel cannot recycle it while it is stored.
-    struct AntigravityRun {
+    struct CLIRun {
         var pid: pid_t?
         var cancelled = false
         var exitStatus: Int32?
 
-        func terminate() {
-            if let pid { kill(pid, SIGKILL) }
+        func terminate(using signal: Int32) {
+            if let pid { kill(-pid, signal) }
         }
 
         mutating func reap() {
@@ -511,19 +702,25 @@ private enum UsageClient {
         }
     }
 
-    private static func antigravityPath() -> String? {
+    private static func antigravityPath() -> String? { usageCLIPath(named: "agy") }
+
+    private static var usageCLIDirectories: [String] {
+        [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path,
+         "/opt/homebrew/bin", "/usr/local/bin"]
+    }
+
+    private static func usageCLIPath(named name: String) -> String? {
         let files = FileManager.default
-        return [files.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path,
-                "/opt/homebrew/bin/agy", "/usr/local/bin/agy"].first { path in
+        return usageCLIDirectories.lazy.map { "\($0)/\(name)" }.first { path in
             guard files.isExecutableFile(atPath: path) else { return false }
             let target = URL(fileURLWithPath: path).resolvingSymlinksInPath()
             return (try? target.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
         }
     }
 
-    /// Runs `agy usage --json` without ever blocking a cooperative thread on the child, and reaps it before returning.
-    static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<AntigravityRun>,
-                                  timeout: Duration = .seconds(15)) async -> Data? {
+    private typealias PipeEnds = (read: Int32, write: Int32)
+
+    private static func usagePipe(nonblockingRead: Bool = true) -> PipeEnds? {
         var ends: [Int32] = [-1, -1]
         guard pipe(&ends) == 0 else { return nil }
         // With stdio closed (a launchd GUI app) pipe() can return fds 0-2, which the child's dup2/close
@@ -538,54 +735,88 @@ private enum UsageClient {
             ends[index] = moved
         }
         let (readEnd, writeEnd) = (ends[0], ends[1])
-        defer { close(readEnd) }
-        // Close-on-exec keeps other spawns from holding the write end open; non-blocking reads leave
-        // the task free to check its deadline and cancellation.
+        // Close-on-exec keeps other spawns from holding the pipe open. Only the parent reads non-blocking.
         guard fcntl(readEnd, F_SETFD, FD_CLOEXEC) != -1, fcntl(writeEnd, F_SETFD, FD_CLOEXEC) != -1,
-              fcntl(readEnd, F_SETFL, O_NONBLOCK) != -1 else {
-            close(writeEnd)
+              !nonblockingRead || fcntl(readEnd, F_SETFL, O_NONBLOCK) != -1 else {
+            ends.forEach { close($0) }
             return nil
         }
+        return (readEnd, writeEnd)
+    }
 
+    private static func spawnUsageCLI(at path: String, arguments: [String], input: PipeEnds? = nil,
+                                      output: PipeEnds, searchPath: String? = nil,
+                                      run: OSAllocatedUnfairLock<CLIRun>) -> Bool {
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
-        guard posix_spawn_file_actions_init(&actions) == 0 else {
-            close(writeEnd)
-            return nil
-        }
+        guard posix_spawn_file_actions_init(&actions) == 0 else { return false }
         defer { posix_spawn_file_actions_destroy(&actions) }
-        guard posix_spawnattr_init(&attributes) == 0 else {
-            close(writeEnd)
-            return nil
-        }
+        guard posix_spawnattr_init(&attributes) == 0 else { return false }
         defer { posix_spawnattr_destroy(&attributes) }
         var noSignals = sigset_t()
         sigemptyset(&noSignals)
         var defaultSignals = sigset_t()
         sigemptyset(&defaultSignals)
         sigaddset(&defaultSignals, SIGPIPE)
-        let ready = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0
-            && posix_spawn_file_actions_adddup2(&actions, writeEnd, STDOUT_FILENO) == 0
+        let stdin = if let input {
+            posix_spawn_file_actions_adddup2(&actions, input.read, STDIN_FILENO)
+        } else {
+            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        }
+        let ready = stdin == 0
+            && posix_spawn_file_actions_adddup2(&actions, output.write, STDOUT_FILENO) == 0
             && posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
-            && posix_spawn_file_actions_addclose(&actions, writeEnd) == 0
-            && posix_spawn_file_actions_addclose(&actions, readEnd) == 0
             && posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK
-                                                          | POSIX_SPAWN_SETSIGDEF)) == 0
+                                                          | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP)) == 0
+            && posix_spawnattr_setpgroup(&attributes, 0) == 0
             && posix_spawnattr_setsigmask(&attributes, &noSignals) == 0
             && posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0
-        let arguments = ([path, "usage", "--json"] as [String]).map { strdup($0) }
-        defer { arguments.forEach { free($0) } }
-        let argv = arguments + [nil]
+        guard ready else { return false }
+        let descriptors = [output.read, output.write] + (input.map { [$0.read, $0.write] } ?? [])
+        for descriptor in descriptors {
+            guard posix_spawn_file_actions_addclose(&actions, descriptor) == 0 else { return false }
+        }
+        let strings = ([path] + arguments).map { strdup($0) }
+        defer { strings.forEach { free($0) } }
+        guard strings.allSatisfy({ $0 != nil }) else { return false }
+        let argv = strings + [nil]
 
-        // The suspending clock stops during Mac sleep, so a call in flight across sleep is not expired.
-        let deadline = SuspendingClock.now + timeout
-        let launched = ready && run.withLockUnchecked { state in
+        let pathEntry = searchPath.flatMap { strdup("PATH=\($0)") }
+        defer { free(pathEntry) }
+        var environment: [UnsafeMutablePointer<CChar>?] = []
+        if let pathEntry {
+            environment.append(pathEntry)
+            var entry = environ
+            while let variable = entry.pointee {
+                if strncmp(variable, "PATH=", 5) != 0 { environment.append(variable) }
+                entry = entry.advanced(by: 1)
+            }
+            environment.append(nil)
+        }
+
+        return run.withLockUnchecked { state in
+            guard !state.cancelled else { return false }
             var pid: pid_t = 0
-            guard !state.cancelled, posix_spawn(&pid, path, &actions, &attributes, argv, environ) == 0 else { return false }
+            let status = if environment.isEmpty {
+                posix_spawn(&pid, path, &actions, &attributes, argv, environ)
+            } else {
+                posix_spawn(&pid, path, &actions, &attributes, argv, environment)
+            }
+            guard status == 0 else { return false }
             state.pid = pid
             return true
         }
-        close(writeEnd)
+    }
+
+    /// Runs `agy usage --json` without ever blocking a cooperative thread on the child, and reaps it before returning.
+    static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<CLIRun>,
+                                  timeout: Duration = .seconds(15)) async -> Data? {
+        guard let stdoutPipe = usagePipe() else { return nil }
+        defer { close(stdoutPipe.read) }
+        // The suspending clock stops during Mac sleep, so a call in flight across sleep is not expired.
+        let deadline = SuspendingClock.now + timeout
+        let launched = spawnUsageCLI(at: path, arguments: ["usage", "--json"], output: stdoutPipe, run: run)
+        close(stdoutPipe.write)
         guard launched else { return nil }
 
         func collect() async -> Data? {
@@ -594,7 +825,7 @@ private enum UsageClient {
             var stdoutOpen = true
             while !Task.isCancelled && !run.withLock({ $0.cancelled }) && SuspendingClock.now < deadline {
                 while stdoutOpen {
-                    let count = buffer.withUnsafeMutableBytes { Darwin.read(readEnd, $0.baseAddress, $0.count) }
+                    let count = buffer.withUnsafeMutableBytes { Darwin.read(stdoutPipe.read, $0.baseAddress, $0.count) }
                     if count > 0 {
                         guard output.count + count <= 256 * 1024 else { return nil }
                         output.append(contentsOf: buffer.prefix(count))
@@ -608,32 +839,39 @@ private enum UsageClient {
                         return nil
                     }
                 }
-                // A helper can still hold stdout after the child exits, so wait for both EOF and exit.
-                let exitStatus = run.withLock { state in
-                    state.reap()
-                    return state.exitStatus
+                // Keep the process group signalable while a helper holds stdout open.
+                if !stdoutOpen {
+                    let exitStatus = run.withLock { state in
+                        state.reap()
+                        return state.exitStatus
+                    }
+                    if let exitStatus { return exitStatus == 0 ? output : nil }
                 }
-                if !stdoutOpen, let exitStatus { return exitStatus == 0 ? output : nil }
                 try? await Task.sleep(for: .milliseconds(50))
             }
             return nil
         }
 
-        let output = await collect()
-        await killAndReap(run)
-        return output
+        let data = await collect()
+        await terminateAndReap(run, using: SIGKILL)
+        return data
     }
 
-    /// Kills a child still running and waits up to a second for it to be reaped, ignoring cancellation.
-    private static func killAndReap(_ run: OSAllocatedUnfairLock<AntigravityRun>) async {
-        run.withLock { $0.terminate() }
-        guard !reaped(run) else { return }
+    /// Reap even after cancellation. Give a SIGTERM'd child a brief chance to exit before SIGKILL.
+    private static func terminateAndReap(_ run: OSAllocatedUnfairLock<CLIRun>, using signal: Int32) async {
+        run.withLock { $0.terminate(using: signal) }
+        if signal != SIGTERM, reaped(run) { return }
         await Task.detached(priority: .utility) {
+            if signal == SIGTERM {
+                // Keep the group leader's PID reserved through escalation even if it exits first.
+                try? await Task.sleep(for: .milliseconds(100))
+                run.withLock { $0.terminate(using: SIGKILL) }
+            }
             for _ in 0..<100 {
                 try? await Task.sleep(for: .milliseconds(10))
                 if reaped(run) { return }
             }
-            // A child stuck in the kernel is handed to a blocking wait; terminate() can no longer reach it.
+            // A child stuck in the kernel is handed to a blocking wait; the run can no longer signal it.
             guard let pid = run.withLock({ state in defer { state.pid = nil }; return state.pid }) else { return }
             DispatchQueue.global(qos: .utility).async {
                 var status: Int32 = 0
@@ -642,7 +880,7 @@ private enum UsageClient {
         }.value
     }
 
-    private static func reaped(_ run: OSAllocatedUnfairLock<AntigravityRun>) -> Bool {
+    private static func reaped(_ run: OSAllocatedUnfairLock<CLIRun>) -> Bool {
         run.withLock { state in
             state.reap()
             return state.pid == nil
@@ -701,13 +939,21 @@ private enum UsageClient {
     private static func readings(from accounts: [FeedAccount], name: String, now: Date) -> [UsageReading] {
         let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
         let provider: UsageReading.Provider
+        let displayName: String
         switch name.lowercased() {
-        case "claude": provider = .claude
-        case "codex": provider = .codex
-        case "gemini", "antigravity": provider = .gemini
-        default: provider = .feed(colorHex: account?.color)
+        case claudeAccount:
+            provider = .claude
+            displayName = "Claude"
+        case codexAccount:
+            provider = .codex
+            displayName = "Codex"
+        case "gemini", "antigravity":
+            provider = .gemini
+            displayName = name
+        default:
+            provider = .feed(colorHex: account?.color)
+            displayName = name
         }
-        let displayName = provider == .claude ? "Claude" : name
         let accountID = feedAccountID(for: name)
         guard let account else {
             return [UsageReading.empty(displayName, provider: provider, account: accountID,
@@ -777,6 +1023,49 @@ enum UsageDate {
         guard let value else { return nil }
         return (try? fractional.parse(value)) ?? (try? plain.parse(value))
     }
+}
+
+private struct CodexReply: Decodable {
+    let id: Int
+    let result: Result?
+
+    private enum CodingKeys: String, CodingKey { case id, result, error, method }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(Int.self, forKey: .id)
+        let hasError = container.contains(.error) && (try? container.decodeNil(forKey: .error)) == false
+        result = hasError ? nil : try container.decode(Result.self, forKey: .result)
+    }
+
+    struct ID: Decodable {
+        let id: Int
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            guard !container.contains(.method), container.contains(.result) || container.contains(.error) else {
+                throw DecodingError.dataCorruptedError(forKey: .id, in: container,
+                                                       debugDescription: "Expected a JSON-RPC response")
+            }
+            id = try container.decode(Int.self, forKey: .id)
+        }
+    }
+
+    struct Result: Decodable {
+        let rateLimits: Windows
+    }
+
+    struct Windows: Decodable {
+        let primary: UsageElement<Window>?
+        let secondary: UsageElement<Window>?
+    }
+
+    struct Window: Decodable {
+        let usedPercent: Double
+        let windowDurationMins: Int
+        let resetsAt: Double
+    }
+
 }
 
 private struct AntigravityUsage: Decodable {

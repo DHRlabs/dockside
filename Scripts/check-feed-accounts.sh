@@ -366,6 +366,11 @@ private extension UsagePoller {
 
     func publishFeedCheck() { publish() }
 
+    func beginCodexCheck(at path: String) -> Task<Void, Never> {
+        fetchCodex(at: path)
+        return codexTask!
+    }
+
     func checkAntigravity(at path: String) async {
         fetchAntigravity(at: path)
         await antigravityTask?.value
@@ -574,6 +579,321 @@ private func checkFeedPolling(in directory: URL) async throws {
     print("Feed accounts -> removals, reordering, and the switch to local Gemini take effect before the next feed poll")
 }
 
+@MainActor
+private func checkCodexPolling(in directory: URL) async throws {
+    let clock = ContinuousClock()
+    let now = Int(Date().timeIntervalSince1970)
+    let fiveHourReset = now + 5 * 3600
+    let weeklyReset = now + 7 * 86400
+    let weekly = #"{"usedPercent":67,"windowDurationMins":10080,"resetsAt":\#(weeklyReset)}"#
+    let fiveHour = #"{"usedPercent":24.5,"windowDurationMins":300,"resetsAt":\#(fiveHourReset)}"#
+    let credits = """
+        [{"status":"available","title":"Full reset","expiresAt":\(weeklyReset)},
+         {"status":"available","resetType":"codexRateLimits","title":"Rate-limit reset","expiresAt":\(fiveHourReset)},
+         {"status":"used","title":"Full reset","expiresAt":\(weeklyReset)},
+         {"status":"available","title":"Full reset","expiresAt":\(now - 1)},
+         {"status":"available","title":"Missing kind","expiresAt":\(weeklyReset)},
+         {"status":"available","title":"Full reset","expiresAt":true},
+         false]
+        """
+    func reply(_ first: String, _ second: String, count: String = "2", creditList: String? = nil) -> String {
+        """
+        {"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"primary":\(first),"secondary":\(second)},"rateLimitResetCredits":{"availableCount":\(count),"credits":\(creditList ?? credits)}}}
+        """.replacingOccurrences(of: "\n", with: "")
+    }
+    func fakeCodex(_ name: String, lines: [String] = [], then tail: String = "IFS= read -r extra", setup: String = "") throws
+        -> (path: String, pidFile: URL) {
+        let url = directory.appendingPathComponent("codex-\(name)")
+        let pidFile = directory.appendingPathComponent("codex-\(name).pid")
+        let response = lines.map { "printf '%s\\n' '\($0)'" }.joined(separator: "\n")
+        try """
+        #!/bin/bash
+        [[ $# == 1 && $1 == app-server ]] || exit 10
+        \(setup)
+        IFS= read -r init && IFS= read -r initialized && IFS= read -r limits || exit 11
+        [[ $init == '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"dockside","version":"0.1.0"}}}' ]] || exit 12
+        [[ $initialized == '{"jsonrpc":"2.0","method":"initialized"}' ]] || exit 13
+        [[ $limits == '{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read"}' ]] || exit 14
+        printf '%s\\n' "$$" > '\(pidFile.path)'
+        printf '%s\\n' '{"id":1,"result":{}}' '{"method":"configWarning","params":{"id":2}}'
+        \(response)
+        \(tail)
+        """.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return (url.path, pidFile)
+    }
+    func requireReaped(_ pidFile: URL) throws {
+        let text = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let pid = pid_t(text), pid > 0 else { fatalError("Codex fixture did not record a child PID") }
+        assert(kill(pid, 0) == -1 && errno == ESRCH, "Codex fixture process \(pidFile.lastPathComponent) survived fetch")
+    }
+    func waitForHandshake(_ pidFile: URL) async throws {
+        for _ in 0..<100 {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8), !text.isEmpty { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        fatalError("Codex fixture did not receive the handshake")
+    }
+    func read(_ result: UsageClient.ReadResult) -> [UsageReading] {
+        guard case .readings(let rows) = result else { fatalError("Expected Codex readings") }
+        return rows
+    }
+    func unavailable(_ result: UsageClient.ReadResult) -> Bool {
+        if case .unavailable = result { return true }
+        return false
+    }
+    func readFixture(_ name: String, _ response: String) async throws -> [UsageReading] {
+        let fixture = try fakeCodex(name, lines: [response])
+        let rows = read(await UsageClient.fetchCodex(at: fixture.path, timeout: .seconds(6)))
+        try requireReaped(fixture.pidFile)
+        return rows
+    }
+
+    let normalReply = reply(weekly, fiveHour)
+    let replyPrefix = #"{"jsonrpc":"2.0","id":2,"#
+    let normal = try fakeCodex("weekly-primary", lines: [
+        #"{"jsonrpc":"2.0","id":2,"method":"server/request","params":{}}"#,
+        #"{"jsonrpc":"2.0","id":2}"#,
+        normalReply.replacingOccurrences(of: #""id":2"#, with: #""id":"2""#)
+    ], then: """
+        printf '%s' '\(replyPrefix)'
+        /bin/sleep 0.05
+        printf '%s\\n' '\(normalReply.dropFirst(replyPrefix.count))'
+        IFS= read -r extra
+        """)
+    let started = clock.now
+    let rows = read(await UsageClient.fetchCodex(at: normal.path, timeout: .seconds(6)))
+    assert(clock.now - started < .seconds(3), "Codex fetch waited for EOF after receiving its reply")
+    try requireReaped(normal.pidFile)
+    assert(rows.map(\.label) == ["Codex 5h", "Codex"] && rows.map(\.used) == [24.5, 67])
+    assert(rows.map(\.duration) == [5 * 3600, 7 * 86400] && rows.map(\.isWeekly) == [false, true])
+    assert(rows.map { $0.resetsAt?.timeIntervalSince1970 } == [Double(fiveHourReset), Double(weeklyReset)])
+    assert(rows.allSatisfy { $0.provider == .codex && $0.account == UsageClient.codexAccount && $0.isCurrent() })
+    for row in rows {
+        assert(row.bankedResets?.map(\.kind) == ["codexRateLimits", "full"])
+        assert(row.bankedResets?.map(\.title) == ["Rate-limit reset", "Full reset"])
+        assert(row.bankedResets?.map { $0.expiresAt.timeIntervalSince1970 } == [Double(fiveHourReset), Double(weeklyReset)])
+    }
+
+    let swapped = try await readFixture("five-hour-primary", reply(fiveHour, weekly))
+    assert(swapped.map(\.used) == rows.map(\.used) && swapped.map(\.duration) == rows.map(\.duration))
+    let expiredFiveHour = fiveHour.replacingOccurrences(of: String(fiveHourReset), with: String(now - 30))
+    let expiredWeekly = weekly.replacingOccurrences(of: String(weeklyReset), with: String(now - 30))
+    let duplicate = try await readFixture("duplicate-weekly", reply(expiredWeekly, weekly))
+    assert(duplicate.map(\.used) == [67] && duplicate[0].isCurrent())
+    let weeklyOnly = try await readFixture("expired-five-hour", reply(expiredFiveHour, weekly))
+    let fiveHourOnly = try await readFixture("expired-weekly", reply(fiveHour, expiredWeekly))
+    let checkedAt = Date()
+    assert(weeklyOnly.map(\.used) == [67] && weeklyOnly.allSatisfy { $0.isCurrent(at: checkedAt) && $0.percentageText(at: checkedAt) != "--" },
+           "An expired five-hour Codex window should leave only the current weekly meter")
+    assert(fiveHourOnly.map(\.used) == [24.5] && fiveHourOnly.allSatisfy { $0.isCurrent(at: checkedAt) && $0.percentageText(at: checkedAt) != "--" },
+           "An expired weekly Codex window should leave only the current five-hour meter")
+    for (index, count) in ["3", "true", "2.0", #""2""#, "0"].enumerated() {
+        let checked = try await readFixture("credit-count-\(index)", reply(fiveHour, weekly, count: count))
+        assert(checked.map(\.used) == [24.5, 67] && checked.allSatisfy { $0.bankedResets == nil })
+    }
+    let noCredits = try await readFixture("no-credits", reply(weekly, "null", count: "0", creditList: "[]"))
+    assert(noCredits.first?.bankedResets == [], "A valid zero-credit balance should be preserved")
+    let nullErrorReply = reply(weekly, "null").replacingOccurrences(of: #""id":2"#, with: #""id":2,"error":null"#)
+    let nullErrorRows = try await readFixture("null-error", nullErrorReply)
+    assert(nullErrorRows.map(\.used) == [67], "A null error should allow a valid result")
+    let finalLine = try fakeCodex("unterminated-reply", then: "printf '%s' '\(reply(weekly, "null"))'")
+    let finalLineResult = await UsageClient.fetchCodex(at: finalLine.path)
+    assert(read(finalLineResult).map(\.used) == [67], "A reply at EOF should supply usage without a final newline")
+    try requireReaped(finalLine.pidFile)
+    let unsupported = #"{"usedPercent":42,"windowDurationMins":1440,"resetsAt":\#(weeklyReset)}"#
+    let invalid = #"{"usedPercent":true,"windowDurationMins":300,"resetsAt":\#(fiveHourReset)}"#
+    let partial = try await readFixture("partial-windows", reply(invalid, weekly))
+    assert(partial.map(\.used) == [67])
+    for (index, response) in [
+        #"{"id":2,"error":{"code":-32000,"message":"unavailable"}}"#,
+        #"{"id":2,"result":{"rateLimits":[]}}"#,
+        #"{"id":2,this is not json}"#,
+        reply(invalid, unsupported)
+    ].enumerated() {
+        let fixture = try fakeCodex("rejected-\(index)", lines: [response], then: "exit 0")
+        let result = await UsageClient.fetchCodex(at: fixture.path)
+        try requireReaped(fixture.pidFile)
+        assert(unavailable(result), "Invalid Codex reply \(index) yielded usage")
+    }
+    print("Codex app-server -> handshake, notifications, server requests, split and final replies, window order, and reset credits passed")
+
+    let missing = directory.appendingPathComponent("missing-codex").path
+    let missingResult = await UsageClient.fetchCodex(at: missing)
+    assert(unavailable(missingResult), "Missing Codex CLI produced a reading")
+    let grandchildPID = directory.appendingPathComponent("codex-grandchild.pid")
+    let timed = try fakeCodex("timed-out", then: """
+        /bin/sleep 30 &
+        gpid=$!
+        printf '%s\\n' "$gpid" > '\(grandchildPID.path)'
+        wait "$gpid"
+        """, setup: "trap '' TERM")
+    let timeoutStart = clock.now
+    let timedResult = await UsageClient.fetchCodex(at: timed.path, timeout: .seconds(1))
+    let timeoutElapsed = clock.now - timeoutStart
+    assert(unavailable(timedResult) && timeoutElapsed >= .seconds(1) && timeoutElapsed < .seconds(4))
+    try requireReaped(timed.pidFile)
+    try requireReaped(grandchildPID)
+    let cancelled = try fakeCodex("cancelled", then: "exec /bin/sleep 60", setup: "trap '' TERM")
+    let task = Task.detached { await UsageClient.fetchCodex(at: cancelled.path, timeout: .seconds(10)) }
+    try await waitForHandshake(cancelled.pidFile)
+    let cancelStart = clock.now
+    task.cancel()
+    let cancelledResult = await task.value
+    assert(unavailable(cancelledResult) && clock.now - cancelStart < .seconds(3))
+    try requireReaped(cancelled.pidFile)
+    for failed in [missingResult, timedResult, cancelledResult] {
+        let retained = UsageClient.codexReadings(after: failed, previous: rows)
+        assert(retained == rows && retained.allSatisfy { $0.isCurrent() })
+        assert(retained.allSatisfy { !$0.isCurrent(at: Date(timeIntervalSince1970: Double(weeklyReset))) })
+    }
+
+    let overCap = try fakeCodex("over-cap", then: "exec /bin/cat /dev/zero")
+    let capStart = clock.now
+    let cappedResult = await UsageClient.fetchCodex(at: overCap.path, timeout: .seconds(6))
+    assert(unavailable(cappedResult) && clock.now - capStart < .seconds(3))
+    try requireReaped(overCap.pidFile)
+
+    let closed = try fakeCodex("closed-stdio", lines: [reply(weekly, "null")])
+    let descriptors = [STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO]
+    let saved = descriptors.map { fcntl($0, F_DUPFD_CLOEXEC, STDERR_FILENO + 1) }
+    assert(saved.allSatisfy { $0 > STDERR_FILENO })
+    let closedResult: UsageClient.ReadResult
+    do {
+        defer {
+            for (descriptor, copy) in zip(descriptors, saved) {
+                dup2(copy, descriptor)
+                close(copy)
+            }
+        }
+        descriptors.forEach { close($0) }
+        closedResult = await UsageClient.fetchCodex(at: closed.path)
+    }
+    assert(read(closedResult).map(\.used) == [67])
+    try requireReaped(closed.pidFile)
+    print("Codex child -> timely reply, process-group timeout, cancellation, output cap, closed stdio, and reaping passed")
+
+    let defaults = FixtureDefaults()
+    defaults.values["UsageFeedAccounts"] = "Work,Codex,Claude"
+    var published: [[UsageReading]] = []
+    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory) { published.append($0) }
+    defer { poller.stop() }
+    await poller.beginCodexCheck(at: missing).value
+    assert(published.last.map(describe) == "Claude=--", "An absent Codex CLI left a standalone placeholder")
+    let expired = try fakeCodex("expired", lines: [reply(expiredWeekly, "null")])
+    let expiredResult = await UsageClient.fetchCodex(at: expired.path)
+    assert(unavailable(expiredResult), "A reply with only expired Codex windows yielded usage")
+    try requireReaped(expired.pidFile)
+    await poller.beginCodexCheck(at: expired.path).value
+    assert(published.last.map(describe) == "Claude=--", "An expired first reply left a standalone Codex placeholder")
+    try requireReaped(expired.pidFile)
+
+    let feed = try await FeedFixture.start()
+    defer { feed.listener.cancel() }
+    let weeklyFirstReset = fiveHourReset - 60
+    let weeklyFirst = weekly.replacingOccurrences(of: String(weeklyReset), with: String(weeklyFirstReset))
+    let weeklyFirstRows = try await readFixture("weekly-resets-first", reply(fiveHour, weeklyFirst))
+    for (group, reset, remainingIndex) in [(rows, fiveHourReset, 1), (weeklyFirstRows, weeklyFirstReset, 0)] {
+        let atReset = Date(timeIntervalSince1970: Double(reset))
+        let expected = [group[remainingIndex]]
+        let incoming = UsageClient.codexReadings(after: .readings(group), previous: [], now: atReset)
+        let retained = UsageClient.codexReadings(after: missingResult, previous: group, now: atReset)
+        for actual in [incoming, retained] {
+            assert(actual == expected && actual.allSatisfy { $0.isCurrent(at: atReset) && $0.percentageText(at: atReset) != "--" },
+                   "Incoming and retained Codex readings should drop a window at its reset")
+        }
+        let configurations: [(URL?, [String])] = [(nil, []), (feed.url, ["Work"]), (feed.url, ["Codex"])]
+        for (url, names) in configurations {
+            let merged = UsageClient.mergedReadings(localClaude: [], localCodex: group, feed: [], feedURL: url,
+                                                   feedAccountNames: names, now: atReset)
+            assert(merged == expected && merged.allSatisfy { $0.isCurrent(at: atReset) && $0.percentageText(at: atReset) != "--" },
+                   "Codex meters should drop a window at its reset without waiting for a poll")
+        }
+    }
+    defaults.values["UsageFeedURL"] = feed.url.absoluteString
+    let newerFeed = sample.replacingOccurrences(of: "2026-11-17T01:01:21Z", with: "2099-11-17T01:01:21Z")
+    defaults.values["UsageFeedAccounts"] = "Work,Claude"
+    await feed.poll(poller, body: newerFeed)
+    assert(published.last.map(describe) == "Work 5h=7 Work=3 Claude 5h=100 Claude=52",
+           "Work should precede Claude before local Codex loads")
+
+    defaults.values["UsageFeedAccounts"] = "Work,cOdEx,Claude"
+    await feed.poll(poller, body: newerFeed)
+    assert(published.last.map(describe) == "Work 5h=7 Work=3 Codex=61 Claude 5h=100 Claude=52",
+           "Mixed-case Codex should use its canonical label in the feed fallback")
+
+    defaults.values.removeValue(forKey: "UsageFeedURL")
+    await poller.beginCodexCheck(at: normal.path).value
+    assert(published.last.map(describe) == "Claude=-- Codex 5h=24 Codex=67")
+    try requireReaped(normal.pidFile)
+
+    defaults.values["UsageFeedURL"] = feed.url.absoluteString
+    await feed.poll(poller, body: newerFeed)
+    let merged = published.last!
+    assert(describe(merged) == "Work 5h=7 Work=3 Codex 5h=24 Codex=67 Claude 5h=100 Claude=52")
+    assert(merged.filter { $0.provider == .codex }.allSatisfy { $0.account == UsageClient.codexAccount })
+    await poller.beginCodexCheck(at: missing).value
+    assert(published.last == merged, "A temporary CLI failure displaced current local Codex")
+
+    defaults.values["UsageFeedAccounts"] = "Work,Claude"
+    poller.publishFeedCheck()
+    assert(published.last.map(describe) == "Work 5h=7 Work=3 Claude 5h=100 Claude=52 Codex 5h=24 Codex=67",
+           "Work should precede Claude and Codex after local Codex loads")
+    defaults.values["UsageFeedAccounts"] = "Claude,Work"
+    poller.publishFeedCheck()
+    assert(published.last.map(describe) == "Claude 5h=100 Claude=52 Codex 5h=24 Codex=67 Work 5h=7 Work=3")
+    await feed.poll(poller, body: newerFeed)
+    await poller.beginCodexCheck(at: expired.path).value
+    assert(published.last.map(describe) == "Claude 5h=100 Claude=52 Codex 5h=24 Codex=67 Work 5h=7 Work=3",
+           "An expired reply should preserve still-current local Codex usage")
+    try requireReaped(expired.pidFile)
+
+    let nearReset = Date(timeIntervalSince1970: ceil(Date().timeIntervalSince1970) + 3)
+    let shortWeekly = weekly.replacingOccurrences(of: String(weeklyReset), with: String(Int(nearReset.timeIntervalSince1970)))
+    let shortLived = try fakeCodex("short-lived", lines: [reply(shortWeekly, "null")])
+    defaults.values.removeValue(forKey: "UsageFeedURL")
+    await poller.beginCodexCheck(at: shortLived.path).value
+    try requireReaped(shortLived.pidFile)
+    await poller.beginCodexCheck(at: missing).value
+    assert(published.last.map(describe) == "Claude=-- Codex=67", "A failed CLI poll hid standalone Codex before reset")
+
+    defaults.values["UsageFeedURL"] = feed.url.absoluteString
+    defaults.values["UsageFeedAccounts"] = "Work"
+    await feed.poll(poller, body: newerFeed)
+    await poller.beginCodexCheck(at: missing).value
+    assert(published.last.map(describe) == "Claude=-- Codex=67 Work 5h=7 Work=3",
+           "A failed CLI poll hid unlisted local Codex before reset")
+
+    try await Task.sleep(for: .seconds(max(0, nearReset.timeIntervalSinceNow)))
+    poller.publishFeedCheck()
+    assert(published.last.map(describe) == "Claude=-- Work 5h=7 Work=3",
+           "Unlisted local Codex remained after reset before the next CLI poll")
+    defaults.values.removeValue(forKey: "UsageFeedURL")
+    poller.publishFeedCheck()
+    assert(published.last.map(describe) == "Claude=--", "Standalone Codex remained after reset before the next CLI poll")
+    await poller.beginCodexCheck(at: missing).value
+    assert(published.last.map(describe) == "Claude=--", "A failed CLI poll restored expired standalone Codex")
+
+    defaults.values["UsageFeedURL"] = feed.url.absoluteString
+    await feed.poll(poller, body: newerFeed)
+    await poller.beginCodexCheck(at: missing).value
+    assert(published.last.map(describe) == "Claude=-- Work 5h=7 Work=3",
+           "A failed CLI poll restored expired Codex alongside Work")
+
+    defaults.values["UsageFeedAccounts"] = "Work,cOdEx,Claude"
+    await feed.poll(poller, body: newerFeed)
+    assert(published.last.map(describe) == "Work 5h=7 Work=3 Codex=61 Claude 5h=100 Claude=52")
+
+    let pending = try fakeCodex("poller-stopped", then: "exec /bin/sleep 60")
+    let pendingTask = poller.beginCodexCheck(at: pending.path)
+    try await waitForHandshake(pending.pidFile)
+    poller.stop()
+    await pendingTask.value
+    try requireReaped(pending.pidFile)
+    assert(published.last.map(describe) == "Work 5h=7 Work=3 Codex=61 Claude 5h=100 Claude=52")
+    print("Codex polling -> configured order, canonical labels, retention until reset, expired fallback, and stop passed")
+}
+
 @main
 struct FeedAccountsCheck {
     @MainActor
@@ -586,6 +906,7 @@ struct FeedAccountsCheck {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try! await checkClaudeUsage(in: directory)
         try! await checkFeedPolling(in: directory)
+        try! await checkCodexPolling(in: directory)
         let all = accounts(sample)
         let unique = UsageClient.accountNames(from: " Work, codex, WORK, CoDeX, work ")
         assert(unique == ["Work", "codex"], "Expected one configured account per case-insensitive name")
@@ -879,7 +1200,7 @@ struct FeedAccountsCheck {
             return url.path
         }
         func output(_ path: String, timeout: Duration = .seconds(10)) async -> Data? {
-            await UsageClient.antigravityOutput(at: path, run: OSAllocatedUnfairLock(initialState: UsageClient.AntigravityRun()),
+            await UsageClient.antigravityOutput(at: path, run: OSAllocatedUnfairLock(initialState: UsageClient.CLIRun()),
                                                 timeout: timeout)
         }
         func seconds(_ d: Duration) -> Double { Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18 }
@@ -908,6 +1229,14 @@ struct FeedAccountsCheck {
         assert(slow == nil && seconds(slowTime) < 4, "timeout took \(slowTime)")
         assert(childGone(slowPID), "timed-out child still alive")
         print("agy child -> timeout returns nil in \(String(format: "%.1f", seconds(slowTime)))s and the child is gone")
+
+        let helperPID = scripts.appendingPathComponent("timed-out-helper.pid").path
+        let helper = script("timed-out-helper.sh", "/bin/sleep 5 &\necho $! > '\(helperPID)'\nexit 0")
+        let timedOutHelper = await output(helper, timeout: .seconds(1))
+        for _ in 0..<10 where !childGone(helperPID) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        assert(timedOutHelper == nil && childGone(helperPID), "timed-out helper survived its exited wrapper")
 
         // c. Cancelling the production entry point mid-run kills the child and returns promptly.
         let cancelPID = scripts.appendingPathComponent("cancel.pid").path

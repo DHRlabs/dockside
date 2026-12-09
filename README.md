@@ -19,7 +19,8 @@ It is a native macOS app. No menu bar icon, no Dock icon, no windows to manage.
 The full-size weekly bar has a notch every 10%. The line and arrow mark expected pace. Usage beyond the line appears brighter. Slanted mini-blocks show five-hour usage.
 
 - **Claude** 5-hour and weekly usage, each with a pace line showing whether you are ahead or behind, and a countdown to reset. Plans with no 5-hour limit show only the weekly meter.
-- **Codex** usage from an optional feed you point it at (see below). Without a feed that meter is simply not shown.
+- **Codex** five-hour and weekly usage, plus available banked resets, from the local Codex CLI.
+- **Gemini** five-hour and weekly usage from the local Antigravity CLI.
 - The normal and compact bubbles show the Claude, Codex, and Antigravity marks. A feed account with `"maker": "Anthropic"` uses the same Claude mark. Other custom feed accounts show their names. Hover and VoiceOver give the full account names.
 - Hover for 0.3 seconds for details, such as "14% under pace".
 
@@ -76,13 +77,15 @@ To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Do
 
 - **Claude meters** read the usage numbers the Claude desktop app already saves on your Mac. You need the Claude desktop app, and Homebrew `zstd` to decode them: `brew install zstd`.
 - Set `ClaudeOrganizationID` to select one organization from the desktop cache. An unset or blank value lets Dockside read the latest usage entry for any organization.
-- Dockside never asks for or reads keys, tokens, cookies, passwords, or keychain items. For Claude it reads only the saved usage numbers and nothing else from that app.
+- **Codex meters** read rate limits through the local `codex app-server` when the Codex CLI is installed and has account usage available.
+- **Gemini meters** read usage through the local `agy` CLI when Antigravity is installed and has account usage available.
+- Local usage works without a separate server or feed. Dockside reads no credentials. The CLIs use their own account sessions.
 - CPU, GPU, and RAM come from system counters. Temperature uses CPU sensor keys verified on Apple M5; other hardware may show `--`.
 - Accessibility is the only permission Dockside needs.
 
 ### Optional usage feed
 
-Point Dockside at a JSON feed you host:
+Set `UsageFeedURL` to a JSON feed you host for extra or remote accounts, or to provide fallback readings for Codex.
 
 ```sh
 defaults write com.dhrlabs.dockside UsageFeedURL "https://your-host/usage.json"
@@ -90,7 +93,7 @@ defaults write com.dhrlabs.dockside UsageFeedURL "https://your-host/usage.json"
 
 The URL must be http or https. Dockside picks it up within 15 seconds. To turn the feed off, run `defaults delete com.dhrlabs.dockside UsageFeedURL`.
 
-Dockside reads the feed and local Claude cache every 15 seconds (and Antigravity every 60 seconds). The shape it expects:
+Dockside reads the feed and local Claude cache every 15 seconds. It polls Codex and Antigravity every 60 seconds. The feed uses this shape:
 
 ```json
 {
@@ -125,7 +128,9 @@ defaults write com.dhrlabs.dockside UsageFeedAccounts "Work,Codex"
 
 Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid.
 
-Include `Claude` in `UsageFeedAccounts` to use the feed and desktop cache for the same Claude meters. Dockside shows the source with current usage and the newer reading when both are current. The Claude meters use their configured position and keep the same labels, colors, and icon. When the feed is disabled or its account list omits Claude, the local Claude meters appear first.
+Include `Claude` in `UsageFeedAccounts` to use the feed and desktop cache for the same Claude meters. Dockside shows the source with current usage and the newer reading when both are current.
+
+Include `Codex` in `UsageFeedAccounts` to give Codex a position in the feed order. Dockside shows one Codex group and switches to the feed when the local readings are missing or expired. A temporary CLI failure keeps the last local readings until their reset times. When the feed is disabled or its account list omits Codex, Dockside puts available local Codex meters immediately after Claude.
 
 ## Buttons from other apps
 
@@ -140,7 +145,7 @@ bash Scripts/check-button-reconnect.sh
 bash Scripts/check-fable-hover.sh
 ```
 
-check compact-layout geometry, feed account readings and colors, button reconnect, and the hover-only Fable rows.
+These scripts check compact-layout geometry, local usage and feed accounts, button reconnect, and the hover-only Fable rows.
 
 ## Credits and license
 
