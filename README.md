@@ -110,8 +110,10 @@ Dockside reads the feed and local Claude cache every 15 seconds (and Antigravity
 
 - `name` is matched case-insensitively against the configured account names. `state` must be `ok` for the reading to count.
 - `at` is when the numbers were taken. `used` is a whole-number percent. `resetsAt` is when the window resets. Dates are ISO 8601.
-- Each account uses its `5 hours` and `week` windows, shown as `<name> 5h` and `<name>`.
-- An optional `Fable` window is a second weekly number for that model. It shows as `<name> Fable` in the hover card only, after the weekly row, and never in the bubble row.
+- The five-hour window accepts `5 hours` or `five_hour` and appears as `<name> 5h`. The weekly window accepts `week` or `seven_day` and appears as `<name>`.
+- A window labeled `primary` or `secondary` uses `durationMins` to select the meter. Use `300` for five hours or `10080` for a week.
+- An optional `Fable`, `fable`, or `seven_day_overage_included` window shows a second weekly number for Fable as `<name> Fable` in the hover card, after the weekly row.
+- Dockside keeps each feed account's last valid reading through temporary failures until its reset time.
 - An account can include `resets`, an array of `{ "kind": "full", "title": "Full reset", "expiresAt": "2026-12-12T20:00:00Z" }` entries sorted by UTC expiry.
 - The header shows the count of unexpired resets in muted text (for example, `↻2`) when it fits in the normal bubble. The hover card lists local expiry dates in every visible stage, and VoiceOver reads the count and dates.
 

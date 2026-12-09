@@ -156,6 +156,7 @@ final class UsagePoller {
     private var claudeCache: ClaudeDesktopUsageCache
     private var claudeReadings: [UsageReading]
     private var feedReadings: [UsageReading] = []
+    private var lastFeedURL: URL?
     private var antigravityReadings: [UsageReading] = []
     private var lastPublished: [UsageReading]?
 
@@ -223,32 +224,37 @@ final class UsagePoller {
 
     private func fetchFeed() {
         guard feedTask == nil else { return }
+        let url = UsageClient.feedURL(in: defaults)
         feedTask = Task {
-            if let url = UsageClient.feedURL(in: defaults) {
-                let names = UsageClient.feedAccountNames(in: defaults)
-                let accounts = await UsageClient.fetchFeed(from: url)
-                guard !Task.isCancelled else { return }
-                if let accounts {
-                    feedReadings = UsageClient.feedReadings(from: accounts, names: names)
-                } else if feedReadings.isEmpty {
-                    feedReadings = UsageClient.feedReadings(from: [], names: names)
-                }
+            let accounts: [FeedAccount]?
+            if let url {
+                accounts = await UsageClient.fetchFeed(from: url)
             } else {
-                feedReadings = []
+                accounts = nil
             }
+            guard !Task.isCancelled else { return }
             feedTask = nil
-            publish()
+            guard UsageClient.feedURL(in: defaults) == url, lastFeedURL == url else {
+                fetchFeed()
+                return
+            }
+            if url != nil {
+                let names = UsageClient.feedAccountNames(in: defaults)
+                feedReadings = UsageClient.feedReadings(after: accounts, previous: feedReadings, names: names)
+            }
             feedTimer?.invalidate()
             feedTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.fetchFeed() }
             }
+            publish()
         }
+        if lastFeedURL != url { publish() }
     }
 
-    private func fetchAntigravity() {
+    private func fetchAntigravity(at path: String? = nil) {
         guard antigravityTask == nil else { return }
         antigravityTask = Task {
-            let result = await UsageClient.fetchAntigravity(defaults: defaults)
+            let result = await UsageClient.fetchAntigravity(at: path, defaults: defaults)
             guard !Task.isCancelled else { return }
             antigravityTask = nil
             antigravityReadings = UsageClient.antigravityReadings(after: result, previous: antigravityReadings)
@@ -263,7 +269,11 @@ final class UsagePoller {
     private func publish() {
         let feedURL = UsageClient.feedURL(in: defaults)
         let feedAccountNames = UsageClient.feedAccountNames(in: defaults)
-        if feedURL == nil { feedReadings = [] }
+        if lastFeedURL != feedURL {
+            lastFeedURL = feedURL
+            feedReadings = []
+        }
+        feedReadings = UsageClient.configuredFeedReadings(feedReadings, names: feedAccountNames)
         if !antigravityReadings.isEmpty && UsageClient.feedCoversAntigravity(url: feedURL, names: feedAccountNames) {
             antigravityReadings = []
         }
@@ -397,15 +407,35 @@ private enum UsageClient {
     }
 
     static func feedReadings(from accounts: [FeedAccount], names: [String]) -> [UsageReading] {
-        names.flatMap { readings(from: accounts, name: $0) }
+        feedReadings(after: accounts, previous: [], names: names)
+    }
+
+    static func feedReadings(after accounts: [FeedAccount]?, previous: [UsageReading], names: [String],
+                             now: Date = Date()) -> [UsageReading] {
+        names.flatMap { name -> [UsageReading] in
+            let prior = configuredFeedReadings(previous, names: [name])
+            let fresh = readings(from: accounts ?? [], name: name, now: now)
+            guard prior.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return fresh }
+            guard fresh.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return prior }
+            if let priorAt = latestObservation(in: prior), let freshAt = latestObservation(in: fresh), priorAt > freshAt {
+                return prior
+            }
+            return fresh
+        }
+    }
+
+    static func configuredFeedReadings(_ readings: [UsageReading], names: some Collection<String>) -> [UsageReading] {
+        names.flatMap { name in
+            let accountID = feedAccountID(for: name)
+            return readings.filter { $0.account?.caseInsensitiveCompare(accountID) == .orderedSame }
+        }
     }
 
     static func mergedReadings(localClaude: [UsageReading], feed: [UsageReading], feedURL: URL?,
                                feedAccountNames: [String], now: Date = Date()) -> [UsageReading] {
         guard feedURL != nil else { return localClaude }
-        let otherFeed = feed.filter { $0.account != claudeAccount }
         guard let claudeIndex = feedAccountNames.firstIndex(where: { $0.lowercased() == claudeAccount }) else {
-            return localClaude + otherFeed
+            return localClaude + configuredFeedReadings(feed, names: feedAccountNames)
         }
 
         let feedClaude = feed.filter { $0.account == claudeAccount }
@@ -420,16 +450,8 @@ private enum UsageClient {
         } else {
             claude = feedClaude.isEmpty ? localClaude : feedClaude
         }
-        let precedingAccounts = Set(feedAccountNames[..<claudeIndex].map { "feed:\($0.lowercased())" })
-        var beforeClaude: [UsageReading] = []
-        var afterClaude: [UsageReading] = []
-        for reading in otherFeed {
-            if let account = reading.account, precedingAccounts.contains(account.lowercased()) {
-                beforeClaude.append(reading)
-            } else {
-                afterClaude.append(reading)
-            }
-        }
+        let beforeClaude = configuredFeedReadings(feed, names: feedAccountNames[..<claudeIndex])
+        let afterClaude = configuredFeedReadings(feed, names: feedAccountNames.dropFirst(claudeIndex + 1))
         return beforeClaude + claude + afterClaude
     }
 
@@ -672,47 +694,58 @@ private enum UsageClient {
         return readings.isEmpty && !(sawWeeklyUnstarted && !sawInvalid) ? .unavailable : .readings(readings)
     }
 
-    private static func readings(from accounts: [FeedAccount], name: String) -> [UsageReading] {
+    private static func feedAccountID(for name: String) -> String {
+        name.lowercased() == claudeAccount ? claudeAccount : "feed:\(name)"
+    }
+
+    private static func readings(from accounts: [FeedAccount], name: String, now: Date) -> [UsageReading] {
         let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
         let provider: UsageReading.Provider
-        switch (account?.name ?? name).lowercased() {
+        switch name.lowercased() {
         case "claude": provider = .claude
         case "codex": provider = .codex
         case "gemini", "antigravity": provider = .gemini
         default: provider = .feed(colorHex: account?.color)
         }
         let displayName = provider == .claude ? "Claude" : name
-        let accountID = provider == .claude ? claudeAccount : "feed:\(name)"
+        let accountID = feedAccountID(for: name)
         guard let account else {
             return [UsageReading.empty(displayName, provider: provider, account: accountID,
                                        isAnthropicFeedAccount: provider == .claude)]
         }
         let isAnthropic = provider == .claude || account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
         let observedAt = UsageDate.parse(account.at)
-        let windows = (account.windows ?? []).compactMap { window -> (FeedWindow, TimeInterval, Int)? in
-            switch window.label {
-            case "5 hours": return (window, 5 * 3600, 0)
-            case "week": return (window, 7 * 86400, 1)
-            // The Fable weekly window rides along for the hover card only.
-            case "Fable": return (window, 7 * 86400, 2)
-            default: return nil
+        var rowsByOrder: [Int: UsageReading] = [:]
+        for window in account.windows ?? [] {
+            let order: Int
+            switch window.label?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "5 hours", "five_hour": order = 0
+            case "week", "seven_day": order = 1
+            case "fable", "seven_day_overage_included": order = 2
+            case "primary", "secondary":
+                switch window.durationMins {
+                case 300: order = 0
+                case 10080: order = 1
+                default: continue
+                }
+            default: continue
             }
-        }.sorted { $0.2 < $1.2 }
-
-        let rows = windows.map { window, duration, order -> UsageReading in
             let label: String
             switch order {
             case 0: label = "\(displayName) 5h"
             case 2: label = "\(displayName) Fable"
             default: label = displayName
             }
-            return UsageReading(label: label, provider: provider,
-                         duration: duration, used: window.used,
-                         resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
-                         stateIsOK: account.state == "ok", hoverOnly: order == 2,
-                         account: accountID, isWeekly: order == 1, bankedResets: account.resets,
-                         isAnthropicFeedAccount: isAnthropic)
+            let row = UsageReading(label: label, provider: provider,
+                                   duration: order == 0 ? 5 * 3600 : 7 * 86400, used: window.used,
+                                   resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
+                                   stateIsOK: account.state == "ok", hoverOnly: order == 2,
+                                   account: accountID, isWeekly: order == 1, bankedResets: account.resets,
+                                   isAnthropicFeedAccount: isAnthropic)
+            if let prior = rowsByOrder[order], prior.isCurrent(at: now) || !row.isCurrent(at: now) { continue }
+            rowsByOrder[order] = row
         }
+        let rows = rowsByOrder.sorted { $0.key < $1.key }.map(\.value)
         // A Fable window never takes the place of a reading the account would show
         // without it: with no five-hour and no weekly window the account keeps its
         // one empty meter, and the Fable row follows it in the hover card only.
@@ -830,4 +863,16 @@ struct FeedWindow: Decodable {
     let label: String?
     let used: Double?
     let resetsAt: String?
+    let durationMins: Double?
+
+    private enum CodingKeys: String, CodingKey { case label, used, resetsAt, durationMins }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        label = try container.decodeIfPresent(String.self, forKey: .label)
+        used = try container.decodeIfPresent(Double.self, forKey: .used)
+        resetsAt = try container.decodeIfPresent(String.self, forKey: .resetsAt)
+        let minutes = try? container.decode(Double.self, forKey: .durationMins)
+        durationMins = minutes.flatMap { $0.isFinite ? $0 : nil }
+    }
 }

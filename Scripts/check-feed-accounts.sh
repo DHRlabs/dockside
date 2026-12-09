@@ -8,6 +8,7 @@ trap 'rm -rf "$temp_dir"' EXIT
 cat "$repo_root/Sources/Dockside/Usage.swift" > "$temp_dir/FeedAccountsCheck.swift"
 cat >> "$temp_dir/FeedAccountsCheck.swift" <<'SWIFT'
 import AppKit
+import Network
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -286,6 +287,66 @@ private final class FixtureDefaults: UserDefaults {
     override func string(forKey defaultName: String) -> String? { values[defaultName] }
 }
 
+@MainActor
+private struct FeedFixture {
+    let listener: NWListener
+    private let requests: AsyncStream<NWConnection>
+    private let queue: DispatchQueue
+
+    var url: URL { URL(string: "http://\(IPv4Address.loopback):\(listener.port!.rawValue)")! }
+
+    static func start() async throws -> Self {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: parameters)
+        let queue = DispatchQueue(label: "FeedFixture")
+        let states = AsyncStream.makeStream(of: NWListener.State.self)
+        let requests = AsyncStream.makeStream(of: NWConnection.self)
+        listener.stateUpdateHandler = { states.continuation.yield($0) }
+        listener.newConnectionHandler = { requests.continuation.yield($0) }
+        listener.start(queue: queue)
+        for await state in states.stream {
+            if case .ready = state { break }
+            if case .failed(let error) = state { throw error }
+        }
+        listener.stateUpdateHandler = nil
+        return Self(listener: listener, requests: requests.stream, queue: queue)
+    }
+
+    func nextRequest() async -> NWConnection {
+        var pending = requests.makeAsyncIterator()
+        let request = await pending.next()!
+        request.start(queue: queue)
+        let headerEnd = Data("\r\n\r\n".utf8)
+        var headers = Data()
+        while headers.range(of: headerEnd) == nil {
+            let chunk: Data = await withCheckedContinuation { continuation in
+                request.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, error in
+                    guard let data, !data.isEmpty, error == nil else {
+                        preconditionFailure("Feed fixture received an incomplete HTTP request")
+                    }
+                    continuation.resume(returning: data)
+                }
+            }
+            headers.append(chunk)
+        }
+        return request
+    }
+
+    func reply(to request: NWConnection, body: String?) {
+        let status = body == nil ? "503 Service Unavailable" : "200 OK"
+        let response = "HTTP/1.1 \(status)\r\nContent-Length: \(body?.utf8.count ?? 0)\r\nConnection: close\r\n\r\n\(body ?? "")"
+        request.send(content: Data(response.utf8), contentContext: .finalMessage, isComplete: true,
+                     completion: .contentProcessed { _ in request.cancel() })
+    }
+
+    func poll(_ poller: UsagePoller, body: String?) async {
+        let task = poller.beginFeedCheck()
+        reply(to: await nextRequest(), body: body)
+        await task.value
+    }
+}
+
 private extension UsagePoller {
     func beginClaudeCheck() -> Task<Void, Never> {
         fetchClaude()
@@ -296,9 +357,18 @@ private extension UsagePoller {
         await claudeTask?.value
     }
 
-    func publishFeedCheck(_ readings: [UsageReading]? = nil) {
-        if let readings { feedReadings = readings }
-        publish()
+    func beginFeedCheck() -> Task<Void, Never> {
+        fetchFeed()
+        return feedTask!
+    }
+
+    func finishFeedCheck() async { await feedTask?.value }
+
+    func publishFeedCheck() { publish() }
+
+    func checkAntigravity(at path: String) async {
+        fetchAntigravity(at: path)
+        await antigravityTask?.value
     }
 }
 
@@ -319,22 +389,189 @@ private func checkClaudePolling(in directory: URL, orgA: String, orgB: String) a
     assert(describe(local) == "Claude=98", "Poller did not immediately read the new org: \(describe(local))")
     print("Claude polling -> a pending old-org result is discarded and the new org is read immediately")
 
-    defaults.values["UsageFeedURL"] = "https://example.invalid/feed"
+    let fixture = try! await FeedFixture.start()
+    defer { fixture.listener.cancel() }
+    defaults.values["UsageFeedURL"] = fixture.url.absoluteString
     defaults.values["UsageFeedAccounts"] = "Claude,Work,Codex"
     let staleFeed = UsageClient.feedReadings(from: accounts(sample), names: ["Claude", "Work", "Codex"])
-    poller.publishFeedCheck(staleFeed)
+    await fixture.poll(poller, body: sample)
     assert(published.last == staleFeed, "Fixture must first publish Claude from the feed")
     defaults.values["UsageFeedAccounts"] = "Work,Codex"
     poller.publishFeedCheck()
     assert(published.last == local + Array(staleFeed.dropFirst(2)), "Removed feed Claude survived in the published rows")
 
     defaults.values["UsageFeedAccounts"] = "Claude,Work,Codex"
-    poller.publishFeedCheck(staleFeed)
+    await fixture.poll(poller, body: sample)
     assert(published.last == staleFeed)
     defaults.values.removeValue(forKey: "UsageFeedURL")
     poller.publishFeedCheck()
     assert(published.last == local, "Deleted feed URL left stale feed rows visible")
     print("Claude polling -> removing Claude or deleting the feed URL publishes one local Claude group")
+}
+
+@MainActor
+private func checkFeedPolling(in directory: URL) async throws {
+    let first = try await FeedFixture.start()
+    defer { first.listener.cancel() }
+    let defaults = FixtureDefaults()
+    defaults.values["UsageFeedURL"] = first.url.absoluteString
+    defaults.values["UsageFeedAccounts"] = "Codex,Claude"
+    var published: [[UsageReading]] = []
+    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory) { published.append($0) }
+    defer { poller.stop() }
+
+    let claude = """
+    {"name":"Claude","state":"ok","at":"2026-11-17T01:01:21Z","windows":[
+      {"label":" \\tFIVE_HOUR \\n","used":18,"resetsAt":"2099-11-17T03:20:00Z"},
+      {"label":"seven_day","durationMins":true,"used":41,"resetsAt":"2099-11-22T00:00:00Z"},
+      {"label":" seven_day_overage_included ","used":46,"resetsAt":"2099-11-22T00:00:00Z"},
+      {"label":"fable","used":98,"resetsAt":"2099-11-22T00:00:00Z"}]}
+    """
+    let weeklyReset = "2099-11-22T01:42:45Z"
+    let older = "2026-11-17T01:01:21Z"
+    let newer = "2026-11-17T02:01:21Z"
+    func codex(weekly: String, fiveHour: String, used: Int, at: String) -> String {
+        """
+        {"name":"Codex","state":"ok","at":"\(at)","windows":[
+          {"label":"five_hour","used":99,"resetsAt":"2000-11-17T03:20:00Z"},
+          {"label":"\(weekly)","durationMins":10080,"used":\(used),"resetsAt":"\(weeklyReset)"},
+          {"label":"\(fiveHour)","durationMins":300,"used":42,"resetsAt":"2099-11-17T03:20:00Z"},
+          {"label":"week","used":98,"resetsAt":"\(weeklyReset)"}]}
+        """
+    }
+    func feed(_ entries: String...) -> String { "{\"accounts\":[\(entries.joined(separator: ","))]}" }
+    let initial = codex(weekly: " PRIMARY ", fiveHour: "secondary", used: 61, at: older)
+    await first.poll(poller, body: feed(initial, claude))
+    let initialRows = published.last!
+    let expectedDurations: [TimeInterval?] = [18_000, 604_800, 18_000, 604_800, 604_800]
+    assert(describe(initialRows) == "Codex 5h=42 Codex=61 Claude 5h=18 Claude=41 Claude Fable=46", describe(initialRows))
+    assert(initialRows.map(\.duration) == expectedDurations)
+    assert(initialRows.map(\.isWeekly) == [false, true, false, true, false])
+    assert(initialRows.filter(\.hoverOnly).map(\.label) == ["Claude Fable"])
+
+    let swapped = codex(weekly: "secondary", fiveHour: "primary", used: 62, at: newer)
+    await first.poll(poller, body: feed(swapped, claude))
+    let good = published.last!
+    assert(describe(good) == "Codex 5h=42 Codex=62 Claude 5h=18 Claude=41 Claude Fable=46")
+
+    await first.poll(poller, body: nil)
+    assert(published.last == good, "HTTP failure cleared current readings")
+    await first.poll(poller, body: "{")
+    assert(published.last == good, "Invalid JSON cleared current readings")
+    let updatedClaude = claude.replacingOccurrences(of: "\"used\":41", with: "\"used\":43")
+    await first.poll(poller, body: feed(updatedClaude))
+    let retained = published.last!
+    assert(describe(retained) == "Codex 5h=42 Codex=62 Claude 5h=18 Claude=43 Claude Fable=46",
+           "A missing account should keep its reading while the other account updates")
+    for state in ["no reading", "logged out"] {
+        let unavailable = swapped.replacingOccurrences(of: "\"state\":\"ok\"", with: "\"state\":\"\(state)\"")
+        await first.poll(poller, body: feed(unavailable, updatedClaude))
+        assert(published.last == retained, "Codex cleared on state: \(state)")
+    }
+    await first.poll(poller, body: feed("{\"name\":\"Codex\",\"state\":\"ok\",\"windows\":[]}", updatedClaude))
+    assert(published.last == retained, "An empty window array cleared Codex")
+    await first.poll(poller, body: feed(initial, updatedClaude))
+    assert(published.last == retained, "An older observation replaced Codex")
+
+    let unsupported = ["", ",\"durationMins\":12", ",\"durationMins\":true", ",\"durationMins\":\"300\"",
+                       ",\"durationMins\":1e999"].map { duration in
+        "{\"label\":\"primary\",\"used\":99,\"resetsAt\":\"\(weeklyReset)\"\(duration)}"
+    }.joined(separator: ",")
+    let unknown = "{\"name\":\"Codex\",\"state\":\"ok\",\"at\":\"\(newer)\",\"windows\":[\(unsupported)]}"
+    await first.poll(poller, body: feed(unknown, updatedClaude))
+    assert(published.last == retained, "Unsupported durations cleared Codex")
+
+    let reset = UsageDate.parse(weeklyReset)!
+    for response in [nil, accounts(feed(unknown))] {
+        let before = UsageClient.feedReadings(after: response, previous: retained, names: ["Codex"],
+                                             now: reset.addingTimeInterval(-1))
+        assert(before == Array(retained.prefix(2)))
+        let after = UsageClient.feedReadings(after: response, previous: retained, names: ["Codex"], now: reset)
+        assert(after.count == 1 && after[0].used == nil && after[0].percentageText(at: reset) == "--",
+               "Codex stayed current at its reset")
+    }
+
+    defaults.values["UsageFeedAccounts"] = "CLAUDE,CODEX"
+    await first.poll(poller, body: nil)
+    assert(published.last == Array(retained.dropFirst(2)) + Array(retained.prefix(2)),
+           "The casing change should retain existing readings and honor the new order")
+    defaults.values["UsageFeedAccounts"] = "Claude"
+    await first.poll(poller, body: nil)
+    assert(published.last == Array(retained.dropFirst(2)),
+           "Removing a configured account kept its feed readings")
+    defaults.values["UsageFeedAccounts"] = "Codex"
+    await first.poll(poller, body: feed(swapped))
+    assert(published.last?.last?.used == 62, "URL switch needs a retained Codex reading")
+
+    let pendingTask = poller.beginFeedCheck()
+    let pendingRequest = await first.nextRequest()
+    let beforeRemoval = published.count
+    defaults.values.removeValue(forKey: "UsageFeedURL")
+    let lateCodex = codex(weekly: "primary", fiveHour: "secondary", used: 88, at: newer)
+    first.reply(to: pendingRequest, body: feed(lateCodex))
+    await pendingTask.value
+    await poller.finishFeedCheck()
+    assert(published.last.map(describe) == "Claude=--" && published.dropFirst(beforeRemoval).joined()
+        .allSatisfy { $0.account == UsageClient.claudeAccount }, "Removing the feed URL during a poll leaked feed readings")
+    defaults.values["UsageFeedURL"] = first.url.absoluteString
+    await first.poll(poller, body: nil)
+    assert(published.last.map(describe) == "Claude=-- Codex=--", "Restoring the feed URL resurrected removed readings")
+
+    await first.poll(poller, body: feed(swapped))
+    assert(published.last?.last?.used == 62, "URL switch needs a retained Codex reading")
+    let second = try await FeedFixture.start()
+    defer { second.listener.cancel() }
+    let oldTask = poller.beginFeedCheck()
+    let oldRequest = await first.nextRequest()
+    defaults.values["UsageFeedURL"] = second.url.absoluteString
+    defaults.values["UsageFeedAccounts"] = "Codex,Claude"
+    let beforeSwitch = published.count
+    first.reply(to: oldRequest, body: feed(lateCodex))
+    await oldTask.value
+    assert(published.last?.contains { $0.account == "feed:Codex" && $0.used != nil } == false,
+           "Changing the feed URL left its previous reading visible")
+    second.reply(to: await second.nextRequest(), body: feed(unknown, claude))
+    await poller.finishFeedCheck()
+    let replacementCodex = published.dropFirst(beforeSwitch).joined().filter { $0.account == "feed:Codex" }
+    assert(replacementCodex.allSatisfy { $0.used == nil },
+           "A pending response populated the replacement feed or invalid durations produced a meter")
+    assert(describe(published.last!) == "Codex=-- Claude 5h=18 Claude=41 Claude Fable=46",
+           "Unsupported durations affected the rest of the replacement feed")
+    print("Feed polling -> trimmed labels and duration slots, isolated failures and resets, older observations, and in-flight URL changes passed")
+
+    defaults.values["UsageFeedAccounts"] = "Claude,Work,Codex"
+    await second.poll(poller, body: sample)
+    assert(published.last.map(describe) == "Claude 5h=100 Claude=52 Work 5h=7 Work=3 Codex=61")
+    defaults.values["UsageFeedAccounts"] = "Claude,Codex"
+    poller.publishFeedCheck()
+    assert(published.last.map(describe) == "Claude 5h=100 Claude=52 Codex=61", "Removing Work left its feed rows visible")
+    defaults.values["UsageFeedAccounts"] = "Claude,Work,Codex"
+    await second.poll(poller, body: nil)
+    assert(published.last.map(describe) == "Claude 5h=100 Claude=52 Work=-- Codex=61",
+           "Re-adding Work during an outage resurrected its removed readings")
+
+    defaults.values["UsageFeedAccounts"] = "Work,Codex"
+    await second.poll(poller, body: sample)
+    assert(published.last.map(describe) == "Claude=-- Work 5h=7 Work=3 Codex=61")
+    defaults.values["UsageFeedAccounts"] = "Codex,Work"
+    poller.publishFeedCheck()
+    assert(published.last.map(describe) == "Claude=-- Codex=61 Work 5h=7 Work=3", "Reordering accounts needed another feed poll")
+
+    let feedGemini = swapped.replacingOccurrences(of: "\"Codex\"", with: "\"Gemini\"")
+    defaults.values["UsageFeedAccounts"] = "Codex,Gemini"
+    await second.poll(poller, body: feed(swapped, feedGemini))
+    assert(published.last?.filter { $0.account == "feed:Gemini" }.count == 2)
+    let agy = directory.appendingPathComponent("agy-usage-fixture")
+    let localGemini = antigravitySample.replacingOccurrences(of: "2026-12-", with: "2099-12-")
+    try "#!/bin/bash\ncat <<'JSON'\n\(localGemini)\nJSON\n".write(to: agy, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agy.path)
+
+    defaults.values["UsageFeedAccounts"] = "Codex"
+    await poller.checkAntigravity(at: agy.path)
+    assert(published.last.map(describe) == "Claude=-- Codex 5h=42 Codex=62 Gemini 5h=34 Gemini=71"
+        && published.last?.filter { $0.account == "gemini" }.count == 2,
+        "An Antigravity poll kept the removed Gemini feed rows alongside its local rows")
+    print("Feed accounts -> removals, reordering, and the switch to local Gemini take effect before the next feed poll")
 }
 
 @main
@@ -346,7 +583,9 @@ struct FeedAccountsCheck {
             fputs("TIMEOUT: check-feed-accounts hung\n", stderr)
             _exit(124)
         }
-        try! await checkClaudeUsage(in: URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true))
+        let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        try! await checkClaudeUsage(in: directory)
+        try! await checkFeedPolling(in: directory)
         let all = accounts(sample)
         let unique = UsageClient.accountNames(from: " Work, codex, WORK, CoDeX, work ")
         assert(unique == ["Work", "codex"], "Expected one configured account per case-insensitive name")
