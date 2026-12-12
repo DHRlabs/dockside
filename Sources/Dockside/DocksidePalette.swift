@@ -30,6 +30,7 @@ struct DocksidePalette {
     var track: NSColor { hairline(dark: 0.16, light: 0.14) }
     var buttonHighlight: NSColor { hairline(dark: 0.08, light: 0.06) }
     var fable: NSColor { pair(0x7F74F2, 0x5B4FD6) }
+    var spark: NSColor { pair(0x8B5CF6, 0x7C4DEA) }
     var resetText: NSColor { pair(0x8E8E93, 0x66666D) }
 
     // MARK: AI providers. Weekly is the rich color; five-hour is its lighter luminous tint.

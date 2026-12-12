@@ -7,6 +7,9 @@ final class BubblePanel: NSPanel {
     static let dockPlateCornerRadius: CGFloat = 15
     fileprivate static let compactWidthCap: CGFloat = 216
     fileprivate static let compactCellWidth: CGFloat = 46
+    fileprivate static let compactSparkGap: CGFloat = 8
+    fileprivate static let compactSparkWidth = compactCellWidth + compactSparkGap
+    fileprivate static let pinchedSparkWidth: CGFloat = 12
     // Dark-mode Dock plate calibration: black tint over regular glass.
     static let tintAlpha: CGFloat = 0.55
     // Measured black veil compensating for NSGlassEffectView's brighter black tint.
@@ -62,7 +65,7 @@ final class BubblePanel: NSPanel {
     }
 
     fileprivate enum AccountIcon: String, CaseIterable {
-        case claude, codex, antigravity
+        case claude, codex, antigravity, spark
 
         static let height: CGFloat = 13
         static let topInset: CGFloat = 4
@@ -160,34 +163,47 @@ final class BubblePanel: NSPanel {
 
     fileprivate static func barsWidth(count: Int) -> CGFloat { 10 + 12 * CGFloat(count) }
 
-    static func stage(available: CGFloat, previous: DockStage?, height: CGFloat, readings: [UsageReading])
+    static func stage(available: CGFloat, previous: DockStage?, height: CGFloat, readings: [UsageReading],
+                      hasSpark: Bool = false)
         -> DockStage {
-        let count = max(1, groups(readings).count)
+        let accounts = groups(readings).count
+        let count = max(1, accounts)
+        let appendsSpark = hasSpark && accounts > 0
+        let pinchedExtra = appendsSpark ? pinchedSparkWidth : 0
         return DockStage.fitting(available, previous: previous, requirements: [
-            (.normal, normalMinimum(height: height, count: count)),
-            (.compact, compactMinimum(count: count)),
-            (.pinchedPlus, barsWidth(count: count) + 45),
-            (.pinched, 48), (.micro, 28)
+            (.normal, normalMinimum(height: height, count: max(1, accounts + (hasSpark ? 1 : 0)))),
+            (.compact, compactMinimum(count: count) + (appendsSpark ? compactSparkWidth : 0)),
+            (.pinchedPlus, barsWidth(count: count) + 45 + pinchedExtra),
+            (.pinched, 48 + pinchedExtra), (.micro, 28)
         ])
     }
 
-    fileprivate static func placement(at location: DockLocation, previous: DockStage?, readings: [UsageReading])
+    fileprivate static func placement(at location: DockLocation, previous: DockStage?, readings: [UsageReading],
+                                      hasSpark: Bool = false)
         -> (stage: DockStage, frame: NSRect) {
         let height = location.snapped(location.frame.height)
         let end = location.snapped(location.frame.minX - dockGap)
         let available = end - location.snapped(location.screenFrame.minX + 4)
-        let next = stage(available: available, previous: previous, height: height, readings: readings)
-        let count = max(1, groups(readings).count)
+        let next = stage(available: available, previous: previous, height: height, readings: readings, hasSpark: hasSpark)
+        let accounts = groups(readings).count
+        let count = max(1, accounts)
+        let appendsSpark = hasSpark && accounts > 0
+        let pinchedExtra = appendsSpark ? pinchedSparkWidth : 0
         let width: CGFloat
         switch next {
         case .normal:
-            width = normalMinimum(height: height, count: count)
+            width = normalMinimum(height: height, count: max(1, accounts + (hasSpark ? 1 : 0)))
         case .compact:
-            width = compactMeterLayout(available: available, count: count)?.width ?? available
+            let extra = appendsSpark ? compactSparkWidth : 0
+            if hasSpark && accounts == 0 {
+                width = min(available, 16 + compactCellWidth)
+            } else {
+                width = (compactMeterLayout(available: available - extra, count: count)?.width ?? available - extra) + extra
+            }
         case .pinchedPlus:
-            width = barsWidth(count: count) + 45
+            width = barsWidth(count: count) + 45 + pinchedExtra
         case .pinched:
-            width = max(48, min(barsWidth(count: count), (available / 4).rounded(.down) * 4))
+            width = max(48 + pinchedExtra, min(barsWidth(count: count) + pinchedExtra, (available / 4).rounded(.down) * 4))
         case .micro: width = 24
         case .pinchedStatsOnly, .hidden: width = 0
         }
@@ -203,6 +219,7 @@ final class BubblePanel: NSPanel {
     private var readings: [UsageReading] = []
     /// The bubble row and compact view leave out the hover-only rows.
     private var bubbleReadings: [UsageReading] = []
+    private var spark: SparkStatus?
     private var theme: DocksideTheme = .material
     private var openTimer: Timer?
     private var usageDisplayTimer: Timer?
@@ -235,8 +252,17 @@ final class BubblePanel: NSPanel {
     func update(_ readings: [UsageReading]) {
         self.readings = readings
         bubbleReadings = readings.filter { !$0.hoverOnly }
-        bubbleView.update(bubbleReadings, fable: readings.filter { $0.hoverOnly })
-        hoverCard.update(readings)
+        updateContents()
+    }
+
+    func updateSpark(_ status: SparkStatus?) {
+        spark = status
+        updateContents()
+    }
+
+    private func updateContents() {
+        bubbleView.update(bubbleReadings, fable: readings.filter { $0.hoverOnly }, spark: spark)
+        hoverCard.update(readings, spark: spark)
         if let location {
             let previousFrame = frame
             place(leftOf: location)
@@ -280,7 +306,7 @@ final class BubblePanel: NSPanel {
         } ?? false
         self.location = location
         let (next, plate) = Self.placement(at: location, previous: screenChanged ? nil : stage,
-                                          readings: bubbleReadings)
+                                          readings: bubbleReadings, hasSpark: spark != nil)
         let changedStage = stage != next
         stage = next
         if changedStage { bubbleView.setStage(next) }
@@ -329,7 +355,7 @@ final class BubblePanel: NSPanel {
     private func refreshUsageDisplay() {
         bubbleView.refreshUsageDisplay()
         if hoverCard.isVisible, let location {
-            hoverCard.update(readings)
+            hoverCard.update(readings, spark: spark)
             placeHoverCard(at: location)
         }
         scheduleUsageDisplayRefresh()
@@ -349,13 +375,13 @@ final class BubblePanel: NSPanel {
 
     private func showHoverCard() {
         guard isVisible, let location else { return }
-        hoverCard.update(readings)
+        hoverCard.update(readings, spark: spark)
         placeHoverCard(at: location)
         hoverCard.show()
     }
 
     private func placeHoverCard(at location: DockLocation) {
-        let plate = location.hoverFrame(size: hoverCard.size(for: readings), x: frame.minX, above: frame.maxY)
+        let plate = location.hoverFrame(size: hoverCard.size(for: readings, spark: spark), x: frame.minX, above: frame.maxY)
         if hoverCard.frame != plate { hoverCard.setFrame(plate, display: true) }
     }
 
@@ -402,9 +428,10 @@ private final class BubbleView: NSView {
     override func mouseEntered(with event: NSEvent) { onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
 
-    func update(_ readings: [UsageReading], fable: [UsageReading]) {
+    func update(_ readings: [UsageReading], fable: [UsageReading], spark: SparkStatus? = nil) {
         meters.readings = readings
         meters.fableReadings = fable
+        meters.spark = spark
         refreshUsageDisplay()
     }
 
@@ -423,7 +450,8 @@ private final class BubbleView: NSView {
             let dates = resets.map(\.expiryDateText).formatted(.list(type: .and))
             return "\(group.name): \(count) banked \(noun), expiring \(dates)"
         }
-        setAccessibilityValue((usage + banked).joined(separator: ". "))
+        let spark = meters.spark.map { SparkDrawing.accessibilityText($0, at: now) }
+        setAccessibilityValue((usage + banked + [spark].compactMap { $0 }).joined(separator: ". "))
         meters.needsDisplay = true
     }
 
@@ -451,6 +479,7 @@ private final class UsageMetersView: NSView {
     var readings: [UsageReading] = []
     /// Hover-only Fable readings; each one draws a micro-bar under its account's weekly meter.
     var fableReadings: [UsageReading] = []
+    var spark: SparkStatus?
     var theme: DocksideTheme = .material
     var stage: DockStage = .normal
     /// Fixed clock for the countdown text; nil reads the current time at each draw.
@@ -473,9 +502,10 @@ private final class UsageMetersView: NSView {
     private func drawNormalMeters() {
         let height = bounds.height
         let groups = self.groups
-        guard !groups.isEmpty else { return }
+        let count = groups.count + (spark == nil ? 0 : 1)
+        guard count > 0 else { return }
         let now = self.now ?? Date()
-        let layout = BubblePanel.normalLayout(height: height, count: groups.count)
+        let layout = BubblePanel.normalLayout(height: height, count: count)
         guard bounds.width >= layout.width - 0.5 else { return }
         let s = BubblePanel.scale(height)
         let palette = docksidePalette
@@ -534,6 +564,14 @@ private final class UsageMetersView: NSView {
                 CockpitDraw.fillBar(bar, fraction: fable.share(at: now) ?? 0,
                                     radius: roundsUsageBars ? bar.height / 2 : 0, lit: violet, ghost: palette.ghost(violet))
             }
+        }
+        if let spark {
+            let x = layout.inset + CGFloat(groups.count) * (layout.columnWidth + layout.gap)
+            if !groups.isEmpty {
+                CockpitDraw.divider(at: x - layout.gap / 2, height: height, scale: s, color: palette.border)
+            }
+            SparkDrawing.normal(spark, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
+                                scale: s, now: now, palette: palette, icon: BubblePanel.AccountIcon.images[.spark])
         }
     }
 
@@ -641,9 +679,17 @@ private final class UsageMetersView: NSView {
         let now = self.now ?? Date()
         let groups = self.groups
         let count = groups.count
-        guard let layout = BubblePanel.compactMeterLayout(available: bounds.width, count: count) else { return }
         let height = bounds.height
         let scale = BubblePanel.scale(height)
+        let palette = docksidePalette
+        if let spark {
+            let width = BubblePanel.compactCellWidth
+            let center = count == 0 ? bounds.midX : bounds.maxX - 8 - width / 2
+            let cell = NSRect(x: center - width / 2, y: 0, width: width, height: height)
+            SparkDrawing.compact(spark, in: cell, scale: scale, palette: palette, icon: BubblePanel.AccountIcon.images[.spark])
+        }
+        let accountWidth = bounds.width - (spark == nil ? 0 : BubblePanel.compactSparkWidth)
+        guard let layout = BubblePanel.compactMeterLayout(available: accountWidth, count: count) else { return }
         let verticalInset = min(4, height * 0.07)
         let nameFont = NSFont.systemFont(ofSize: min(11, max(7.5, layout.meterWidth * 0.22)), weight: .medium)
         let percentFont = NSFont.monospacedDigitSystemFont(
@@ -656,15 +702,14 @@ private final class UsageMetersView: NSView {
         let meterGap = max(1, height * 0.02)
         let barHeight = max(0, percentY - meterGap - verticalInset)
         guard barHeight > 0 else { return }
-        let palette = docksidePalette
         let stack = BubblePanel.compactStackLayout(meterWidth: layout.meterWidth)
         let pixel = 1 / max(1, window?.backingScaleFactor ?? 2)
         let barY = (verticalInset / pixel).rounded() * pixel
         let barTop = ((verticalInset + barHeight) / pixel).rounded() * pixel
 
-        for index in 0..<max(0, count - 1) {
-            let x = layout.inset + CGFloat(index + 1) * layout.meterWidth
-                + CGFloat(index) * layout.gap + layout.gap / 2
+        for index in 0..<(spark == nil ? count - 1 : count) {
+            let gap = index == count - 1 ? BubblePanel.compactSparkGap : layout.gap
+            let x = layout.inset + CGFloat(index + 1) * layout.meterWidth + CGFloat(index) * layout.gap + gap / 2
             let separator = NSBezierPath()
             separator.lineWidth = theme == .material ? 0.5 : 0.75
             separator.move(to: NSPoint(x: x, y: verticalInset))
@@ -751,13 +796,14 @@ private final class UsageMetersView: NSView {
 
     private func drawPinchedMeters() {
         let groups = self.groups
-        guard !groups.isEmpty else { return }
+        let count = groups.count + (spark == nil ? 0 : 1)
+        guard count > 0 else { return }
         let now = self.now ?? Date()
         let palette = docksidePalette
         if stage == .micro {
-            let step = min(7, max(0, (bounds.height - 10) / CGFloat(groups.count)))
+            let step = min(7, max(0, (bounds.height - 10) / CGFloat(count)))
             for (index, group) in groups.enumerated() {
-                let center = bounds.midY + (CGFloat(groups.count - 1) / 2 - CGFloat(index)) * step
+                let center = bounds.midY + (CGFloat(count - 1) / 2 - CGFloat(index)) * step
                 let rows: [(UsageReading?, NSRect)] = [
                     (group.fiveHour, NSRect(x: bounds.midX - 6, y: center + 0.25, width: 12, height: min(1.5, step / 2))),
                     (group.weekly, NSRect(x: bounds.midX - 6, y: center - 1.75, width: 12, height: min(2, step / 2)))
@@ -772,12 +818,15 @@ private final class UsageMetersView: NSView {
                     }
                 }
             }
+            if let spark {
+                let center = bounds.midY - CGFloat(count - 1) / 2 * step
+                SparkDrawing.micro(spark, center: NSPoint(x: bounds.midX, y: center), palette: palette)
+            }
             return
         }
 
         var start: CGFloat = 5
-        if stage == .pinchedPlus {
-            let hero = readings.max { ($0.share(at: now) ?? -1) < ($1.share(at: now) ?? -1) }!
+        if stage == .pinchedPlus, let hero = readings.max(by: { ($0.share(at: now) ?? -1) < ($1.share(at: now) ?? -1) }) {
             let cell = NSRect(x: 5, y: bounds.midY, width: 38, height: 17)
             let heroColor = palette.usageText(hero.provider, fiveHour: hero.isFiveHour)
             drawText(hero.percentageText(at: now), in: cell,
@@ -789,7 +838,14 @@ private final class UsageMetersView: NSView {
             NSRect(x: 45, y: 10, width: 0.5, height: max(0, bounds.height - 20)).fill()
             start = 48
         }
-        let step = max(0, (bounds.width - start - 5) / CGFloat(groups.count))
+        let accountWidth = bounds.width - (spark == nil ? 0 : BubblePanel.pinchedSparkWidth)
+        if let spark {
+            let center = groups.isEmpty ? bounds.midX : accountWidth + BubblePanel.pinchedSparkWidth / 2 - 1
+            SparkDrawing.pinched(spark, center: NSPoint(x: center, y: bounds.midY),
+                                 height: max(0, bounds.height - 18), palette: palette)
+        }
+        guard !groups.isEmpty else { return }
+        let step = max(0, (accountWidth - start - 5) / CGFloat(groups.count))
         let pair = min(7, max(0, step - 1.5))
         let fiveWidth = pair * 2 / 7, gap = pair / 7, weekWidth = pair * 4 / 7
         for (index, group) in groups.enumerated() {
@@ -872,19 +928,24 @@ private final class HoverCardPanel: NSPanel {
         orderOut(nil)
     }
 
-    func size(for readings: [UsageReading], at now: Date = Date()) -> NSSize {
+    func size(for readings: [UsageReading], spark: SparkStatus? = nil, at now: Date = Date()) -> NSSize {
         let fonts = BubblePanel.meterFonts(nameSize: 12, percentSize: 13)
         let naturalWidth = readings.map {
             BubblePanel.meterTitleLineWidth($0, at: now, fonts: fonts)
         }.max() ?? 0
         let resetLines = readings.indices.flatMap { Self.bankedResetLines(after: $0, in: readings, at: now) }
         let resetWidth = resetLines.map { textSize($0, font: Self.bankedResetFont).width }.max() ?? 0
-        return NSSize(width: max(Self.width, ceil(max(naturalWidth, resetWidth)) + 36),
-                      height: 24 + Self.rowHeight * CGFloat(max(1, readings.count))
-                          + Self.bankedResetLineHeight * CGFloat(resetLines.count))
+        let sparkDetails = spark.map(SparkDrawing.hoverDetails) ?? []
+        let sparkWidth = sparkDetails.map { textSize($0, font: SparkDrawing.detailFont).width }.max() ?? 0
+        let rows = max(1, readings.count + (spark == nil ? 0 : 1))
+        let extraSparkLines = max(0, sparkDetails.count - 1)
+        return NSSize(width: max(Self.width, ceil(max(naturalWidth, resetWidth)) + 36, ceil(sparkWidth) + 24),
+                      height: 24 + Self.rowHeight * CGFloat(rows)
+                          + Self.bankedResetLineHeight * CGFloat(resetLines.count)
+                          + SparkDrawing.detailLineHeight * CGFloat(extraSparkLines))
     }
 
-    func update(_ readings: [UsageReading]) { cardView.update(readings) }
+    func update(_ readings: [UsageReading], spark: SparkStatus? = nil) { cardView.update(readings, spark: spark) }
 
     func setTheme(_ theme: DocksideTheme) {
         hasShadow = theme == .material
@@ -923,8 +984,9 @@ private final class HoverCardView: NSView {
         backdrop.frame = bounds
     }
 
-    func update(_ readings: [UsageReading]) {
+    func update(_ readings: [UsageReading], spark: SparkStatus? = nil) {
         rows.readings = readings
+        rows.spark = spark
         rows.needsDisplay = true
     }
 
@@ -945,7 +1007,9 @@ private final class HoverCardView: NSView {
 @MainActor
 private final class HoverCardRowsView: NSView {
     var readings: [UsageReading] = []
+    var spark: SparkStatus?
     var theme: DocksideTheme = .material
+    var now: Date?
     override var isFlipped: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -955,7 +1019,7 @@ private final class HoverCardRowsView: NSView {
         let barGap: CGFloat = 3.5
         let barHeight: CGFloat = 4.5
         let palette = docksidePalette
-        let now = Date()
+        let now = self.now ?? Date()
 
         var top = bounds.maxY - padding
         for (index, reading) in readings.enumerated() {
@@ -985,7 +1049,7 @@ private final class HoverCardRowsView: NSView {
                                           height: height),
                          font: HoverCardPanel.bankedResetFont, color: palette.secondary)
             }
-            if index + 1 < readings.count {
+            if index + 1 < readings.count || spark != nil {
                 let divider = NSBezierPath()
                 divider.lineWidth = 0.5
                 divider.move(to: NSPoint(x: padding, y: top))
@@ -993,6 +1057,11 @@ private final class HoverCardRowsView: NSView {
                 palette.border.setStroke()
                 divider.stroke()
             }
+        }
+        if let spark {
+            SparkDrawing.hover(spark, in: NSRect(x: padding, y: top - rowHeight,
+                                                 width: bounds.width - padding * 2, height: rowHeight),
+                               now: now, palette: palette)
         }
     }
 }
