@@ -23,17 +23,26 @@ private final class FixtureDefaults: UserDefaults {
 private let model = "DeepSeek-V4.1-Flash-1017"
 private let secondModel = "Qwen3-Coder"
 
+@MainActor private var failures = 0
+
+@MainActor
+private func check(_ passed: Bool, _ description: String) {
+    if !passed { failures += 1 }
+    print("\(passed ? "PASS" : "FAIL") \(description)")
+}
+
 private enum Reply: Sendable {
     case http(Int, String)
     case disconnect
 
     static func spark(reachable: Bool = true, models: [String] = [model], tps: Double? = 15.8,
-                      running: Int = 2, waiting: Int = 1) -> Self {
+                      running: Int = 2, waiting: Int = 1, lanesTotal: Int = 4,
+                      checkedAt: String = "2026-12-12T16:21:00Z") -> Self {
         let reading: [String: Any] = [
             "reachable": reachable, "models": models, "tps": tps as Any? ?? NSNull(),
             "tps_at": tps.map { _ in "2026-12-12T16:09:00Z" } as Any? ?? NSNull(),
             "running": running, "waiting": waiting,
-            "lanes_total": 4, "lanes_ours": 2, "checked_at": "2026-12-12T16:21:00Z"
+            "lanes_total": lanesTotal, "lanes_ours": 2, "checked_at": checkedAt
         ]
         let data = try! JSONSerialization.data(withJSONObject: ["accounts": [], "spark": reading])
         return .http(200, String(decoding: data, as: UTF8.self))
@@ -158,7 +167,7 @@ private func waitForPoll(_ poller: SparkPoller, replacing previous: Timer? = nil
 }
 
 @MainActor
-private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkStatus, offline: SparkStatus) {
+private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkStatus, eight: SparkStatus, offline: SparkStatus) {
     let defaults = FixtureDefaults()
     defaults.sparkURL = url
     var latest: SparkStatus?
@@ -180,6 +189,11 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     let noSpeed = await poll(.spark(tps: nil, running: 0, waiting: 0))!
     precondition(noSpeed.reachable && noSpeed.tps == nil && noSpeed.speedText == nil)
 
+    let partial = await poll(.http(200, #"{"spark":{"reachable":true,"tps":9.5}}"#))!
+    check(partial.reachable && partial.tps == 9.5 && partial.models.isEmpty && partial.running == 0
+          && partial.waiting == 0 && partial.lanesTotal == 4 && partial.lanesOurs == 0,
+          "Missing model and lane fields preserve the speed and use the contract defaults")
+
     let busy = await poll(.spark())!
     precondition(busy.reachable && busy.models == [model] && busy.tps == 15.8)
     precondition(busy.running == 2 && busy.waiting == 1 && busy.lanesTotal == 4 && busy.lanesOurs == 2)
@@ -192,6 +206,20 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     let idleStart = idle.idleSince!
     precondition(idle.reachable && idle.tps == busy.tps && idle.tpsAt == busy.tpsAt)
     precondition(idle.running == 0 && idle.waiting == 0 && idle.stateText(at: idleStart + 12 * 60) == "idle 12m")
+
+    let cached = await poll(.spark(reachable: false, running: 0, waiting: 0, checkedAt: "2026-12-12T16:30:30Z"))!
+    let resumed = await poll(.spark(running: 0, waiting: 0, checkedAt: "2026-12-12T16:31:00Z"))!
+    check(!cached.reachable && cached.idleSince == idleStart && resumed.reachable
+          && resumed.stateText(at: resumed.checkedAt!) == "idle 10m", "Idle 10m survives an offline reading")
+    let lost = await poll(.disconnect)!
+    let unavailable = await poll(.http(503, ""))!
+    let restored = await poll(.spark(running: 0, waiting: 0, checkedAt: "2026-12-12T16:32:00Z"))!
+    check(!lost.reachable && !unavailable.reachable && restored.reachable && restored.idleSince == resumed.idleSince,
+          "Consecutive transport failures preserve the idle clock")
+
+    let eight = await poll(.spark(running: 4, lanesTotal: 8, checkedAt: "2026-12-12T16:32:15Z"))!
+    let restarted = await poll(.spark(running: 0, waiting: 0, checkedAt: "2026-12-12T16:32:30Z"))!
+    check(eight.idleSince == nil && restarted.idleSince == restarted.checkedAt, "Busy activity restarts the idle clock")
 
     let hostedModels = [model, secondModel]
     let two = await poll(.spark(models: hostedModels))!
@@ -218,7 +246,7 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     _ = await waitForPoll(poller, replacing: timer)
     precondition(latest == nil && SparkFixture.requests == requests, "Removing the setting must hide Spark and skip requests")
     print("Spark setting -> clearing the URL hides the cell and skips the request")
-    return (busy, offline)
+    return (busy, eight, offline)
 }
 
 @MainActor
@@ -261,8 +289,20 @@ private func sameAccountPixels(_ original: NSBitmapImageRep, _ withSpark: NSBitm
     }
 }
 
+// Count separate marks in the Spark row, ignoring the plate between them.
 @MainActor
-private func checkRendering(busy: SparkStatus, offline: SparkStatus, in directory: URL) throws {
+private func hoverMarks(_ image: NSBitmapImageRep, from left: Int, rows: Range<Int>) -> [Range<Int>] {
+    let scale = image.pixelsWide / Int(image.size.width)
+    let top = image.pixelsHigh - (12 + Int(HoverCardPanel.rowHeight)) * scale
+    let lines = (top + rows.lowerBound * scale)..<(top + rows.upperBound * scale)
+    let background = image.colorAt(x: 10 * scale, y: lines.lowerBound)
+    return (left * scale..<(image.pixelsWide - 12 * scale)).split { x in
+        lines.allSatisfy { image.colorAt(x: x, y: $0) == background }
+    }
+}
+
+@MainActor
+private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: SparkStatus, in directory: URL) throws {
     _ = NSApplication.shared
     precondition(BubblePanel.AccountIcon.images[.spark] != nil, "The Spark bolt asset did not load")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -315,8 +355,18 @@ private func checkRendering(busy: SparkStatus, offline: SparkStatus, in director
         rows.readings = hoverReadings
         rows.spark = busy
         try write(render(rows, dark: dark), name: "hover-\(scheme)", to: directory)
+        rows.spark = eight
+        let wide = render(rows, dark: dark)
+        let bar = hoverMarks(wide, from: 12, rows: 21..<22)
+        let tick = hoverMarks(wide, from: 12, rows: 25..<26)
+        check(bar.count == 5 && tick == [bar[1]]
+              && bar[1].lowerBound - bar[0].upperBound == bar[2].lowerBound - bar[1].upperBound,
+              "Eight lanes draw four segments with the two-lane tick centered in the first gap (\(scheme))")
         rows.spark = offline
-        try write(render(rows, dark: dark), name: "hover-offline-\(scheme)", to: directory)
+        let unavailable = render(rows, dark: dark)
+        let dashes = hoverMarks(unavailable, from: Int(size.width) - 84, rows: 1..<15)
+        check(dashes.count == 2 && dashes[0].count == dashes[1].count, "Offline hover speed shows -- (\(scheme))")
+        try write(unavailable, name: "hover-offline-\(scheme)", to: directory)
     }
 }
 
@@ -343,8 +393,9 @@ private struct SparkCellCheck {
             listener?.cancel()
             session?.invalidateAndCancel()
         }
-        let (busy, offline) = await checkPolling(url: url, session: session)
-        try checkRendering(busy: busy, offline: offline, in: directory)
+        let (busy, eight, offline) = await checkPolling(url: url, session: session)
+        try checkRendering(busy: busy, eight: eight, offline: offline, in: directory)
+        if failures > 0 { exit(1) }
         print("Spark cell checks passed")
     }
 }

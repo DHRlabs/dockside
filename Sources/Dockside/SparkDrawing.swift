@@ -40,7 +40,7 @@ enum SparkDrawing {
             speedX += width + 3 * s
         }
         drawSpeed(status, in: NSRect(x: speedX, y: 10.5 * s, width: cell.maxX - speedX, height: 18 * s),
-                  numberSize: 14.5 * s, unitSize: 8.5 * s, palette: palette)
+                  numberSize: 14.5 * s, unitSize: 8.5 * s, showCached: true, palette: palette)
     }
 
     static func compact(_ status: SparkStatus, in cell: NSRect, scale s: CGFloat,
@@ -96,9 +96,9 @@ enum SparkDrawing {
                  in: NSRect(x: stateX, y: titleY, width: row.maxX - stateX - 72, height: 15),
                  font: titleFont, color: palette.tertiary)
         drawSpeed(status, in: NSRect(x: row.midX, y: titleY, width: row.width / 2, height: 16),
-                  numberSize: 13, unitSize: 12, palette: palette)
+                  numberSize: 13, unitSize: 12, showCached: false, palette: palette)
 
-        let count = min(12, status.lanesTotal)
+        let count = min(4, status.lanesTotal)
         let gap = min(3, row.width / CGFloat(count) * 0.2)
         let width = (row.width - CGFloat(count - 1) * gap) / CGFloat(count)
         let barY = titleY - 8.5
@@ -109,7 +109,8 @@ enum SparkDrawing {
         }
         if status.reachable {
             let share = CGFloat(min(status.lanesOurs, status.lanesTotal)) / CGFloat(status.lanesTotal)
-            let tickX = min(row.maxX - 2, max(row.minX, row.minX + row.width * share - 1))
+            let center = row.minX + (width + gap) * CGFloat(count) * share - gap / 2
+            let tickX = min(row.maxX - 2, max(row.minX, center - 1))
             palette.primary.setFill()
             NSRect(x: tickX, y: barY - 3, width: 2, height: 10.5).fill()
         }
@@ -152,10 +153,11 @@ enum SparkDrawing {
     }
 
     private static func drawSpeed(_ status: SparkStatus, in rect: NSRect, numberSize: CGFloat, unitSize: CGFloat,
-                                  palette: DocksidePalette) {
-        let number = status.speedText ?? "--"
+                                  showCached: Bool, palette: DocksidePalette) {
+        let speed = status.reachable || showCached ? status.speedText : nil
+        let number = speed ?? "--"
         let unitFont = NSFont.systemFont(ofSize: unitSize, weight: .medium)
-        let unitWidth = status.tps == nil ? 0 : ceil(textSize("tok/s", font: unitFont).width) + 3
+        let unitWidth = speed == nil ? 0 : ceil(textSize("tok/s", font: unitFont).width) + 3
         let numberWidth = rect.width - unitWidth
         guard numberWidth >= 5 else { return }
         let numberFont = fittedMeterFont(number, width: numberWidth, size: numberSize, weight: .bold)

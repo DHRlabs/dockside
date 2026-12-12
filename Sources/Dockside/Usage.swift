@@ -336,13 +336,13 @@ struct SparkStatus: Decodable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         reachable = try container.decode(Bool.self, forKey: .reachable)
-        models = try container.decode([String].self, forKey: .models)
+        models = try container.decodeIfPresent([String].self, forKey: .models) ?? []
         tps = try container.decodeIfPresent(Double.self, forKey: .tps)
         tpsAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .tpsAt))
-        running = max(0, try container.decode(Int.self, forKey: .running))
-        waiting = max(0, try container.decode(Int.self, forKey: .waiting))
-        lanesTotal = max(1, try container.decode(Int.self, forKey: .lanesTotal))
-        lanesOurs = max(0, try container.decode(Int.self, forKey: .lanesOurs))
+        running = max(0, try container.decodeIfPresent(Int.self, forKey: .running) ?? 0)
+        waiting = max(0, try container.decodeIfPresent(Int.self, forKey: .waiting) ?? 0)
+        lanesTotal = max(1, try container.decodeIfPresent(Int.self, forKey: .lanesTotal) ?? 4)
+        lanesOurs = max(0, try container.decodeIfPresent(Int.self, forKey: .lanesOurs) ?? 0)
         checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
     }
 
@@ -358,13 +358,13 @@ struct SparkStatus: Decodable, Equatable {
     static func updated(after next: SparkStatus?, previous: SparkStatus?, at now: Date = Date()) -> SparkStatus? {
         if var next, next.reachable {
             if next.running == 0 {
-                let continuingIdle = previous?.reachable == true && previous?.running == 0
-                next.idleSince = (continuingIdle ? previous?.idleSince : nil) ?? next.checkedAt ?? now
+                next.idleSince = previous?.idleSince ?? next.checkedAt ?? now
             }
             return next
         }
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
-        if let next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
+        if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
+            next.idleSince = previous?.idleSince
             return next
         }
         var offline = previous
