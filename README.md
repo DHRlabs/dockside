@@ -132,6 +132,18 @@ Include `Claude` in `UsageFeedAccounts` to use the feed and desktop cache for th
 
 Include `Codex` in `UsageFeedAccounts` to give Codex a position in the feed order. Dockside shows one Codex group and switches to the feed when the local readings are missing or expired. A temporary CLI failure keeps the last local readings until their reset times. When the feed is disabled or its account list omits Codex, Dockside puts available local Codex meters immediately after Claude.
 
+### Optional Spark status
+
+Set `SparkStatusURL` to the full HTTP or HTTPS address of your Agent Ladder `/api/usage` endpoint.
+
+```sh
+defaults write com.dhrlabs.dockside SparkStatusURL "<Agent Ladder usage endpoint>"
+```
+
+Dockside reads the endpoint's `spark` object every 15 seconds. The cell appears after the account meters once a reading is available. It shows the hosted model, lane activity, and the average decode speed per request in tokens per second. Hover to see every model ID, your share of the lanes, and any requests waiting. Idle time starts with the first idle reading Dockside observes. Offline readings keep the last model and speed in gray.
+
+To remove the cell, run `defaults delete com.dhrlabs.dockside SparkStatusURL`.
+
 ## Buttons from other apps
 
 Other apps can add buttons to the strip at the right end of the Dock. The wire contract is in [PROTOCOL.md](PROTOCOL.md).
@@ -143,9 +155,10 @@ bash Scripts/check-compact-layout.sh
 bash Scripts/check-feed-accounts.sh
 bash Scripts/check-button-reconnect.sh
 bash Scripts/check-fable-hover.sh
+bash Scripts/check-spark-cell.sh
 ```
 
-These scripts check compact-layout geometry, local usage and feed accounts, button reconnect, and the hover-only Fable rows.
+These scripts check compact-layout geometry, local usage and feed accounts, button reconnect, the hover-only Fable rows, and Spark polling and rendering.
 
 ## Credits and license
 

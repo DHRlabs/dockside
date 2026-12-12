@@ -316,6 +316,123 @@ final class UsagePoller {
     }
 }
 
+struct SparkStatus: Decodable, Equatable {
+    private(set) var reachable: Bool
+    let models: [String]
+    let tps: Double?
+    let tpsAt: Date?
+    let running: Int
+    let waiting: Int
+    let lanesTotal: Int
+    let lanesOurs: Int
+    let checkedAt: Date?
+    private(set) var idleSince: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case reachable, models, tps, running, waiting
+        case tpsAt = "tps_at", lanesTotal = "lanes_total", lanesOurs = "lanes_ours", checkedAt = "checked_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        reachable = try container.decode(Bool.self, forKey: .reachable)
+        models = try container.decode([String].self, forKey: .models)
+        tps = try container.decodeIfPresent(Double.self, forKey: .tps)
+        tpsAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .tpsAt))
+        running = max(0, try container.decode(Int.self, forKey: .running))
+        waiting = max(0, try container.decode(Int.self, forKey: .waiting))
+        lanesTotal = max(1, try container.decode(Int.self, forKey: .lanesTotal))
+        lanesOurs = max(0, try container.decode(Int.self, forKey: .lanesOurs))
+        checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
+    }
+
+    var speedText: String? { tps.map { $0.formatted(.number.precision(.fractionLength(1))) } }
+
+    func stateText(at now: Date) -> String {
+        guard reachable else { return "offline" }
+        if running > 0 { return "\(running) of \(lanesTotal) busy" }
+        guard let idleSince, now.timeIntervalSince(idleSince) >= 60 else { return "idle" }
+        return "idle \(Int(now.timeIntervalSince(idleSince) / 60))m"
+    }
+
+    static func updated(after next: SparkStatus?, previous: SparkStatus?, at now: Date = Date()) -> SparkStatus? {
+        if var next, next.reachable {
+            if next.running == 0 {
+                let continuingIdle = previous?.reachable == true && previous?.running == 0
+                next.idleSince = (continuingIdle ? previous?.idleSince : nil) ?? next.checkedAt ?? now
+            }
+            return next
+        }
+        // Ladder can provide its cached reading even before this Dockside process sees a live response.
+        if let next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
+            return next
+        }
+        var offline = previous
+        offline?.reachable = false
+        return offline
+    }
+}
+
+@MainActor
+final class SparkPoller {
+    private let defaults: UserDefaults
+    private let session: URLSession?
+    private let onStatus: (SparkStatus?) -> Void
+    private var timer: Timer?
+    private var task: Task<Void, Never>?
+    private var lastURL: URL?
+    private var status: SparkStatus?
+
+    init(defaults: UserDefaults = .standard, session: URLSession? = nil,
+         onStatus: @escaping (SparkStatus?) -> Void) {
+        self.defaults = defaults
+        self.session = session
+        self.onStatus = onStatus
+    }
+
+    func start() {
+        guard timer == nil, task == nil else { return }
+        fetch()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        task?.cancel()
+        task = nil
+    }
+
+    private func fetch() {
+        let url = UsageClient.sparkURL(in: defaults)
+        if lastURL != url {
+            lastURL = url
+            publish(nil)
+        }
+        guard let url else { schedule(); return }
+        task = Task { [weak self, session] in
+            let next = await UsageClient.fetchSpark(from: url, session: session)
+            guard let self, !Task.isCancelled else { return }
+            task = nil
+            guard UsageClient.sparkURL(in: defaults) == url else { fetch(); return }
+            schedule()
+            publish(SparkStatus.updated(after: next, previous: status))
+        }
+    }
+
+    private func schedule() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.fetch() }
+        }
+    }
+
+    private func publish(_ next: SparkStatus?) {
+        guard status != next else { return }
+        status = next
+        onStatus(next)
+    }
+}
+
 private enum UsageClient {
     enum ReadResult {
         case readings([UsageReading])
@@ -325,6 +442,10 @@ private enum UsageClient {
     /// Optional usage feed, set with `defaults write com.dhrlabs.dockside UsageFeedURL <url>`.
     static func feedURL(in defaults: UserDefaults) -> URL? {
         validatedFeedURL(defaults.string(forKey: "UsageFeedURL"))
+    }
+
+    static func sparkURL(in defaults: UserDefaults) -> URL? {
+        validatedFeedURL(defaults.string(forKey: "SparkStatusURL"))
     }
 
     static func validatedFeedURL(_ text: String?) -> URL? {
@@ -414,11 +535,20 @@ private enum UsageClient {
     }
 
     static func fetchFeed(from url: URL) async -> [FeedAccount]? {
-        guard let (data, response) = try? await feedSession.data(from: url),
-              (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
-              let feed = try? JSONDecoder().decode(UsageFeed.self, from: data)
-        else { return nil }
-        return feed.accounts
+        let feed: UsageFeed? = await fetchJSON(from: url, session: feedSession)
+        return feed?.accounts
+    }
+
+    static func fetchSpark(from url: URL, session: URLSession? = nil) async -> SparkStatus? {
+        struct Envelope: Decodable { let spark: SparkStatus? }
+        let response: Envelope? = await fetchJSON(from: url, session: session ?? feedSession)
+        return response?.spark
+    }
+
+    private static func fetchJSON<Response: Decodable>(from url: URL, session: URLSession) async -> Response? {
+        guard let (data, response) = try? await session.data(from: url),
+              let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { return nil }
+        return try? JSONDecoder().decode(Response.self, from: data)
     }
 
     /// Feed accounts to show, in order, from `defaults write com.dhrlabs.dockside UsageFeedAccounts "Codex,Work"`.
