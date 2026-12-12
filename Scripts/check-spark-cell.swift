@@ -217,6 +217,12 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     check(!lost.reachable && !unavailable.reachable && restored.reachable && restored.idleSince == resumed.idleSince,
           "Consecutive transport failures preserve the idle clock")
 
+    let cachedBusy = await poll(.spark(reachable: false, running: 2, checkedAt: "2026-12-12T16:40:00Z"))!
+    let afterBusy = await poll(.spark(running: 0, waiting: 0, checkedAt: "2026-12-12T16:41:00Z"))!
+    check(!cachedBusy.reachable && cachedBusy.idleSince == nil && afterBusy.idleSince == afterBusy.checkedAt
+          && afterBusy.stateText(at: afterBusy.checkedAt!) == "idle",
+          "A cached busy reading clears the idle clock, so the next idle reading is not idle 10m")
+
     let eight = await poll(.spark(running: 4, lanesTotal: 8, checkedAt: "2026-12-12T16:32:15Z"))!
     let restarted = await poll(.spark(running: 0, waiting: 0, checkedAt: "2026-12-12T16:32:30Z"))!
     check(eight.idleSince == nil && restarted.idleSince == restarted.checkedAt, "Busy activity restarts the idle clock")
@@ -247,6 +253,15 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     precondition(latest == nil && SparkFixture.requests == requests, "Removing the setting must hide Spark and skip requests")
     print("Spark setting -> clearing the URL hides the cell and skips the request")
     return (busy, eight, offline)
+}
+
+private func sparkStatus(reachable: Bool, tps: Double?, running: Int, lanesTotal: Int, lanesOurs: Int) -> SparkStatus {
+    let reading: [String: Any] = [
+        "reachable": reachable, "models": [model], "tps": tps as Any? ?? NSNull(),
+        "running": running, "waiting": 0, "lanes_total": lanesTotal, "lanes_ours": lanesOurs
+    ]
+    let data = try! JSONSerialization.data(withJSONObject: reading)
+    return try! JSONDecoder().decode(SparkStatus.self, from: data)
 }
 
 @MainActor
@@ -287,6 +302,12 @@ private func sameAccountPixels(_ original: NSBitmapImageRep, _ withSpark: NSBitm
         memcmp(originalData + row * original.bytesPerRow, sparkData + row * withSpark.bytesPerRow,
                bytesInAccountArea) == 0
     }
+}
+
+// Pixel row of a point offset below the top of the Spark row.
+private func top(_ image: NSBitmapImageRep, row: Int) -> Int {
+    let scale = image.pixelsWide / Int(image.size.width)
+    return image.pixelsHigh - (12 + Int(HoverCardPanel.rowHeight)) * scale + row * scale
 }
 
 // Count separate marks in the Spark row, ignoring the plate between them.
@@ -334,6 +355,15 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
             meters.stage = placement.stage
             meters.now = now
             meters.readings = readings
+            if stage != .pinched {
+                let speeds = [true, false].map { hasSpeed -> NSBitmapImageRep in
+                    meters.spark = sparkStatus(reachable: false, tps: hasSpeed ? 15.8 : nil, running: 2,
+                                               lanesTotal: 4, lanesOurs: 2)
+                    return render(meters, dark: dark)
+                }
+                check(speeds[0].tiffRepresentation == speeds[1].tiffRepresentation,
+                      "Offline \(name) bubble draws -- instead of the last speed (\(scheme))")
+            }
             meters.spark = busy
             let image = render(meters, dark: dark)
             if stage == .normal {
@@ -362,6 +392,23 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         check(bar.count == 5 && tick == [bar[1]]
               && bar[1].lowerBound - bar[0].upperBound == bar[2].lowerBound - bar[1].upperBound,
               "Eight lanes draw four segments with the two-lane tick centered in the first gap (\(scheme))")
+        let segments = [bar[0], bar[2], bar[3], bar[4]]
+        let fills = segments.map { wide.colorAt(x: ($0.lowerBound + $0.upperBound) / 2, y: top(wide, row: 21)) }
+        check(fills[0] == fills[1] && fills[2] == fills[3] && fills[0] != fills[2],
+              "Four busy of eight lanes light two of four segments (\(scheme))")
+        try write(wide, name: "hover-eight-\(scheme)", to: directory)
+
+        let scale = wide.pixelsWide / Int(wide.size.width)
+        let leftEdge = 12 * scale
+        let rightEdge = wide.pixelsWide - 12 * scale
+        rows.spark = sparkStatus(reachable: true, tps: 15.8, running: 4, lanesTotal: 8, lanesOurs: 0)
+        let noShare = hoverMarks(render(rows, dark: dark), from: 12, rows: 25..<26)
+        check(noShare.count == 1 && noShare[0].lowerBound == leftEdge && noShare[0].count == 2 * scale,
+              "A share of zero keeps the tick inside the left edge (\(scheme))")
+        rows.spark = sparkStatus(reachable: true, tps: 15.8, running: 4, lanesTotal: 8, lanesOurs: 8)
+        let fullShare = hoverMarks(render(rows, dark: dark), from: 12, rows: 25..<26)
+        check(fullShare.count == 1 && fullShare[0].upperBound == rightEdge && fullShare[0].count == 2 * scale,
+              "A full share keeps the tick inside the right edge (\(scheme))")
         rows.spark = offline
         let unavailable = render(rows, dark: dark)
         let dashes = hoverMarks(unavailable, from: Int(size.width) - 84, rows: 1..<15)

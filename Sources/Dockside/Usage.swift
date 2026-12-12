@@ -364,7 +364,7 @@ struct SparkStatus: Decodable, Equatable {
         }
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
         if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
-            next.idleSince = previous?.idleSince
+            next.idleSince = next.running == 0 ? previous?.idleSince : nil
             return next
         }
         var offline = previous

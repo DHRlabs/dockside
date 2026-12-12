@@ -40,14 +40,14 @@ enum SparkDrawing {
             speedX += width + 3 * s
         }
         drawSpeed(status, in: NSRect(x: speedX, y: 10.5 * s, width: cell.maxX - speedX, height: 18 * s),
-                  numberSize: 14.5 * s, unitSize: 8.5 * s, showCached: true, palette: palette)
+                  numberSize: 14.5 * s, unitSize: 8.5 * s, palette: palette)
     }
 
     static func compact(_ status: SparkStatus, in cell: NSRect, scale s: CGFloat,
                         palette: DocksidePalette, icon: NSImage?) {
         drawBolt(icon, in: NSRect(x: cell.midX - 6.5 * s, y: cell.maxY - 17 * s, width: 13 * s, height: 13 * s),
                  color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
-        drawText(status.speedText ?? "--",
+        drawText(status.reachable ? status.speedText ?? "--" : "--",
                  in: NSRect(x: cell.minX, y: 17.5 * s, width: cell.width, height: 14 * s),
                  font: .monospacedDigitSystemFont(ofSize: 10.1 * s, weight: .semibold),
                  color: speedColor(status, palette: palette), alignment: .center)
@@ -96,7 +96,7 @@ enum SparkDrawing {
                  in: NSRect(x: stateX, y: titleY, width: row.maxX - stateX - 72, height: 15),
                  font: titleFont, color: palette.tertiary)
         drawSpeed(status, in: NSRect(x: row.midX, y: titleY, width: row.width / 2, height: 16),
-                  numberSize: 13, unitSize: 12, showCached: false, palette: palette)
+                  numberSize: 13, unitSize: 12, palette: palette)
 
         let count = min(4, status.lanesTotal)
         let gap = min(3, row.width / CGFloat(count) * 0.2)
@@ -153,8 +153,8 @@ enum SparkDrawing {
     }
 
     private static func drawSpeed(_ status: SparkStatus, in rect: NSRect, numberSize: CGFloat, unitSize: CGFloat,
-                                  showCached: Bool, palette: DocksidePalette) {
-        let speed = status.reachable || showCached ? status.speedText : nil
+                                  palette: DocksidePalette) {
+        let speed = status.reachable ? status.speedText : nil
         let number = speed ?? "--"
         let unitFont = NSFont.systemFont(ofSize: unitSize, weight: .medium)
         let unitWidth = speed == nil ? 0 : ceil(textSize("tok/s", font: unitFont).width) + 3

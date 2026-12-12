@@ -142,7 +142,7 @@ defaults write com.dhrlabs.dockside SparkStatusURL "<Agent Ladder usage endpoint
 
 Dockside reads the endpoint's `spark` object every 15 seconds. The cell appears after the account meters once a reading is available. It shows the hosted model, lane activity, and the average decode speed per request in tokens per second. Hover to see every model ID, your share of the lanes on a bar with up to four segments, and any requests waiting.
 
-Idle time starts with the first idle reading and continues through failed polls until Spark reports activity. When Spark is offline, the bubble keeps the last model and speed in gray. The hover card shows `--` for speed.
+Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble keeps the last model name and lanes in gray and shows `--` for speed, as does the hover card.
 
 To remove the cell, run `defaults delete com.dhrlabs.dockside SparkStatusURL`.
 
