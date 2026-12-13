@@ -916,6 +916,7 @@ private final class UsageMetersView: NSView {
 @MainActor
 private final class HoverCardPanel: NSPanel {
     private static let width: CGFloat = 260
+    fileprivate static let padding: CGFloat = 12
     fileprivate static let rowHeight: CGFloat = 48
     /// Row heights tried in order until the card fits the screen; the last drops the pace verdict line.
     fileprivate static let rowLayouts = [HoverRowLayout(height: 48, showsVerdict: true),
@@ -957,21 +958,30 @@ private final class HoverCardPanel: NSPanel {
         let naturalWidth = readings.map {
             BubblePanel.meterTitleLineWidth($0, at: now, fonts: fonts)
         }.max() ?? 0
-        let resetLines = readings.indices.flatMap { Self.bankedResetLines(after: $0, in: readings, at: now) }
-        let resetWidth = resetLines.map { textSize($0, font: Self.bankedResetFont).width }.max() ?? 0
+        let resetLines = readings.indices.map { Self.bankedResetLines(after: $0, in: readings, at: now) }
+        let resetWidth = resetLines.joined().map { textSize($0, font: Self.bankedResetFont).width }.max() ?? 0
         let sparkDetails = spark.map(SparkDrawing.hoverDetails) ?? []
         let sparkWidth = sparkDetails.map { textSize($0, font: SparkDrawing.detailFont).width }.max() ?? 0
         let extraSparkLines = max(0, sparkDetails.count - 1)
-        let fixed = 24 + Self.bankedResetLineHeight * CGFloat(resetLines.count)
-            + SparkDrawing.detailLineHeight * CGFloat(extraSparkLines)
+        let fixed = 2 * Self.padding + SparkDrawing.detailLineHeight * CGFloat(extraSparkLines)
             + (spark == nil ? 0 : Self.rowHeight)
-        func height(_ layout: HoverRowLayout) -> CGFloat {
-            fixed + (readings.isEmpty && spark == nil ? Self.rowHeight : layout.height * CGFloat(readings.count))
+        let resetHeight = Self.bankedResetLineHeight * CGFloat(resetLines.joined().count)
+        let layout = Self.rowLayouts.first { fixed + resetHeight + $0.height * CGFloat(readings.count) <= maxHeight }
+            ?? Self.rowLayouts[Self.rowLayouts.count - 1]
+
+        // Reserve the full Spark row before fitting complete account rows and their reset lines.
+        var height = fixed
+        var visibleReadingCount = 0
+        for lines in resetLines {
+            let rowHeight = layout.height + Self.bankedResetLineHeight * CGFloat(lines.count)
+            guard height + rowHeight <= maxHeight else { break }
+            height += rowHeight
+            visibleReadingCount += 1
         }
-        let layout = Self.rowLayouts.first { height($0) <= maxHeight } ?? Self.rowLayouts[Self.rowLayouts.count - 1]
-        cardView.setRowLayout(layout)
+        if readings.isEmpty && spark == nil { height += min(Self.rowHeight, max(0, maxHeight - height)) }
+        cardView.setRowLayout(layout, visibleReadingCount: visibleReadingCount)
         return NSSize(width: max(Self.width, ceil(max(naturalWidth, resetWidth)) + 36, ceil(sparkWidth) + 24),
-                      height: height(layout))
+                      height: height)
     }
 
     func update(_ readings: [UsageReading], spark: SparkStatus? = nil) { cardView.update(readings, spark: spark) }
@@ -1024,9 +1034,10 @@ private final class HoverCardView: NSView {
         rows.needsDisplay = true
     }
 
-    func setRowLayout(_ layout: HoverRowLayout) {
-        guard rows.rowLayout != layout else { return }
+    func setRowLayout(_ layout: HoverRowLayout, visibleReadingCount: Int) {
+        guard rows.rowLayout != layout || rows.visibleReadingCount != visibleReadingCount else { return }
         rows.rowLayout = layout
+        rows.visibleReadingCount = visibleReadingCount
         rows.needsDisplay = true
     }
 
@@ -1050,11 +1061,12 @@ private final class HoverCardRowsView: NSView {
     var spark: SparkStatus?
     var theme: DocksideTheme = .material
     var rowLayout = HoverCardPanel.rowLayouts[0]
+    var visibleReadingCount: Int?
     var now: Date?
     override var isFlipped: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
-        let padding: CGFloat = 12
+        let padding = HoverCardPanel.padding
         let rowHeight = rowLayout.height
         let fonts = BubblePanel.meterFonts(nameSize: 12, percentSize: 13)
         let barGap: CGFloat = 3.5
@@ -1063,7 +1075,8 @@ private final class HoverCardRowsView: NSView {
         let now = self.now ?? Date()
 
         var top = bounds.maxY - padding
-        for (index, reading) in readings.enumerated() {
+        let visibleReadings = readings.prefix(visibleReadingCount ?? readings.count)
+        for (index, reading) in visibleReadings.enumerated() {
             let lineY = top - fonts.lineHeight
             meterFillColor(for: reading, palette: palette).setFill()
             NSBezierPath(roundedRect: NSRect(x: padding, y: lineY + 4, width: 6, height: 6),
@@ -1090,7 +1103,7 @@ private final class HoverCardRowsView: NSView {
                                           height: height),
                          font: HoverCardPanel.bankedResetFont, color: palette.secondary)
             }
-            if index + 1 < readings.count || spark != nil {
+            if index + 1 < visibleReadings.count || spark != nil {
                 let divider = NSBezierPath()
                 divider.lineWidth = 0.5
                 divider.move(to: NSPoint(x: padding, y: top))

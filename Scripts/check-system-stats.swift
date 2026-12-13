@@ -3,8 +3,9 @@ import Foundation
 
 @main
 struct SystemStatsCheck {
-    @MainActor static func main() async {
+    @MainActor static func main() async throws {
         deterministic()
+        try checkTopProcesses()
         if CommandLine.arguments.contains("--hardware") {
             await hardwareSmoke()
         }
@@ -127,6 +128,40 @@ struct SystemStatsCheck {
         assert(TemperatureUnit.system.resolved(for: Locale(identifier: "en_US")) == .fahrenheit)
         assert(TemperatureUnit.system.resolved(for: Locale(identifier: "en_GB")) == .celsius)
         print("Deterministic VM, GPU, RAM tank stages, SSD activity, pressure, stale-metric and temperature checks passed")
+    }
+
+    static func checkTopProcesses() throws {
+        DispatchQueue.concurrentPerform(iterations: 8) { index in
+            if index.isMultiple(of: 2) {
+                precondition(TopProcesses.topCPU() != nil, "The CPU hover must read the actual process list")
+            } else {
+                precondition(TopProcesses.topMemory() != nil, "The RAM hover must read actual process footprints")
+            }
+        }
+        print("Concurrent CPU and RAM hover reads passed")
+
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let clock = SuspendingClock()
+        for closesStdout in [false, true] {
+            let pidFile = fixture.appendingPathComponent(closesStdout ? "closed" : "open")
+            let child = """
+                trap '' TERM
+                printf '%s' "$$" > "$1"
+                if [ "$2" = closed ]; then exec 1>&-; fi
+                exec /bin/sleep 5
+                """
+            let start = clock.now
+            let result = Subprocess.readOutput(at: "/bin/sh", arguments: ["-c", child, "sh", pidFile.path, pidFile.lastPathComponent],
+                                               timeout: .milliseconds(400))
+            precondition(result == nil && clock.now - start < .seconds(2), "A hanging child must time out with stdout open or closed")
+            let pid = try pid_t(String(contentsOf: pidFile, encoding: .utf8))!
+            let reapingDeadline = clock.now + .seconds(1)
+            while kill(pid, 0) == 0 && clock.now < reapingDeadline { Thread.sleep(forTimeInterval: 0.01) }
+            precondition(kill(pid, 0) == -1 && errno == ESRCH, "The timed-out child must be killed and reaped")
+        }
+        print("One subprocess deadline covers stdout and child exit, with SIGKILL and reaping when the child ignores SIGTERM")
     }
 
     @MainActor static func hardwareSmoke() async {

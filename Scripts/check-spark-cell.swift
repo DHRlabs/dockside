@@ -258,6 +258,15 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     let partialOffline = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5}}"#))!
     check(!partialOffline.reachable && partialOffline.models == hostedModels && partialOffline.lanesTotal == 8
           && partialOffline.lanesOurs == 2, "A partial offline snapshot keeps the cached models and lane counts")
+    let totalOnly = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5,"lanes_total":6}}"#))!
+    check(!totalOnly.reachable && totalOnly.lanesTotal == 6 && totalOnly.lanesOurs == 2,
+          "An offline total updates without clearing omitted owned lanes")
+    let nullOurs = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5,"lanes_total":5,"lanes_ours":null}}"#))!
+    check(nullOurs.lanesTotal == 5 && nullOurs.lanesOurs == 2,
+          "An offline total updates without clearing null owned lanes")
+    let nullTotal = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5,"lanes_total":null,"lanes_ours":0}}"#))!
+    check(nullTotal.lanesTotal == 5 && nullTotal.lanesOurs == 0,
+          "An explicit zero owned lanes updates independently of a null total")
 
     for failure in [Reply.disconnect, .http(503, ""), .http(200, "{"), .http(200, "{\"accounts\":[]}")] {
         let recovered = await poll(.spark(models: hostedModels))!
@@ -327,7 +336,16 @@ private func sameAccountPixels(_ original: NSBitmapImageRep, _ withSpark: NSBitm
     }
 }
 
+private extension HoverCardPanel {
+    var checkRows: HoverCardRowsView { cardView.checkRows }
+}
+
+private extension HoverCardView {
+    var checkRows: HoverCardRowsView { rows }
+}
+
 // Pixel row of a point offset below the top of the Spark row.
+@MainActor
 private func top(_ image: NSBitmapImageRep, row: Int) -> Int {
     let scale = image.pixelsWide / Int(image.size.width)
     return image.pixelsHigh - (12 + Int(HoverCardPanel.rowHeight)) * scale + row * scale
@@ -441,11 +459,12 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         rows.spark = busy
         try write(render(rows, dark: dark), name: "hover-\(scheme)", to: directory)
         // Many accounts plus a Spark with two models fit a 600pt allowance, and the Spark row keeps its height.
-        let crowd = (0..<14).map { index in
+        let readingsForShortScreen = (0..<24).map { index in
             UsageReading(label: "Seat \(index)", provider: .codex, duration: 7 * 86400, used: 40,
                          resetsAt: now + 5 * 86400, observedAt: now, stateIsOK: true,
                          account: "seat\(index)", isWeekly: true)
         }
+        let crowd = Array(readingsForShortScreen.prefix(14))
         let twoModels = try! JSONDecoder().decode(SparkStatus.self, from: Data(
             #"{"reachable":true,"models":["a-1","b-2"],"tps":9.5,"running":1,"waiting":1,"lanes_total":4,"lanes_ours":2}"#.utf8))
         let roomy = hover.size(for: crowd, spark: twoModels, at: now)
@@ -455,6 +474,42 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         let sparkBottom = fitted.height - 24 - 28 * 14 - HoverCardPanel.rowHeight
         check(sparkBottom >= SparkDrawing.detailLineHeight - 0.01,
               "The fitted card keeps room for both Spark detail lines (\(scheme))")
+
+        let shortScreen = DockLocation(frame: NSRect(x: 400, y: 0, width: 480, height: 60), orientation: .bottom,
+                                       screenFrame: NSRect(x: 0, y: 0, width: 1280, height: 720))
+        let anchor = shortScreen.frame.maxY
+        let heightBudget = shortScreen.hoverMaxHeight(above: anchor)
+        hover.update(readingsForShortScreen, spark: twoModels)
+        let constrained = hover.size(for: readingsForShortScreen, spark: twoModels, at: now, maxHeight: heightBudget)
+        let plate = shortScreen.hoverFrame(size: constrained, x: 100, above: anchor)
+        let fittedRows = hover.checkRows
+        fittedRows.removeFromSuperview()
+        fittedRows.frame = NSRect(origin: .zero, size: plate.size)
+        fittedRows.now = now
+        fittedRows.theme = .ticks
+        let visible = fittedRows.visibleReadingCount ?? readingsForShortScreen.count
+        check(constrained.height <= heightBudget && plate.minY >= anchor + 8
+              && plate.maxY <= shortScreen.screenFrame.maxY - 40 && (1..<24).contains(visible),
+              "24 readings and two Spark models fit above the Dock on a 720pt screen (\(scheme))")
+
+        let crowded = render(fittedRows, dark: dark)
+        let pixelScale = crowded.pixelsWide / Int(crowded.size.width)
+        let padding = Int(HoverCardPanel.padding)
+        let lineHeight = Int(SparkDrawing.detailLineHeight)
+        let renderedModelLines = (0..<2).filter { line in
+            // Only check the interior of each model's text band, where the other line cannot draw.
+            let bottom = (padding + line * lineHeight) * pixelScale
+            return (5 * pixelScale..<13 * pixelScale).contains { offset in
+                let y = crowded.pixelsHigh - 1 - bottom - offset
+                let background = crowded.colorAt(x: crowded.pixelsWide / 2, y: y)
+                return (padding * pixelScale..<80 * pixelScale).contains { x in
+                    crowded.colorAt(x: x, y: y) != background
+                }
+            }
+        }
+        check(renderedModelLines.count == 2, "Both Spark model lines render on a 720pt screen (\(scheme))")
+        if renderedModelLines.count != 2 { try write(crowded, name: "hover-720-\(scheme)", to: directory) }
+
         rows.spark = eight
         let wide = render(rows, dark: dark)
         let bar = hoverMarks(wide, from: 12, rows: 21..<22)

@@ -1263,7 +1263,7 @@ struct FeedAccountsCheck {
             return url.path
         }
         func output(_ path: String, timeout: Duration = .seconds(10)) async -> Data? {
-            await UsageClient.antigravityOutput(at: path, run: OSAllocatedUnfairLock(initialState: UsageClient.CLIRun()),
+            await UsageClient.antigravityOutput(at: path, run: OSAllocatedUnfairLock(initialState: Subprocess.Run()),
                                                 timeout: timeout)
         }
         func seconds(_ d: Duration) -> Double { Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18 }

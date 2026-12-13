@@ -140,9 +140,9 @@ Set `SparkStatusURL` to the full HTTP or HTTPS address of your Agent Ladder `/ap
 defaults write com.dhrlabs.dockside SparkStatusURL "<Agent Ladder usage endpoint>"
 ```
 
-The Spark cell uses NVIDIA green. Dockside reads the endpoint's `spark` object every 15 seconds. The cell appears after the account meters once a reading is available. It shows the hosted model, lane activity, and the average decode speed per request in tokens per second. Hover to see every model ID, your share of the lanes on a bar with up to four segments, and any requests waiting.
+The Spark cell uses NVIDIA green. Dockside reads the endpoint's `spark` object every 15 seconds. The cell appears after the account meters once a reading is available. It shows the hosted model, lane activity, and the average decode speed per request in tokens per second. Hover to see every model ID, your share of the lanes on a bar with up to four segments, and any requests waiting. On short screens, the hover card shows as many complete account rows as fit alongside the full Spark details.
 
-Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble keeps the last model name and lanes in gray and shows `--` for speed, as does the hover card. A reading whose `checked_at` is more than three minutes old counts as offline, and a partial offline reply keeps the models and lane counts already known.
+Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble keeps the last model name and lanes in gray and shows `--` for speed, as does the hover card. A reading whose `checked_at` is more than three minutes old counts as offline. A partial offline reply keeps the known models and updates each lane count independently when supplied.
 
 To remove the cell, run `defaults delete com.dhrlabs.dockside SparkStatusURL`.
 
@@ -158,9 +158,10 @@ bash Scripts/check-feed-accounts.sh
 bash Scripts/check-button-reconnect.sh
 bash Scripts/check-fable-hover.sh
 bash Scripts/check-spark-cell.sh
+bash Scripts/check-system-stats.sh
 ```
 
-These scripts check compact-layout geometry, local usage and feed accounts, button reconnect, the hover-only Fable rows, and Spark polling and rendering.
+These scripts check compact-layout geometry, local usage and feed accounts, button reconnect, the hover-only Fable rows, Spark polling and rendering, and system stats and hover reads.
 
 ## Credits and license
 

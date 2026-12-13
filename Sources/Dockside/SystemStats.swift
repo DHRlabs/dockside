@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 import IOKit
-import os
 
 public struct SystemStatsReading: Sendable {
     public var cpuPercent: Double?
@@ -275,67 +274,37 @@ private struct CPUCounters {
 // the Activity Monitor Memory number, which includes memory macOS has compressed or swapped out; processes
 // of other users that macOS will not report are left out.
 public enum TopProcesses {
-    private struct Snapshot {
-        var cpu: (name: String, percent: Double)?
-        var memory: (name: String, bytes: UInt64)?
-        var cpuAt: TimeInterval = -.infinity
-        var memoryAt: TimeInterval = -.infinity
+    private struct Cache<Value> {
+        var value: Value?
+        var completedAt: TimeInterval = -.infinity
+
+        mutating func read(_ sample: () -> Value?) -> Value? {
+            if ProcessInfo.processInfo.systemUptime - completedAt >= 2 {
+                value = sample()
+                completedAt = ProcessInfo.processInfo.systemUptime
+            }
+            return value
+        }
     }
 
     // Each metric reads on its own serial queue, so a stuck CPU read never holds up a RAM read. Hovers that
     // arrive while a read runs wait for it and share its result instead of starting their own.
     private static let cpuQueue = DispatchQueue(label: "Dockside.top-processes.cpu")
     private static let memoryQueue = DispatchQueue(label: "Dockside.top-processes.memory")
-    private static var snapshot = Snapshot()
-    private static let processTimeout: TimeInterval = 3
+    private static var cpuCache = Cache<(name: String, percent: Double)>()
+    private static var memoryCache = Cache<(name: String, bytes: UInt64)>()
 
     static func topCPU() -> (name: String, percent: Double)? {
-        cpuQueue.sync {
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - snapshot.cpuAt >= 2 {
-                snapshot.cpu = readCPU()
-                snapshot.cpuAt = now
-            }
-            return snapshot.cpu
-        }
+        cpuQueue.sync { cpuCache.read(readCPU) }
     }
 
     static func topMemory() -> (name: String, bytes: UInt64)? {
-        memoryQueue.sync {
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - snapshot.memoryAt >= 2 {
-                snapshot.memory = readMemory()
-                snapshot.memoryAt = now
-            }
-            return snapshot.memory
-        }
+        memoryQueue.sync { memoryCache.read(readMemory) }
     }
 
     private static func readCPU() -> (name: String, percent: Double)? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-Aeo", "pcpu=,comm="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return nil }
-        // The read runs off this queue so a ps that never answers cannot hold it: past the timeout the
-        // process is killed and the metric reads as unavailable.
-        let output = OSAllocatedUnfairLock<Data?>(initialState: nil)
-        let finished = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .utility).async {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            output.withLock { $0 = data }
-            finished.signal()
-        }
-        guard finished.wait(timeout: .now() + processTimeout) == .success,
-              let data = output.withLock({ $0 }) else {
-            process.terminate()
-            kill(process.processIdentifier, SIGKILL)
-            DispatchQueue.global(qos: .utility).async { process.waitUntilExit() }
-            return nil
-        }
-        process.waitUntilExit()
+        guard let data = Subprocess.readOutput(at: "/bin/ps", arguments: ["-Aeo", "pcpu=,comm="],
+                                               timeout: .seconds(3)) else { return nil }
         var cpu: [String: Double] = [:]
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
             let fields = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
