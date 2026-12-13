@@ -8,7 +8,7 @@ enum SparkDrawing {
     static func normal(_ status: SparkStatus, in cell: NSRect, scale s: CGFloat, now: Date,
                        palette: DocksidePalette, icon: NSImage?) {
         let x = cell.minX
-        drawBolt(icon, in: NSRect(x: x, y: cell.maxY - 17 * s, width: 13 * s, height: 13 * s),
+        drawTinted(icon, in: NSRect(x: x, y: cell.maxY - 17 * s, width: 13 * s, height: 13 * s),
                  color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
         let name = status.models.first.map(displayName) ?? "Spark"
         let modelFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
@@ -43,18 +43,24 @@ enum SparkDrawing {
                   numberSize: 14.5 * s, unitSize: 8.5 * s, palette: palette)
     }
 
-    static func compact(_ status: SparkStatus, in cell: NSRect, scale s: CGFloat,
+    /// The compact stack (lanes, label, speed, bolt) is 48.5 points tall at scale 1; it shrinks with the
+    /// cell so the bolt and the speed readout never overlap on a short Dock.
+    private static let compactStackHeight: CGFloat = 48.5
+
+    static func compact(_ status: SparkStatus, in cell: NSRect, scale: CGFloat,
                         palette: DocksidePalette, icon: NSImage?) {
-        drawBolt(icon, in: NSRect(x: cell.midX - 6.5 * s, y: cell.maxY - 17 * s, width: 13 * s, height: 13 * s),
+        let s = min(scale, cell.height / compactStackHeight)
+        let floor = cell.minY
+        drawTinted(icon, in: NSRect(x: cell.midX - 6.5 * s, y: cell.maxY - 17 * s, width: 13 * s, height: 13 * s),
                  color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
         drawText(status.reachable ? status.speedText ?? "--" : "--",
-                 in: NSRect(x: cell.minX, y: 17.5 * s, width: cell.width, height: 14 * s),
+                 in: NSRect(x: cell.minX, y: floor + 17.5 * s, width: cell.width, height: 14 * s),
                  font: .monospacedDigitSystemFont(ofSize: 10.1 * s, weight: .semibold),
                  color: speedColor(status, palette: palette), alignment: .center)
         drawText(status.reachable ? "tok/s" : "offline",
-                 in: NSRect(x: cell.minX, y: 9.5 * s, width: cell.width, height: 10 * s),
+                 in: NSRect(x: cell.minX, y: floor + 9.5 * s, width: cell.width, height: 10 * s),
                  font: .systemFont(ofSize: 7.5 * s, weight: .medium), color: palette.resetText, alignment: .center)
-        drawLaneSquares(status, x: cell.midX, y: 4.5 * s, size: 5 * s, gap: 2 * s,
+        drawLaneSquares(status, x: cell.midX, y: floor + 4.5 * s, size: 5 * s, gap: 2 * s,
                         shareGap: 2 * s, centered: true, palette: palette)
     }
 
@@ -122,7 +128,7 @@ enum SparkDrawing {
     }
 
     static func accessibilityText(_ status: SparkStatus, at now: Date) -> String {
-        let speed = status.speedText.map { "\($0) tokens per second" }
+        let speed = status.reachable ? status.speedText.map { "\($0) tokens per second" } : nil
         let waiting = status.reachable && status.waiting > 0 ? "\(status.waiting) waiting" : nil
         return (["Spark \(status.stateText(at: now))"] + status.models + [speed, waiting].compactMap { $0 })
             .joined(separator: ", ")
@@ -136,7 +142,7 @@ enum SparkDrawing {
         return parts.joined(separator: " ")
     }
 
-    private static func drawBolt(_ icon: NSImage?, in rect: NSRect, color: NSColor) {
+    static func drawTinted(_ icon: NSImage?, in rect: NSRect, color: NSColor) {
         guard let icon, let context = NSGraphicsContext.current?.cgContext else { return }
         NSGraphicsContext.saveGraphicsState()
         context.beginTransparencyLayer(auxiliaryInfo: nil)

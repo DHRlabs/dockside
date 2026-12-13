@@ -186,6 +186,27 @@ private func checkClaudeUsage(in directory: URL) async throws {
     try files.removeItem(at: rollbackEntry)
     print("Claude cache -> wall-clock rollback finds a matching file outside the previous scan overlap")
 
+    // A directory whose date has held still for a while is not re-listed on every poll, only on the
+    // reconciliation interval, and any date change lists it at once.
+    let settled = directory.appendingPathComponent("settled")
+    try files.createDirectory(at: settled, withIntermediateDirectories: false)
+    let hourAgo = Date().addingTimeInterval(-3_600)
+    try write(fixture(orgA, 61), to: settled.appendingPathComponent("first_0"), at: hourAgo)
+    try files.setAttributes([.modificationDate: hourAgo], ofItemAtPath: settled.path)
+    let settledCache = ClaudeDesktopUsageCache(directory: settled, organizationID: orgA)
+    let settledStart = Date()
+    assert(settledCache.read(now: { settledStart }).reading?.response.sevenDay?.utilization == 61)
+    try write(fixture(orgA, 90), to: settled.appendingPathComponent("second_0"), at: Date())
+    try files.setAttributes([.modificationDate: hourAgo], ofItemAtPath: settled.path)
+    let skipped = settledCache.read(now: { settledStart.addingTimeInterval(15) })
+    assert(skipped.reading?.response.sevenDay?.utilization == 61, "An unchanged directory date must skip the listing")
+    let reconciled = settledCache.read(now: { settledStart.addingTimeInterval(301) })
+    assert(reconciled.reading?.response.sevenDay?.utilization == 90, "The reconciliation pass must find the new file")
+    try write(fixture(orgA, 95), to: settled.appendingPathComponent("third_0"), at: settledStart.addingTimeInterval(310))
+    let changed = settledCache.read(now: { settledStart.addingTimeInterval(316) })
+    assert(changed.reading?.response.sevenDay?.utilization == 95, "A changed directory date must list at once")
+    print("Claude cache -> unchanged directory date skips the listing for 5 minutes; a changed date lists at once")
+
     let cache = ClaudeDesktopUsageCache(directory: crowded, organizationID: orgA)
     let refreshedSecond = Int(Date().timeIntervalSince1970) - 1
     let refreshedSpec = timespec(tv_sec: refreshedSecond, tv_nsec: 500_000_000)
@@ -234,6 +255,48 @@ private func checkClaudeUsage(in directory: URL) async throws {
     assert(describe(merged) == "Claude 5h=100 Claude=52 Work 5h=7 Work=3 Codex=61", describe(merged))
     let claude = merged.filter { $0.account == UsageClient.claudeAccount }
     assert(claude.count == 2 && claude.allSatisfy { $0.provider == .claude && $0.isAnthropicFeedAccount })
+
+    // Lean providers (Grok, DeepSeek, OpenRouter) stay hidden until a current reading arrives.
+    let leanNames = ["Claude", "Grok", "DeepSeek", "OpenRouter"]
+    func leanMerge(_ json: String) -> [UsageReading] {
+        UsageClient.mergedReadings(localClaude: [], feed: UsageClient.feedReadings(from: accounts(json), names: leanNames),
+                                   feedURL: feedURL, feedAccountNames: leanNames, now: now)
+    }
+    let leanProviders = leanMerge(sample).map(\.provider)
+    assert(!leanProviders.contains(.grok) && !leanProviders.contains(.deepseek) && !leanProviders.contains(.openrouter),
+           "Dormant lean providers must stay hidden")
+    let leanLive = """
+        {"accounts":[
+         {"maker":"xAI","name":"Grok","state":"ok","at":"2026-12-04T16:59:00Z","windows":[
+           {"label":"week","used":12,"resetsAt":"2099-12-09T20:00:00Z"}]},
+         {"maker":"DeepSeek","name":"deepseek","state":"ok","at":"2026-12-04T16:59:00Z","windows":[
+           {"label":"week","used":30,"resetsAt":"2099-12-09T20:00:00Z"}]},
+         {"maker":"OpenRouter","name":"OpenRouter","state":"ok","at":"2020-12-04T16:59:00Z","windows":[
+           {"label":"week","used":5,"resetsAt":"2020-12-09T20:00:00Z"}]}]}
+        """
+    let leanShown = leanMerge(leanLive)
+    assert(leanShown.map(\.provider).filter { $0 != .claude } == [.grok, .deepseek], describe(leanShown))
+    assert(leanShown.allSatisfy { $0.barProvider == $0.provider || $0.provider == .claude })
+    let seat = UsageReading(label: "Work", provider: .feed(colorHex: "#CC812A"), duration: nil, used: 3, resetsAt: nil,
+                            observedAt: nil, stateIsOK: true, isAnthropicFeedAccount: true)
+    assert(seat.barProvider == .claude && hexOf(DocksidePalette(dark: true).provider(seat.barProvider)) == "#E07850",
+           "Every Anthropic seat's bars use Claude orange")
+    assert(hexOf(DocksidePalette(dark: true).provider(seat.provider)) == "#CC812A", "The seat keeps its own color")
+    let sparkPlate = DocksidePalette.rgb(0xF5F5F7)
+    assert(hexOf(DocksidePalette(dark: true).spark) == "#76B900" && hexOf(DocksidePalette(dark: false).spark) == "#568A00")
+    assert((DocksidePalette.luminance(sparkPlate) + 0.05) / (DocksidePalette.luminance(DocksidePalette(dark: false).spark) + 0.05) >= 3)
+    for lean in [UsageReading.Provider.grok, .deepseek, .openrouter] {
+        for dark in [true, false] {
+            let palette = DocksidePalette(dark: dark)
+            func ratio(_ color: NSColor) -> Double {
+                let a = DocksidePalette.luminance(color) + 0.05, b = DocksidePalette.luminance(palette.plate) + 0.05
+                return max(a, b) / min(a, b)
+            }
+            assert(ratio(palette.provider(lean)) >= 3 && ratio(palette.usageText(lean, fiveHour: false)) >= 4.5,
+                   "\(lean) needs readable contrast, dark=\(dark)")
+        }
+    }
+    print("Lean providers -> hidden until current; Anthropic seats' bars use Claude orange; Spark is NVIDIA green")
     assert(hex(claude[1]) == "#E07850")
     assert(hexOf(DocksidePalette(dark: true).fiveHour(claude[0].provider)) == "#FFB89D")
     print("Claude,Work,Codex -> one Claude group; newer feed wins (weekly #E07850, 5h #FFB89D)")
@@ -1200,7 +1263,7 @@ struct FeedAccountsCheck {
             return url.path
         }
         func output(_ path: String, timeout: Duration = .seconds(10)) async -> Data? {
-            await UsageClient.antigravityOutput(at: path, run: OSAllocatedUnfairLock(initialState: UsageClient.CLIRun()),
+            await UsageClient.antigravityOutput(at: path, run: OSAllocatedUnfairLock(initialState: Subprocess.Run()),
                                                 timeout: timeout)
         }
         func seconds(_ d: Duration) -> Double { Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18 }

@@ -171,13 +171,21 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     let defaults = FixtureDefaults()
     defaults.sparkURL = url
     var latest: SparkStatus?
-    let poller = SparkPoller(defaults: defaults, session: session) { latest = $0 }
+    // Reading times are fixed in the fixture, so the poller's clock follows the last reply's checked_at.
+    let clock = OSAllocatedUnfairLock(initialState: UsageDate.parse("2026-12-12T16:21:30Z")!)
+    let poller = SparkPoller(defaults: defaults, session: session, now: { clock.withLock { $0 } }) { latest = $0 }
     poller.start()
     defer { poller.stop() }
     var timer = await waitForPoll(poller)
     precondition(latest == nil && SparkFixture.requests == 1, "The initial HTTP error should keep Spark hidden")
 
-    func poll(_ reply: Reply) async -> SparkStatus? {
+    func poll(_ reply: Reply, clockAt: Date? = nil) async -> SparkStatus? {
+        if let clockAt { clock.withLock { $0 = clockAt } }
+        else if case .http(200, let body) = reply,
+                let range = body.range(of: #"checked_at":"([^"]+)""#, options: .regularExpression) {
+            let stamp = body[range].dropFirst(13).dropLast()
+            clock.withLock { $0 = UsageDate.parse(String(stamp))!.addingTimeInterval(30) }
+        }
         SparkFixture.reply = reply
         let requests = SparkFixture.requests
         timer.fire()
@@ -236,6 +244,30 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     precondition(!offline.reachable && offline.models == two.models && offline.tps == two.tps)
     precondition(offline.stateText(at: Date()) == "offline")
     precondition(SparkDrawing.hoverDetails(offline) == ["No answer from the Spark"])
+    check(!SparkDrawing.accessibilityText(offline, at: Date()).contains("tokens per second")
+          && SparkDrawing.accessibilityText(two, at: Date()).contains("tokens per second"),
+          "VoiceOver announces the speed only while Spark is reachable")
+
+    // A successful snapshot whose own checked_at is older than the freshness window stops showing activity.
+    let live = await poll(.spark(models: hostedModels, lanesTotal: 8, checkedAt: "2026-12-12T17:00:00Z"))!
+    precondition(live.reachable && live.running == 2)
+    let stalled = await poll(.spark(models: hostedModels, lanesTotal: 8, checkedAt: "2026-12-12T17:00:00Z"),
+                             clockAt: UsageDate.parse("2026-12-12T17:10:00Z")!)!
+    check(!stalled.reachable && stalled.running == 0 && stalled.waiting == 0 && stalled.stateText(at: Date()) == "offline",
+          "A snapshot stalled for ten minutes shows offline, not live activity")
+    let partialOffline = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5}}"#))!
+    check(!partialOffline.reachable && partialOffline.models == hostedModels && partialOffline.lanesTotal == 8
+          && partialOffline.lanesOurs == 2, "A partial offline snapshot keeps the cached models and lane counts")
+    let totalOnly = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5,"lanes_total":6}}"#))!
+    check(!totalOnly.reachable && totalOnly.lanesTotal == 6 && totalOnly.lanesOurs == 2,
+          "An offline total updates without clearing omitted owned lanes")
+    let nullOurs = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5,"lanes_total":5,"lanes_ours":null}}"#))!
+    check(nullOurs.lanesTotal == 5 && nullOurs.lanesOurs == 2,
+          "An offline total updates without clearing null owned lanes")
+    let nullTotal = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5,"lanes_total":null,"lanes_ours":0}}"#))!
+    check(nullTotal.lanesTotal == 5 && nullTotal.lanesOurs == 0,
+          "An explicit zero owned lanes updates independently of a null total")
+
     for failure in [Reply.disconnect, .http(503, ""), .http(200, "{"), .http(200, "{\"accounts\":[]}")] {
         let recovered = await poll(.spark(models: hostedModels))!
         precondition(recovered.reachable, "A valid reply should restore Spark")
@@ -304,7 +336,16 @@ private func sameAccountPixels(_ original: NSBitmapImageRep, _ withSpark: NSBitm
     }
 }
 
+private extension HoverCardPanel {
+    var checkRows: HoverCardRowsView { cardView.checkRows }
+}
+
+private extension HoverCardView {
+    var checkRows: HoverCardRowsView { rows }
+}
+
 // Pixel row of a point offset below the top of the Spark row.
+@MainActor
 private func top(_ image: NSBitmapImageRep, row: Int) -> Int {
     let scale = image.pixelsWide / Int(image.size.width)
     return image.pixelsHigh - (12 + Int(HoverCardPanel.rowHeight)) * scale + row * scale
@@ -375,6 +416,38 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
             try write(image, name: "\(name)-\(scheme)", to: directory)
         }
 
+        // At the shortest Dock the compact bolt sits wholly above the speed readout.
+        let shortDock = DockLocation(frame: NSRect(x: 367, y: 4, width: 400, height: 32), orientation: .bottom,
+                                     screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900), backingScale: 2)
+        let shortPlacement = BubblePanel.placement(at: shortDock, previous: nil, readings: readings, hasSpark: true)
+        let shortMeters = UsageMetersView(frame: NSRect(origin: .zero, size: shortPlacement.frame.size))
+        shortMeters.theme = .ticks
+        shortMeters.stage = shortPlacement.stage
+        shortMeters.now = now
+        shortMeters.readings = readings
+        shortMeters.spark = busy
+        let shortImage = render(shortMeters, dark: dark)
+        try write(shortImage, name: "compact-32-\(scheme)", to: directory)
+        // Ink rows in the Spark cell's middle columns, grouped into runs: bolt, speed, unit and lanes stay apart.
+        let center = shortImage.pixelsWide - 28 * 4
+        var runs = 0
+        var inRun = false
+        for y in 0..<shortImage.pixelsHigh {
+            let background = shortImage.colorAt(x: shortImage.pixelsWide - 3 * 4, y: y)!.usingColorSpace(.sRGB)!
+            let inked = ((center - 6 * 4)..<(center + 6 * 4)).contains { x in
+                let c = shortImage.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+                return abs(c.redComponent - background.redComponent) + abs(c.greenComponent - background.greenComponent)
+                    + abs(c.blueComponent - background.blueComponent) > 0.3
+            }
+            if inked && !inRun { runs += 1 }
+            inRun = inked
+        }
+        check(shortPlacement.stage == .compact, "A 32pt Dock at 355pt selects the compact stage, got \(shortPlacement.stage)")
+        check(runs == 4, "32pt compact Spark keeps bolt, speed, unit and lanes apart (\(scheme)), found \(runs) rows of ink")
+        let sparkGreen = DocksidePalette(dark: dark).spark.usingColorSpace(.sRGB)!
+        check(sparkGreen.greenComponent > sparkGreen.redComponent && sparkGreen.greenComponent > sparkGreen.blueComponent,
+              "Spark accent is NVIDIA green (\(scheme))")
+
         let hover = HoverCardPanel()
         let hoverReadings = [readings[3]]
         let size = hover.size(for: hoverReadings, spark: busy, at: now)
@@ -385,6 +458,58 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         rows.readings = hoverReadings
         rows.spark = busy
         try write(render(rows, dark: dark), name: "hover-\(scheme)", to: directory)
+        // Many accounts plus a Spark with two models fit a 600pt allowance, and the Spark row keeps its height.
+        let readingsForShortScreen = (0..<24).map { index in
+            UsageReading(label: "Seat \(index)", provider: .codex, duration: 7 * 86400, used: 40,
+                         resetsAt: now + 5 * 86400, observedAt: now, stateIsOK: true,
+                         account: "seat\(index)", isWeekly: true)
+        }
+        let crowd = Array(readingsForShortScreen.prefix(14))
+        let twoModels = try! JSONDecoder().decode(SparkStatus.self, from: Data(
+            #"{"reachable":true,"models":["a-1","b-2"],"tps":9.5,"running":1,"waiting":1,"lanes_total":4,"lanes_ours":2}"#.utf8))
+        let roomy = hover.size(for: crowd, spark: twoModels, at: now)
+        let fitted = hover.size(for: crowd, spark: twoModels, at: now, maxHeight: 600)
+        check(roomy.height > 600 && fitted.height <= 600,
+              "A 600pt allowance shrinks 14 accounts plus Spark from \(roomy.height) to \(fitted.height) (\(scheme))")
+        let sparkBottom = fitted.height - 24 - 28 * 14 - HoverCardPanel.rowHeight
+        check(sparkBottom >= SparkDrawing.detailLineHeight - 0.01,
+              "The fitted card keeps room for both Spark detail lines (\(scheme))")
+
+        let shortScreen = DockLocation(frame: NSRect(x: 400, y: 0, width: 480, height: 60), orientation: .bottom,
+                                       screenFrame: NSRect(x: 0, y: 0, width: 1280, height: 720))
+        let anchor = shortScreen.frame.maxY
+        let heightBudget = shortScreen.hoverMaxHeight(above: anchor)
+        hover.update(readingsForShortScreen, spark: twoModels)
+        let constrained = hover.size(for: readingsForShortScreen, spark: twoModels, at: now, maxHeight: heightBudget)
+        let plate = shortScreen.hoverFrame(size: constrained, x: 100, above: anchor)
+        let fittedRows = hover.checkRows
+        fittedRows.removeFromSuperview()
+        fittedRows.frame = NSRect(origin: .zero, size: plate.size)
+        fittedRows.now = now
+        fittedRows.theme = .ticks
+        let visible = fittedRows.visibleReadingCount ?? readingsForShortScreen.count
+        check(constrained.height <= heightBudget && plate.minY >= anchor + 8
+              && plate.maxY <= shortScreen.screenFrame.maxY - 40 && (1..<24).contains(visible),
+              "24 readings and two Spark models fit above the Dock on a 720pt screen (\(scheme))")
+
+        let crowded = render(fittedRows, dark: dark)
+        let pixelScale = crowded.pixelsWide / Int(crowded.size.width)
+        let padding = Int(HoverCardPanel.padding)
+        let lineHeight = Int(SparkDrawing.detailLineHeight)
+        let renderedModelLines = (0..<2).filter { line in
+            // Only check the interior of each model's text band, where the other line cannot draw.
+            let bottom = (padding + line * lineHeight) * pixelScale
+            return (5 * pixelScale..<13 * pixelScale).contains { offset in
+                let y = crowded.pixelsHigh - 1 - bottom - offset
+                let background = crowded.colorAt(x: crowded.pixelsWide / 2, y: y)
+                return (padding * pixelScale..<80 * pixelScale).contains { x in
+                    crowded.colorAt(x: x, y: y) != background
+                }
+            }
+        }
+        check(renderedModelLines.count == 2, "Both Spark model lines render on a 720pt screen (\(scheme))")
+        if renderedModelLines.count != 2 { try write(crowded, name: "hover-720-\(scheme)", to: directory) }
+
         rows.spark = eight
         let wide = render(rows, dark: dark)
         let bar = hoverMarks(wide, from: 12, rows: 21..<22)

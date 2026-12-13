@@ -274,48 +274,37 @@ private struct CPUCounters {
 // the Activity Monitor Memory number, which includes memory macOS has compressed or swapped out; processes
 // of other users that macOS will not report are left out.
 public enum TopProcesses {
-    private struct Snapshot {
-        var cpu: (name: String, percent: Double)?
-        var memory: (name: String, bytes: UInt64)?
-        var cpuAt: TimeInterval = -.infinity
-        var memoryAt: TimeInterval = -.infinity
+    private struct Cache<Value> {
+        var value: Value?
+        var completedAt: TimeInterval = -.infinity
+
+        mutating func read(_ sample: () -> Value?) -> Value? {
+            if ProcessInfo.processInfo.systemUptime - completedAt >= 2 {
+                value = sample()
+                completedAt = ProcessInfo.processInfo.systemUptime
+            }
+            return value
+        }
     }
 
-    private static let queue = DispatchQueue(label: "Dockside.top-processes")
-    private static var snapshot = Snapshot()
+    // Each metric reads on its own serial queue, so a stuck CPU read never holds up a RAM read. Hovers that
+    // arrive while a read runs wait for it and share its result instead of starting their own.
+    private static let cpuQueue = DispatchQueue(label: "Dockside.top-processes.cpu")
+    private static let memoryQueue = DispatchQueue(label: "Dockside.top-processes.memory")
+    private static var cpuCache = Cache<(name: String, percent: Double)>()
+    private static var memoryCache = Cache<(name: String, bytes: UInt64)>()
 
     static func topCPU() -> (name: String, percent: Double)? {
-        queue.sync {
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - snapshot.cpuAt >= 2 {
-                snapshot.cpu = readCPU()
-                snapshot.cpuAt = now
-            }
-            return snapshot.cpu
-        }
+        cpuQueue.sync { cpuCache.read(readCPU) }
     }
 
     static func topMemory() -> (name: String, bytes: UInt64)? {
-        queue.sync {
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - snapshot.memoryAt >= 2 {
-                snapshot.memory = readMemory()
-                snapshot.memoryAt = now
-            }
-            return snapshot.memory
-        }
+        memoryQueue.sync { memoryCache.read(readMemory) }
     }
 
     private static func readCPU() -> (name: String, percent: Double)? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-Aeo", "pcpu=,comm="]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+        guard let data = Subprocess.readOutput(at: "/bin/ps", arguments: ["-Aeo", "pcpu=,comm="],
+                                               timeout: .seconds(3)) else { return nil }
         var cpu: [String: Double] = [:]
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
             let fields = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)

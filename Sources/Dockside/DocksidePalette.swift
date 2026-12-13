@@ -30,7 +30,8 @@ struct DocksidePalette {
     var track: NSColor { hairline(dark: 0.16, light: 0.14) }
     var buttonHighlight: NSColor { hairline(dark: 0.08, light: 0.06) }
     var fable: NSColor { pair(0x7F74F2, 0x5B4FD6) }
-    var spark: NSColor { pair(0x8B5CF6, 0x7C4DEA) }
+    /// NVIDIA green; the light value holds 3:1 against the light plate.
+    var spark: NSColor { pair(0x76B900, 0x568A00) }
     var resetText: NSColor { pair(0x8E8E93, 0x66666D) }
 
     // MARK: AI providers. Weekly is the rich color; five-hour is its lighter luminous tint.
@@ -41,6 +42,9 @@ struct DocksidePalette {
         case .claude: return pair(0xE07850, 0xB04E2B)
         case .codex: return pair(0x38D1C2, 0x0E766E)
         case .gemini: return pair(0xCF52FF, 0xAA1FE0)
+        case .grok: return pair(0xE8E8EA, 0x2A2A2E)
+        case .deepseek: return pair(0x6F8AFF, 0x3E55D6)
+        case .openrouter: return pair(0x9AA7C7, 0x56648A)
         case .feed(let hex):
             guard let base = feedColor(hex) else { return primary }
             return dark ? base : deepened(base, contrast: 3)
@@ -53,12 +57,15 @@ struct DocksidePalette {
         case .claude: return pair(0xFFB89D, 0xEA8F6E)
         case .codex: return pair(0x8FFFF4, 0x129E92)
         case .gemini: return pair(0xE297FF, 0xC778EA)
-        case .feed(let hex):
-            let base = feedColor(hex) ?? self.provider(provider)
-            guard let hsb = base.hsb else { return base }
-            let tinted = NSColor(hue: hsb.h, saturation: hsb.s * 0.6, brightness: 1, alpha: 1)
-            return dark ? tinted : deepened(tinted, contrast: 2.2)
+        case .grok, .deepseek, .openrouter: return lightTint(self.provider(provider))
+        case .feed(let hex): return lightTint(feedColor(hex) ?? self.provider(provider))
         }
+    }
+
+    private func lightTint(_ base: NSColor) -> NSColor {
+        guard let hsb = base.hsb else { return base }
+        let tinted = NSColor(hue: hsb.h, saturation: hsb.s * 0.6, brightness: 1, alpha: 1)
+        return dark ? tinted : deepened(tinted, contrast: 2.2)
     }
 
     /// Provider colors for small percentage text.

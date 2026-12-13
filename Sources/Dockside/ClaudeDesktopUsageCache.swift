@@ -93,6 +93,10 @@ struct ClaudeDesktopUsageCache: Sendable {
     private static let eofBytes = 24
     private static let keySHA256Bytes = 32
     private static let modificationDateTolerance: TimeInterval = 1
+    /// A directory whose modification date has not moved is re-enumerated at most this often, as a safety net.
+    private static let reconcileInterval: TimeInterval = 300
+    /// File systems stamp directories coarsely; a date this much older than a scan cannot hide a later change.
+    private static let settleInterval: TimeInterval = 2
 
     private enum Entry {
         case other
@@ -102,6 +106,8 @@ struct ClaudeDesktopUsageCache: Sendable {
     private struct ScanState {
         var knownEntries: Set<URL> = []
         var lastScanStarted: Date?
+        /// The directory's modification date when it was last enumerated in full.
+        var lastDirectoryModified: Date?
         var lastSavedAtSpec: (seconds: Int, nanoseconds: Int)?
     }
 
@@ -151,6 +157,18 @@ struct ClaudeDesktopUsageCache: Sendable {
             if let lastScanStarted = state.lastScanStarted, scanStarted >= lastScanStarted, !regressed {
                 modifiedSince = lastScanStarted.addingTimeInterval(-2)
             }
+            // New cache files change the directory's modification date; the known entries above already
+            // cover files rewritten in place. Skip the full listing while the date holds still.
+            var directoryInfo = stat()
+            let directoryModified = stat(directory.path, &directoryInfo) == 0
+                ? Date(timeIntervalSince1970: Double(directoryInfo.st_mtimespec.tv_sec)
+                       + Double(directoryInfo.st_mtimespec.tv_nsec) / 1e9)
+                : nil
+            if !regressed, let directoryModified, directoryModified == state.lastDirectoryModified,
+               let lastScanStarted = state.lastScanStarted, scanStarted >= lastScanStarted,
+               scanStarted.timeIntervalSince(lastScanStarted) < Self.reconcileInterval {
+                return Scan(reading: freshest?.reading, filesScanned: filesScanned)
+            }
             // Directory dates are approximate. Rank decoded entries by the descriptor's exact mtime.
             let candidateCutoff = freshest?.reading.savedAt.addingTimeInterval(-Self.modificationDateTolerance)
             if let entries = recentEntries(modifiedSince: modifiedSince, candidateCutoff: candidateCutoff,
@@ -163,6 +181,10 @@ struct ClaudeDesktopUsageCache: Sendable {
                     inspect(url)
                 }
                 state.lastScanStarted = scanStarted
+                // Only a date well before this scan can vouch that nothing was added after it.
+                state.lastDirectoryModified = directoryModified.flatMap {
+                    scanStarted.timeIntervalSince($0) >= Self.settleInterval ? $0 : nil
+                }
                 state.lastSavedAtSpec = freshest?.reading.savedAtSpec
             }
             return Scan(reading: freshest?.reading, filesScanned: filesScanned)

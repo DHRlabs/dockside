@@ -38,6 +38,9 @@ struct UsageReading: Equatable {
         case claude
         case codex
         case gemini
+        case grok
+        case deepseek
+        case openrouter
         /// Any other feed account; `colorHex` is the optional "#RRGGBB" the feed gave it.
         case feed(colorHex: String?)
     }
@@ -76,6 +79,10 @@ struct UsageReading: Equatable {
         self.bankedResets = bankedResets
         self.isAnthropicFeedAccount = isAnthropicFeedAccount
     }
+
+    /// The provider whose service color fills this reading's bar: every Anthropic seat uses Claude's,
+    /// while `provider` keeps the seat's own color for its icon.
+    var barProvider: Provider { isAnthropicFeedAccount ? .claude : provider }
 
     func availableResets(at now: Date) -> [BankedReset] {
         (bankedResets ?? []).filter { $0.expiresAt > now }
@@ -318,15 +325,20 @@ final class UsagePoller {
 
 struct SparkStatus: Decodable, Equatable {
     private(set) var reachable: Bool
-    let models: [String]
+    private(set) var models: [String]
     let tps: Double?
     let tpsAt: Date?
-    let running: Int
-    let waiting: Int
-    let lanesTotal: Int
-    let lanesOurs: Int
+    private(set) var running: Int
+    private(set) var waiting: Int
+    private var reportedLanesTotal: Int?
+    private var reportedLanesOurs: Int?
     let checkedAt: Date?
     private(set) var idleSince: Date?
+    var lanesTotal: Int { reportedLanesTotal ?? 4 }
+    var lanesOurs: Int { reportedLanesOurs ?? 0 }
+
+    /// A successful reading older than this no longer counts as live.
+    static let staleAfter: TimeInterval = 180
 
     private enum CodingKeys: String, CodingKey {
         case reachable, models, tps, running, waiting
@@ -341,8 +353,8 @@ struct SparkStatus: Decodable, Equatable {
         tpsAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .tpsAt))
         running = max(0, try container.decodeIfPresent(Int.self, forKey: .running) ?? 0)
         waiting = max(0, try container.decodeIfPresent(Int.self, forKey: .waiting) ?? 0)
-        lanesTotal = max(1, try container.decodeIfPresent(Int.self, forKey: .lanesTotal) ?? 4)
-        lanesOurs = max(0, try container.decodeIfPresent(Int.self, forKey: .lanesOurs) ?? 0)
+        reportedLanesTotal = try container.decodeIfPresent(Int.self, forKey: .lanesTotal).map { max(1, $0) }
+        reportedLanesOurs = try container.decodeIfPresent(Int.self, forKey: .lanesOurs).map { max(0, $0) }
         checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
     }
 
@@ -355,8 +367,10 @@ struct SparkStatus: Decodable, Equatable {
         return "idle \(Int(now.timeIntervalSince(idleSince) / 60))m"
     }
 
+    /// The status a poll result leaves on screen. A reading whose own `checkedAt` has gone stale stops
+    /// showing live activity, and a partial offline reading keeps the models and lanes already known.
     static func updated(after next: SparkStatus?, previous: SparkStatus?, at now: Date = Date()) -> SparkStatus? {
-        if var next, next.reachable {
+        if var next, next.reachable, !next.isStale(at: now) {
             if next.running == 0 {
                 next.idleSince = previous?.idleSince ?? next.checkedAt ?? now
             }
@@ -365,11 +379,25 @@ struct SparkStatus: Decodable, Equatable {
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
         if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
             next.idleSince = next.running == 0 ? previous?.idleSince : nil
-            return next
+            return next.offline(keeping: previous)
         }
-        var offline = previous
-        offline?.reachable = false
-        return offline
+        return previous?.offline(keeping: nil)
+    }
+
+    private func isStale(at now: Date) -> Bool {
+        checkedAt.map { now.timeIntervalSince($0) > Self.staleAfter } ?? false
+    }
+
+    /// This status as offline: no live activity, models and lanes filled in from `known` where missing.
+    private func offline(keeping known: SparkStatus?) -> SparkStatus {
+        var status = self
+        status.reachable = false
+        status.running = 0
+        status.waiting = 0
+        if status.models.isEmpty, let known { status.models = known.models }
+        status.reportedLanesTotal = reportedLanesTotal ?? known?.reportedLanesTotal
+        status.reportedLanesOurs = reportedLanesOurs ?? known?.reportedLanesOurs
+        return status
     }
 }
 
@@ -377,16 +405,18 @@ struct SparkStatus: Decodable, Equatable {
 final class SparkPoller {
     private let defaults: UserDefaults
     private let session: URLSession?
+    private let now: () -> Date
     private let onStatus: (SparkStatus?) -> Void
     private var timer: Timer?
     private var task: Task<Void, Never>?
     private var lastURL: URL?
     private var status: SparkStatus?
 
-    init(defaults: UserDefaults = .standard, session: URLSession? = nil,
+    init(defaults: UserDefaults = .standard, session: URLSession? = nil, now: @escaping () -> Date = Date.init,
          onStatus: @escaping (SparkStatus?) -> Void) {
         self.defaults = defaults
         self.session = session
+        self.now = now
         self.onStatus = onStatus
     }
 
@@ -415,7 +445,7 @@ final class SparkPoller {
             task = nil
             guard UsageClient.sparkURL(in: defaults) == url else { fetch(); return }
             schedule()
-            publish(SparkStatus.updated(after: next, previous: status))
+            publish(SparkStatus.updated(after: next, previous: status, at: now()))
         }
     }
 
@@ -463,6 +493,7 @@ private enum UsageClient {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
         return URLSession(configuration: config, delegate: FeedTransport(), delegateQueue: nil)
     }()
 
@@ -545,9 +576,22 @@ private enum UsageClient {
         return response?.spark
     }
 
+    /// The most a feed or Spark response may carry before it is dropped.
+    static let maxResponseBytes = 1024 * 1024
+
     private static func fetchJSON<Response: Decodable>(from url: URL, session: URLSession) async -> Response? {
-        guard let (data, response) = try? await session.data(from: url),
-              let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { return nil }
+        guard let (bytes, response) = try? await session.bytes(from: url),
+              let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+              response.expectedContentLength <= Int64(maxResponseBytes) else { return nil }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > maxResponseBytes { return nil }
+            }
+        } catch {
+            return nil
+        }
         return try? JSONDecoder().decode(Response.self, from: data)
     }
 
@@ -611,10 +655,14 @@ private enum UsageClient {
             case codexAccount where !currentLocalCodex.isEmpty:
                 return currentLocalCodex
             default:
-                return configuredFeedReadings(feed, names: [name])
+                let rows = configuredFeedReadings(feed, names: [name])
+                return dormantUntilCurrent.contains(name.lowercased()) ? rows.filter { $0.isCurrent(at: now) } : rows
             }
         }
     }
+
+    /// Lean providers stay hidden until the feed carries a current reading for them.
+    static let dormantUntilCurrent: Set<String> = ["grok", "deepseek", "openrouter"]
 
     private static func preferredClaudeReadings(local: [UsageReading], feed: [UsageReading], now: Date) -> [UsageReading] {
         let localIsCurrent = local.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
@@ -648,7 +696,7 @@ private enum UsageClient {
 
     static func fetchCodex(at path: String? = nil, timeout: Duration = .seconds(15)) async -> ReadResult {
         guard !Task.isCancelled else { return .unavailable }
-        let run = OSAllocatedUnfairLock(initialState: CLIRun())
+        let run = OSAllocatedUnfairLock(initialState: Subprocess.Run())
         let result = await withTaskCancellationHandler {
             await Task.detached(priority: .utility) { () -> ReadResult in
                 guard let path = path ?? codexPath(),
@@ -667,10 +715,10 @@ private enum UsageClient {
     static func codexPath() -> String? { usageCLIPath(named: "codex") }
 
     // App-server keeps stdout open after answering. Read only through the rate-limit reply.
-    static func codexOutput(at path: String, run: OSAllocatedUnfairLock<CLIRun>,
+    static func codexOutput(at path: String, run: OSAllocatedUnfairLock<Subprocess.Run>,
                             timeout: Duration = .seconds(15)) async -> Data? {
-        guard let output = usagePipe() else { return nil }
-        guard let input = usagePipe(nonblockingRead: false) else {
+        guard let output = Subprocess.makePipe() else { return nil }
+        guard let input = Subprocess.makePipe(nonblockingRead: false) else {
             close(output.read)
             close(output.write)
             return nil
@@ -681,7 +729,7 @@ private enum UsageClient {
         let searchPath = ([inheritedPath] + usageCLIDirectories).joined(separator: ":")
         let launched = fcntl(input.write, F_SETNOSIGPIPE, 1) != -1
             && fcntl(input.write, F_SETFL, O_NONBLOCK) != -1
-            && spawnUsageCLI(at: path, arguments: ["app-server"], input: input, output: output,
+            && Subprocess.spawn(at: path, arguments: ["app-server"], input: input, output: output,
                              searchPath: searchPath, run: run)
         close(input.read)
         close(output.write)
@@ -794,7 +842,7 @@ private enum UsageClient {
                                  defaults: UserDefaults = .standard) async -> ReadResult {
         guard !feedCoversAntigravity(url: feedURL(in: defaults), names: feedAccountNames(in: defaults)),
               !Task.isCancelled else { return .unavailable }
-        let run = OSAllocatedUnfairLock(initialState: CLIRun())
+        let run = OSAllocatedUnfairLock(initialState: Subprocess.Run())
         return await withTaskCancellationHandler {
             await Task.detached(priority: .utility) { () -> ReadResult in
                 guard !run.withLock({ $0.cancelled }), let path = path ?? antigravityPath(),
@@ -807,28 +855,6 @@ private enum UsageClient {
                 state.cancelled = true
                 state.terminate(using: SIGKILL)
             }
-        }
-    }
-
-    /// Only `reap()` waits on `pid`, under the run lock, so the kernel cannot recycle it while it is stored.
-    struct CLIRun {
-        var pid: pid_t?
-        var cancelled = false
-        var exitStatus: Int32?
-
-        func terminate(using signal: Int32) {
-            if let pid { kill(-pid, signal) }
-        }
-
-        mutating func reap() {
-            guard let pid else { return }
-            var status: Int32 = 0
-            var result: pid_t
-            repeat { result = waitpid(pid, &status, WNOHANG) } while result == -1 && errno == EINTR
-            guard result != 0 else { return }
-            // A signal death, or a child that is no longer ours, is a failure.
-            exitStatus = result == pid && (status & 0x7f) == 0 ? (status >> 8) & 0xff : -1
-            self.pid = nil
         }
     }
 
@@ -848,104 +874,14 @@ private enum UsageClient {
         }
     }
 
-    private typealias PipeEnds = (read: Int32, write: Int32)
-
-    private static func usagePipe(nonblockingRead: Bool = true) -> PipeEnds? {
-        var ends: [Int32] = [-1, -1]
-        guard pipe(&ends) == 0 else { return nil }
-        // With stdio closed (a launchd GUI app) pipe() can return fds 0-2, which the child's dup2/close
-        // file actions below would clobber, so move both ends above stderr.
-        for index in ends.indices where ends[index] <= STDERR_FILENO {
-            let moved = fcntl(ends[index], F_DUPFD_CLOEXEC, STDERR_FILENO + 1)
-            guard moved != -1 else {
-                ends.forEach { close($0) }
-                return nil
-            }
-            close(ends[index])
-            ends[index] = moved
-        }
-        let (readEnd, writeEnd) = (ends[0], ends[1])
-        // Close-on-exec keeps other spawns from holding the pipe open. Only the parent reads non-blocking.
-        guard fcntl(readEnd, F_SETFD, FD_CLOEXEC) != -1, fcntl(writeEnd, F_SETFD, FD_CLOEXEC) != -1,
-              !nonblockingRead || fcntl(readEnd, F_SETFL, O_NONBLOCK) != -1 else {
-            ends.forEach { close($0) }
-            return nil
-        }
-        return (readEnd, writeEnd)
-    }
-
-    private static func spawnUsageCLI(at path: String, arguments: [String], input: PipeEnds? = nil,
-                                      output: PipeEnds, searchPath: String? = nil,
-                                      run: OSAllocatedUnfairLock<CLIRun>) -> Bool {
-        var actions: posix_spawn_file_actions_t?
-        var attributes: posix_spawnattr_t?
-        guard posix_spawn_file_actions_init(&actions) == 0 else { return false }
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        guard posix_spawnattr_init(&attributes) == 0 else { return false }
-        defer { posix_spawnattr_destroy(&attributes) }
-        var noSignals = sigset_t()
-        sigemptyset(&noSignals)
-        var defaultSignals = sigset_t()
-        sigemptyset(&defaultSignals)
-        sigaddset(&defaultSignals, SIGPIPE)
-        let stdin = if let input {
-            posix_spawn_file_actions_adddup2(&actions, input.read, STDIN_FILENO)
-        } else {
-            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        }
-        let ready = stdin == 0
-            && posix_spawn_file_actions_adddup2(&actions, output.write, STDOUT_FILENO) == 0
-            && posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0
-            && posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK
-                                                          | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP)) == 0
-            && posix_spawnattr_setpgroup(&attributes, 0) == 0
-            && posix_spawnattr_setsigmask(&attributes, &noSignals) == 0
-            && posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0
-        guard ready else { return false }
-        let descriptors = [output.read, output.write] + (input.map { [$0.read, $0.write] } ?? [])
-        for descriptor in descriptors {
-            guard posix_spawn_file_actions_addclose(&actions, descriptor) == 0 else { return false }
-        }
-        let strings = ([path] + arguments).map { strdup($0) }
-        defer { strings.forEach { free($0) } }
-        guard strings.allSatisfy({ $0 != nil }) else { return false }
-        let argv = strings + [nil]
-
-        let pathEntry = searchPath.flatMap { strdup("PATH=\($0)") }
-        defer { free(pathEntry) }
-        var environment: [UnsafeMutablePointer<CChar>?] = []
-        if let pathEntry {
-            environment.append(pathEntry)
-            var entry = environ
-            while let variable = entry.pointee {
-                if strncmp(variable, "PATH=", 5) != 0 { environment.append(variable) }
-                entry = entry.advanced(by: 1)
-            }
-            environment.append(nil)
-        }
-
-        return run.withLockUnchecked { state in
-            guard !state.cancelled else { return false }
-            var pid: pid_t = 0
-            let status = if environment.isEmpty {
-                posix_spawn(&pid, path, &actions, &attributes, argv, environ)
-            } else {
-                posix_spawn(&pid, path, &actions, &attributes, argv, environment)
-            }
-            guard status == 0 else { return false }
-            state.pid = pid
-            return true
-        }
-    }
-
     /// Runs `agy usage --json` without ever blocking a cooperative thread on the child, and reaps it before returning.
-    static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<CLIRun>,
+    static func antigravityOutput(at path: String, run: OSAllocatedUnfairLock<Subprocess.Run>,
                                   timeout: Duration = .seconds(15)) async -> Data? {
-        guard let stdoutPipe = usagePipe() else { return nil }
+        guard let stdoutPipe = Subprocess.makePipe() else { return nil }
         defer { close(stdoutPipe.read) }
         // The suspending clock stops during Mac sleep, so a call in flight across sleep is not expired.
         let deadline = SuspendingClock.now + timeout
-        let launched = spawnUsageCLI(at: path, arguments: ["usage", "--json"], output: stdoutPipe, run: run)
+        let launched = Subprocess.spawn(at: path, arguments: ["usage", "--json"], output: stdoutPipe, run: run)
         close(stdoutPipe.write)
         guard launched else { return nil }
 
@@ -988,7 +924,7 @@ private enum UsageClient {
     }
 
     /// Reap even after cancellation. Give a SIGTERM'd child a brief chance to exit before SIGKILL.
-    private static func terminateAndReap(_ run: OSAllocatedUnfairLock<CLIRun>, using signal: Int32) async {
+    private static func terminateAndReap(_ run: OSAllocatedUnfairLock<Subprocess.Run>, using signal: Int32) async {
         run.withLock { $0.terminate(using: signal) }
         if signal != SIGTERM, reaped(run) { return }
         await Task.detached(priority: .utility) {
@@ -1003,14 +939,11 @@ private enum UsageClient {
             }
             // A child stuck in the kernel is handed to a blocking wait; the run can no longer signal it.
             guard let pid = run.withLock({ state in defer { state.pid = nil }; return state.pid }) else { return }
-            DispatchQueue.global(qos: .utility).async {
-                var status: Int32 = 0
-                while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
-            }
+            Subprocess.reapInBackground(pid)
         }.value
     }
 
-    private static func reaped(_ run: OSAllocatedUnfairLock<CLIRun>) -> Bool {
+    private static func reaped(_ run: OSAllocatedUnfairLock<Subprocess.Run>) -> Bool {
         run.withLock { state in
             state.reap()
             return state.pid == nil
@@ -1080,6 +1013,15 @@ private enum UsageClient {
         case "gemini", "antigravity":
             provider = .gemini
             displayName = name
+        case "grok":
+            provider = .grok
+            displayName = "Grok"
+        case "deepseek":
+            provider = .deepseek
+            displayName = "DeepSeek"
+        case "openrouter":
+            provider = .openrouter
+            displayName = "OpenRouter"
         default:
             provider = .feed(colorHex: account?.color)
             displayName = name

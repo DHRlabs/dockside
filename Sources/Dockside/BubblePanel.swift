@@ -59,8 +59,18 @@ final class BubblePanel: NSPanel {
             case .claude: return .claude
             case .codex: return .codex
             case .gemini: return .antigravity
+            case .grok, .deepseek, .openrouter: return nil
             case .feed: return lead?.isAnthropicFeedAccount == true ? .claude : nil
             }
+        }
+
+        /// The provider whose service color fills the account's bars; every Anthropic seat uses Claude's.
+        var barProvider: UsageReading.Provider { lead?.barProvider ?? provider }
+
+        /// A seat keeps its own color on the Claude icon; the main Claude account keeps the icon's own orange.
+        func iconTint(_ palette: DocksidePalette) -> NSColor? {
+            guard case .feed(let hex) = provider, icon == .claude, feedColor(hex) != nil else { return nil }
+            return palette.provider(provider)
         }
     }
 
@@ -381,7 +391,8 @@ final class BubblePanel: NSPanel {
     }
 
     private func placeHoverCard(at location: DockLocation) {
-        let plate = location.hoverFrame(size: hoverCard.size(for: readings, spark: spark), x: frame.minX, above: frame.maxY)
+        let size = hoverCard.size(for: readings, spark: spark, maxHeight: location.hoverMaxHeight(above: frame.maxY))
+        let plate = location.hoverFrame(size: size, x: frame.minX, above: frame.maxY)
         if hoverCard.frame != plate { hoverCard.setFrame(plate, display: true) }
     }
 
@@ -587,8 +598,12 @@ private final class UsageMetersView: NSView {
             if iconHeight > 0, iconWidth <= rect.width {
                 let x = centered ? rect.midX - iconWidth / 2 : rect.minX
                 let iconRect = NSRect(x: x, y: top - iconHeight, width: iconWidth, height: iconHeight)
-                image.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
-                           respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+                if let tint = group.iconTint(docksidePalette) {
+                    SparkDrawing.drawTinted(image, in: iconRect, color: tint)
+                } else {
+                    image.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1,
+                               respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+                }
                 return ceil(iconWidth)
             }
         }
@@ -639,13 +654,13 @@ private final class UsageMetersView: NSView {
 
         let percent = reading.percentageText(at: now)
         let font = fittedMeterFont(percent, width: percentage.width, size: 14.5 * s, weight: .bold)
-        let ink = (share ?? 0) >= 0.9 ? palette.usageText(reading.provider, fiveHour: reading.isFiveHour) : palette.primary
+        let ink = (share ?? 0) >= 0.9 ? palette.usageText(reading.barProvider, fiveHour: reading.isFiveHour) : palette.primary
         drawText(percent, in: percentage, font: font, color: share == nil ? palette.secondary : ink, alignment: .right)
     }
 
     private func drawRider(_ reading: UsageReading, bar: NSRect, percentage: NSRect,
                            scale s: CGFloat, now: Date, palette: DocksidePalette) {
-        let color = palette.fiveHour(reading.provider)
+        let color = palette.fiveHour(reading.barProvider)
         NSGraphicsContext.saveGraphicsState()
         let slant = tan(CGFloat.pi / 10) // -18° in top-down coordinates.
         NSGraphicsContext.current?.cgContext.concatenate(
@@ -670,7 +685,7 @@ private final class UsageMetersView: NSView {
         let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5 * s, weight: .semibold)
         let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
         drawText(reading.percentageText(at: now), in: percentage, font: italic,
-                 color: palette.usageText(reading.provider, fiveHour: true), alignment: .left)
+                 color: palette.usageText(reading.barProvider, fiveHour: true), alignment: .left)
     }
 
     // MARK: Compact: one cell per account, twin vertical bars
@@ -725,16 +740,16 @@ private final class UsageMetersView: NSView {
                              font: nameFont, color: palette.primary, iconBottom: nameY, centered: true)
 
             // "64 72": five-hour in its tint, weekly beside it; a single window is one number.
-            let tint = palette.fiveHour(group.provider)
-            let rich = palette.provider(group.provider)
+            let tint = palette.fiveHour(group.barProvider)
+            let rich = palette.provider(group.barProvider)
             var pieces: [(String, NSColor)] = []
             if let fiveHour = group.fiveHour, group.weekly != nil {
-                pieces.append((Self.bare(fiveHour.percentageText(at: now)), palette.usageText(group.provider, fiveHour: true)))
+                pieces.append((Self.bare(fiveHour.percentageText(at: now)), palette.usageText(group.barProvider, fiveHour: true)))
             }
             if let lead = group.weekly ?? group.fiveHour {
                 let single = group.fiveHour == nil || group.weekly == nil
                 let color = single && theme != .material
-                    ? palette.usageText(group.provider, fiveHour: lead.isFiveHour) : palette.primary
+                    ? palette.usageText(group.barProvider, fiveHour: lead.isFiveHour) : palette.primary
                 pieces.append((single ? lead.percentageText(at: now) : Self.bare(lead.percentageText(at: now)),
                                color))
             }
@@ -828,7 +843,7 @@ private final class UsageMetersView: NSView {
         var start: CGFloat = 5
         if stage == .pinchedPlus, let hero = readings.max(by: { ($0.share(at: now) ?? -1) < ($1.share(at: now) ?? -1) }) {
             let cell = NSRect(x: 5, y: bounds.midY, width: 38, height: 17)
-            let heroColor = palette.usageText(hero.provider, fiveHour: hero.isFiveHour)
+            let heroColor = palette.usageText(hero.barProvider, fiveHour: hero.isFiveHour)
             drawText(hero.percentageText(at: now), in: cell,
                      font: fittedMeterFont("100%", width: cell.width, size: 14, weight: .bold),
                      color: heroColor, alignment: .center)
@@ -851,12 +866,12 @@ private final class UsageMetersView: NSView {
         for (index, group) in groups.enumerated() {
             let left = start + CGFloat(index) * step + (step - pair) / 2
             if let fiveHour = group.fiveHour {
-                drawVertical(fiveHour, color: palette.fiveHour(group.provider), x: left + fiveWidth / 2, y: 9,
+                drawVertical(fiveHour, color: palette.fiveHour(group.barProvider), x: left + fiveWidth / 2, y: 9,
                              height: max(0, bounds.height - 18), width: fiveWidth, now: now,
                              overhang: fiveWidth + 1.5)
             }
             if let weekly = group.weekly {
-                drawVertical(weekly, color: palette.provider(group.provider),
+                drawVertical(weekly, color: palette.provider(group.barProvider),
                              x: left + fiveWidth + gap + weekWidth / 2, y: 9,
                              height: max(0, bounds.height - 18), width: weekWidth, now: now,
                              overhang: weekWidth + 1.5)
@@ -887,6 +902,9 @@ private final class UsageMetersView: NSView {
         case .claude: return "CL " + window
         case .codex: return "CDX"
         case .gemini: return "GEM"
+        case .grok: return "GRK"
+        case .deepseek: return "DSK"
+        case .openrouter: return "OR"
         case .feed:
             let name = BubblePanel.baseName(reading)
             let prefix = String(name.prefix(2)).uppercased()
@@ -898,7 +916,12 @@ private final class UsageMetersView: NSView {
 @MainActor
 private final class HoverCardPanel: NSPanel {
     private static let width: CGFloat = 260
+    fileprivate static let padding: CGFloat = 12
     fileprivate static let rowHeight: CGFloat = 48
+    /// Row heights tried in order until the card fits the screen; the last drops the pace verdict line.
+    fileprivate static let rowLayouts = [HoverRowLayout(height: 48, showsVerdict: true),
+                                         HoverRowLayout(height: 42, showsVerdict: true),
+                                         HoverRowLayout(height: 28, showsVerdict: false)]
     fileprivate static let bankedResetLineHeight: CGFloat = 16
     fileprivate static let bankedResetFont = NSFont.systemFont(ofSize: 11)
     private let cardView: HoverCardView
@@ -928,21 +951,37 @@ private final class HoverCardPanel: NSPanel {
         orderOut(nil)
     }
 
-    func size(for readings: [UsageReading], spark: SparkStatus? = nil, at now: Date = Date()) -> NSSize {
+    /// The card's size at the roomiest row layout that fits `maxHeight`; the Spark row never shrinks.
+    func size(for readings: [UsageReading], spark: SparkStatus? = nil, at now: Date = Date(),
+              maxHeight: CGFloat = .infinity) -> NSSize {
         let fonts = BubblePanel.meterFonts(nameSize: 12, percentSize: 13)
         let naturalWidth = readings.map {
             BubblePanel.meterTitleLineWidth($0, at: now, fonts: fonts)
         }.max() ?? 0
-        let resetLines = readings.indices.flatMap { Self.bankedResetLines(after: $0, in: readings, at: now) }
-        let resetWidth = resetLines.map { textSize($0, font: Self.bankedResetFont).width }.max() ?? 0
+        let resetLines = readings.indices.map { Self.bankedResetLines(after: $0, in: readings, at: now) }
+        let resetWidth = resetLines.joined().map { textSize($0, font: Self.bankedResetFont).width }.max() ?? 0
         let sparkDetails = spark.map(SparkDrawing.hoverDetails) ?? []
         let sparkWidth = sparkDetails.map { textSize($0, font: SparkDrawing.detailFont).width }.max() ?? 0
-        let rows = max(1, readings.count + (spark == nil ? 0 : 1))
         let extraSparkLines = max(0, sparkDetails.count - 1)
+        let fixed = 2 * Self.padding + SparkDrawing.detailLineHeight * CGFloat(extraSparkLines)
+            + (spark == nil ? 0 : Self.rowHeight)
+        let resetHeight = Self.bankedResetLineHeight * CGFloat(resetLines.joined().count)
+        let layout = Self.rowLayouts.first { fixed + resetHeight + $0.height * CGFloat(readings.count) <= maxHeight }
+            ?? Self.rowLayouts[Self.rowLayouts.count - 1]
+
+        // Reserve the full Spark row before fitting complete account rows and their reset lines.
+        var height = fixed
+        var visibleReadingCount = 0
+        for lines in resetLines {
+            let rowHeight = layout.height + Self.bankedResetLineHeight * CGFloat(lines.count)
+            guard height + rowHeight <= maxHeight else { break }
+            height += rowHeight
+            visibleReadingCount += 1
+        }
+        if readings.isEmpty && spark == nil { height += min(Self.rowHeight, max(0, maxHeight - height)) }
+        cardView.setRowLayout(layout, visibleReadingCount: visibleReadingCount)
         return NSSize(width: max(Self.width, ceil(max(naturalWidth, resetWidth)) + 36, ceil(sparkWidth) + 24),
-                      height: 24 + Self.rowHeight * CGFloat(rows)
-                          + Self.bankedResetLineHeight * CGFloat(resetLines.count)
-                          + SparkDrawing.detailLineHeight * CGFloat(extraSparkLines))
+                      height: height)
     }
 
     func update(_ readings: [UsageReading], spark: SparkStatus? = nil) { cardView.update(readings, spark: spark) }
@@ -961,6 +1000,11 @@ private final class HoverCardPanel: NSPanel {
     func hide() {
         orderOut(nil)
     }
+}
+
+struct HoverRowLayout: Equatable {
+    let height: CGFloat
+    let showsVerdict: Bool
 }
 
 @MainActor
@@ -990,6 +1034,13 @@ private final class HoverCardView: NSView {
         rows.needsDisplay = true
     }
 
+    func setRowLayout(_ layout: HoverRowLayout, visibleReadingCount: Int) {
+        guard rows.rowLayout != layout || rows.visibleReadingCount != visibleReadingCount else { return }
+        rows.rowLayout = layout
+        rows.visibleReadingCount = visibleReadingCount
+        rows.needsDisplay = true
+    }
+
     func setTheme(_ theme: DocksideTheme) {
         rows.theme = theme
         backdrop.setTheme(theme)
@@ -1009,12 +1060,14 @@ private final class HoverCardRowsView: NSView {
     var readings: [UsageReading] = []
     var spark: SparkStatus?
     var theme: DocksideTheme = .material
+    var rowLayout = HoverCardPanel.rowLayouts[0]
+    var visibleReadingCount: Int?
     var now: Date?
     override var isFlipped: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
-        let padding: CGFloat = 12
-        let rowHeight = HoverCardPanel.rowHeight
+        let padding = HoverCardPanel.padding
+        let rowHeight = rowLayout.height
         let fonts = BubblePanel.meterFonts(nameSize: 12, percentSize: 13)
         let barGap: CGFloat = 3.5
         let barHeight: CGFloat = 4.5
@@ -1022,7 +1075,8 @@ private final class HoverCardRowsView: NSView {
         let now = self.now ?? Date()
 
         var top = bounds.maxY - padding
-        for (index, reading) in readings.enumerated() {
+        let visibleReadings = readings.prefix(visibleReadingCount ?? readings.count)
+        for (index, reading) in visibleReadings.enumerated() {
             let lineY = top - fonts.lineHeight
             meterFillColor(for: reading, palette: palette).setFill()
             NSBezierPath(roundedRect: NSRect(x: padding, y: lineY + 4, width: 6, height: 6),
@@ -1035,7 +1089,7 @@ private final class HoverCardRowsView: NSView {
                       in: NSRect(x: padding, y: lineY - barGap - barHeight,
                                  width: bounds.width - padding * 2, height: barHeight),
                       at: now, dockHeight: 58, palette: palette, theme: theme)
-            if let verdict = reading.verdictLine(at: now) {
+            if rowLayout.showsVerdict, let verdict = reading.verdictLine(at: now) {
                 drawText(verdict,
                          in: NSRect(x: padding, y: top - rowHeight + 3,
                                     width: bounds.width - padding * 2, height: 14),
@@ -1049,7 +1103,7 @@ private final class HoverCardRowsView: NSView {
                                           height: height),
                          font: HoverCardPanel.bankedResetFont, color: palette.secondary)
             }
-            if index + 1 < readings.count || spark != nil {
+            if index + 1 < visibleReadings.count || spark != nil {
                 let divider = NSBezierPath()
                 divider.lineWidth = 0.5
                 divider.move(to: NSPoint(x: padding, y: top))
@@ -1059,8 +1113,8 @@ private final class HoverCardRowsView: NSView {
             }
         }
         if let spark {
-            SparkDrawing.hover(spark, in: NSRect(x: padding, y: top - rowHeight,
-                                                 width: bounds.width - padding * 2, height: rowHeight),
+            SparkDrawing.hover(spark, in: NSRect(x: padding, y: top - HoverCardPanel.rowHeight,
+                                                 width: bounds.width - padding * 2, height: HoverCardPanel.rowHeight),
                                now: now, palette: palette)
         }
     }
@@ -1288,5 +1342,5 @@ private func drawMeter(_ reading: UsageReading, in rect: NSRect, at now: Date,
 
 func meterFillColor(for reading: UsageReading, palette: DocksidePalette) -> NSColor {
     if reading.hoverOnly { return palette.fable }
-    return reading.isFiveHour ? palette.fiveHour(reading.provider) : palette.provider(reading.provider)
+    return reading.isFiveHour ? palette.fiveHour(reading.barProvider) : palette.provider(reading.barProvider)
 }
