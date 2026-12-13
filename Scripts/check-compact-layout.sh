@@ -413,10 +413,15 @@ struct CompactLayoutCheck {
                 let claude = DocksidePalette.rgb(0xD97757)
                 assert(containsColor(claude, in: rendered, region: header(0), minimumAlpha: 0.9))
                 let claudeMark = pixels(of: rendered, region: header(0), minimumAlpha: 0.04)
-                for index in [1, 2] {
-                    assert(pixels(of: rendered, region: header(index), minimumAlpha: 0.04) == claudeMark,
-                           "Claude accounts use different marks in \(stage), dark=\(dark), index=\(index)")
-                }
+                // A seat with no feed color keeps the Claude mark; a seat with one wears that color on the same shape.
+                assert(pixels(of: rendered, region: header(2), minimumAlpha: 0.04) == claudeMark,
+                       "Uncolored Claude seat uses a different mark in \(stage), dark=\(dark)")
+                let seatMark = pixels(of: rendered, region: header(1), minimumAlpha: 0.04)
+                assert(seatMark.map(\.alphaComponent) == claudeMark.map(\.alphaComponent),
+                       "Colored Claude seat changed the mark's shape in \(stage), dark=\(dark)")
+                assert(containsColor(palette.provider(groups[1].provider), in: rendered, region: header(1), minimumAlpha: 0.9),
+                       "Colored Claude seat lost its own icon color in \(stage), dark=\(dark)")
+                assert(groups[1].barProvider == .claude, "Anthropic seat bars use Claude's color")
                 let codex = pixels(of: rendered, region: header(3), minimumAlpha: 0.9)
                 assert(codex.contains { $0.blueComponent - $0.redComponent > 0.3 })
                 let antigravity = pixels(of: rendered, region: header(4), minimumAlpha: 0.9)

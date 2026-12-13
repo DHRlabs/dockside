@@ -126,7 +126,7 @@ To show more than one account, and to set the order:
 defaults write com.dhrlabs.dockside UsageFeedAccounts "Work,Codex"
 ```
 
-Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid.
+Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. `Grok`, `DeepSeek`, and `OpenRouter` also have built-in colors and stay hidden until the feed carries a current reading for them. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid. Every account whose maker is `Anthropic` fills its bars with Claude orange; its optional `color` tints its Claude icon, so each seat stays recognizable at a glance.
 
 Include `Claude` in `UsageFeedAccounts` to use the feed and desktop cache for the same Claude meters. Dockside shows the source with current usage and the newer reading when both are current.
 
@@ -140,9 +140,9 @@ Set `SparkStatusURL` to the full HTTP or HTTPS address of your Agent Ladder `/ap
 defaults write com.dhrlabs.dockside SparkStatusURL "<Agent Ladder usage endpoint>"
 ```
 
-Dockside reads the endpoint's `spark` object every 15 seconds. The cell appears after the account meters once a reading is available. It shows the hosted model, lane activity, and the average decode speed per request in tokens per second. Hover to see every model ID, your share of the lanes on a bar with up to four segments, and any requests waiting.
+The Spark cell uses NVIDIA green. Dockside reads the endpoint's `spark` object every 15 seconds. The cell appears after the account meters once a reading is available. It shows the hosted model, lane activity, and the average decode speed per request in tokens per second. Hover to see every model ID, your share of the lanes on a bar with up to four segments, and any requests waiting.
 
-Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble keeps the last model name and lanes in gray and shows `--` for speed, as does the hover card.
+Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble keeps the last model name and lanes in gray and shows `--` for speed, as does the hover card. A reading whose `checked_at` is more than three minutes old counts as offline, and a partial offline reply keeps the models and lane counts already known.
 
 To remove the cell, run `defaults delete com.dhrlabs.dockside SparkStatusURL`.
 

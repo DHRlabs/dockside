@@ -38,6 +38,9 @@ struct UsageReading: Equatable {
         case claude
         case codex
         case gemini
+        case grok
+        case deepseek
+        case openrouter
         /// Any other feed account; `colorHex` is the optional "#RRGGBB" the feed gave it.
         case feed(colorHex: String?)
     }
@@ -76,6 +79,10 @@ struct UsageReading: Equatable {
         self.bankedResets = bankedResets
         self.isAnthropicFeedAccount = isAnthropicFeedAccount
     }
+
+    /// The provider whose service color fills this reading's bar: every Anthropic seat uses Claude's,
+    /// while `provider` keeps the seat's own color for its icon.
+    var barProvider: Provider { isAnthropicFeedAccount ? .claude : provider }
 
     func availableResets(at now: Date) -> [BankedReset] {
         (bankedResets ?? []).filter { $0.expiresAt > now }
@@ -318,15 +325,20 @@ final class UsagePoller {
 
 struct SparkStatus: Decodable, Equatable {
     private(set) var reachable: Bool
-    let models: [String]
+    private(set) var models: [String]
     let tps: Double?
     let tpsAt: Date?
-    let running: Int
-    let waiting: Int
-    let lanesTotal: Int
-    let lanesOurs: Int
+    private(set) var running: Int
+    private(set) var waiting: Int
+    private(set) var lanesTotal: Int
+    private(set) var lanesOurs: Int
     let checkedAt: Date?
     private(set) var idleSince: Date?
+    /// True when the source reported its own lane counts rather than the decoder's defaults.
+    private(set) var lanesReported = false
+
+    /// A successful reading older than this no longer counts as live.
+    static let staleAfter: TimeInterval = 180
 
     private enum CodingKeys: String, CodingKey {
         case reachable, models, tps, running, waiting
@@ -343,6 +355,7 @@ struct SparkStatus: Decodable, Equatable {
         waiting = max(0, try container.decodeIfPresent(Int.self, forKey: .waiting) ?? 0)
         lanesTotal = max(1, try container.decodeIfPresent(Int.self, forKey: .lanesTotal) ?? 4)
         lanesOurs = max(0, try container.decodeIfPresent(Int.self, forKey: .lanesOurs) ?? 0)
+        lanesReported = container.contains(.lanesTotal)
         checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
     }
 
@@ -355,8 +368,10 @@ struct SparkStatus: Decodable, Equatable {
         return "idle \(Int(now.timeIntervalSince(idleSince) / 60))m"
     }
 
+    /// The status a poll result leaves on screen. A reading whose own `checkedAt` has gone stale stops
+    /// showing live activity, and a partial offline reading keeps the models and lanes already known.
     static func updated(after next: SparkStatus?, previous: SparkStatus?, at now: Date = Date()) -> SparkStatus? {
-        if var next, next.reachable {
+        if var next, next.reachable, !next.isStale(at: now) {
             if next.running == 0 {
                 next.idleSince = previous?.idleSince ?? next.checkedAt ?? now
             }
@@ -365,11 +380,28 @@ struct SparkStatus: Decodable, Equatable {
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
         if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
             next.idleSince = next.running == 0 ? previous?.idleSince : nil
-            return next
+            return next.offline(keeping: previous)
         }
-        var offline = previous
-        offline?.reachable = false
-        return offline
+        return previous?.offline(keeping: nil)
+    }
+
+    private func isStale(at now: Date) -> Bool {
+        checkedAt.map { now.timeIntervalSince($0) > Self.staleAfter } ?? false
+    }
+
+    /// This status as offline: no live activity, models and lanes filled in from `known` where missing.
+    private func offline(keeping known: SparkStatus?) -> SparkStatus {
+        var status = self
+        status.reachable = false
+        status.running = 0
+        status.waiting = 0
+        if status.models.isEmpty, let known { status.models = known.models }
+        if !status.lanesReported, let known {
+            status.lanesTotal = known.lanesTotal
+            status.lanesOurs = known.lanesOurs
+            status.lanesReported = known.lanesReported
+        }
+        return status
     }
 }
 
@@ -377,16 +409,18 @@ struct SparkStatus: Decodable, Equatable {
 final class SparkPoller {
     private let defaults: UserDefaults
     private let session: URLSession?
+    private let now: () -> Date
     private let onStatus: (SparkStatus?) -> Void
     private var timer: Timer?
     private var task: Task<Void, Never>?
     private var lastURL: URL?
     private var status: SparkStatus?
 
-    init(defaults: UserDefaults = .standard, session: URLSession? = nil,
+    init(defaults: UserDefaults = .standard, session: URLSession? = nil, now: @escaping () -> Date = Date.init,
          onStatus: @escaping (SparkStatus?) -> Void) {
         self.defaults = defaults
         self.session = session
+        self.now = now
         self.onStatus = onStatus
     }
 
@@ -415,7 +449,7 @@ final class SparkPoller {
             task = nil
             guard UsageClient.sparkURL(in: defaults) == url else { fetch(); return }
             schedule()
-            publish(SparkStatus.updated(after: next, previous: status))
+            publish(SparkStatus.updated(after: next, previous: status, at: now()))
         }
     }
 
@@ -463,6 +497,7 @@ private enum UsageClient {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
         return URLSession(configuration: config, delegate: FeedTransport(), delegateQueue: nil)
     }()
 
@@ -545,9 +580,22 @@ private enum UsageClient {
         return response?.spark
     }
 
+    /// The most a feed or Spark response may carry before it is dropped.
+    static let maxResponseBytes = 1024 * 1024
+
     private static func fetchJSON<Response: Decodable>(from url: URL, session: URLSession) async -> Response? {
-        guard let (data, response) = try? await session.data(from: url),
-              let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { return nil }
+        guard let (bytes, response) = try? await session.bytes(from: url),
+              let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+              response.expectedContentLength <= Int64(maxResponseBytes) else { return nil }
+        var data = Data()
+        do {
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > maxResponseBytes { return nil }
+            }
+        } catch {
+            return nil
+        }
         return try? JSONDecoder().decode(Response.self, from: data)
     }
 
@@ -611,10 +659,14 @@ private enum UsageClient {
             case codexAccount where !currentLocalCodex.isEmpty:
                 return currentLocalCodex
             default:
-                return configuredFeedReadings(feed, names: [name])
+                let rows = configuredFeedReadings(feed, names: [name])
+                return dormantUntilCurrent.contains(name.lowercased()) ? rows.filter { $0.isCurrent(at: now) } : rows
             }
         }
     }
+
+    /// Lean providers stay hidden until the feed carries a current reading for them.
+    static let dormantUntilCurrent: Set<String> = ["grok", "deepseek", "openrouter"]
 
     private static func preferredClaudeReadings(local: [UsageReading], feed: [UsageReading], now: Date) -> [UsageReading] {
         let localIsCurrent = local.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
@@ -1080,6 +1132,15 @@ private enum UsageClient {
         case "gemini", "antigravity":
             provider = .gemini
             displayName = name
+        case "grok":
+            provider = .grok
+            displayName = "Grok"
+        case "deepseek":
+            provider = .deepseek
+            displayName = "DeepSeek"
+        case "openrouter":
+            provider = .openrouter
+            displayName = "OpenRouter"
         default:
             provider = .feed(colorHex: account?.color)
             displayName = name

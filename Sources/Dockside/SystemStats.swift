@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import IOKit
+import os
 
 public struct SystemStatsReading: Sendable {
     public var cpuPercent: Double?
@@ -281,11 +282,15 @@ public enum TopProcesses {
         var memoryAt: TimeInterval = -.infinity
     }
 
-    private static let queue = DispatchQueue(label: "Dockside.top-processes")
+    // Each metric reads on its own serial queue, so a stuck CPU read never holds up a RAM read. Hovers that
+    // arrive while a read runs wait for it and share its result instead of starting their own.
+    private static let cpuQueue = DispatchQueue(label: "Dockside.top-processes.cpu")
+    private static let memoryQueue = DispatchQueue(label: "Dockside.top-processes.memory")
     private static var snapshot = Snapshot()
+    private static let processTimeout: TimeInterval = 3
 
     static func topCPU() -> (name: String, percent: Double)? {
-        queue.sync {
+        cpuQueue.sync {
             let now = ProcessInfo.processInfo.systemUptime
             if now - snapshot.cpuAt >= 2 {
                 snapshot.cpu = readCPU()
@@ -296,7 +301,7 @@ public enum TopProcesses {
     }
 
     static func topMemory() -> (name: String, bytes: UInt64)? {
-        queue.sync {
+        memoryQueue.sync {
             let now = ProcessInfo.processInfo.systemUptime
             if now - snapshot.memoryAt >= 2 {
                 snapshot.memory = readMemory()
@@ -314,7 +319,22 @@ public enum TopProcesses {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        // The read runs off this queue so a ps that never answers cannot hold it: past the timeout the
+        // process is killed and the metric reads as unavailable.
+        let output = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            output.withLock { $0 = data }
+            finished.signal()
+        }
+        guard finished.wait(timeout: .now() + processTimeout) == .success,
+              let data = output.withLock({ $0 }) else {
+            process.terminate()
+            kill(process.processIdentifier, SIGKILL)
+            DispatchQueue.global(qos: .utility).async { process.waitUntilExit() }
+            return nil
+        }
         process.waitUntilExit()
         var cpu: [String: Double] = [:]
         for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
