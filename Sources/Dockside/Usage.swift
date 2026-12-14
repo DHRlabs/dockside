@@ -1,9 +1,10 @@
 import CoreFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import os
 
-struct BankedReset: Decodable, Equatable {
+struct BankedReset: Codable, Equatable {
     let kind: String
     let title: String
     let expiresAt: Date
@@ -26,6 +27,13 @@ struct BankedReset: Decodable, Equatable {
                                                    debugDescription: "Expected an ISO 8601 expiry date")
         }
         expiresAt = date
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(title, forKey: .title)
+        try container.encode(UsageDate.format(expiresAt), forKey: .expiresAt)
     }
 
     var expiryDateText: String { expiresAt.formatted(.dateTime.month(.abbreviated).day()) }
@@ -160,7 +168,12 @@ struct UsageReading: Equatable {
 @MainActor
 final class UsagePoller {
     private let onReadings: ([UsageReading]) -> Void
+    private let onSpark: (SparkStatus?) -> Void
     private let defaults: UserDefaults
+    private let feedCache: FeedCache
+    private let codexPath: String?
+    private let antigravityPath: String?
+    private var settingsTimer: Timer?
     private var claudeTimer: Timer?
     private var feedTimer: Timer?
     private var codexTimer: Timer?
@@ -173,6 +186,14 @@ final class UsagePoller {
     private var claudeReadings: [UsageReading]
     private var feedReadings: [UsageReading] = []
     private var lastFeedURL: URL?
+    private var lastFeedSnapshot: FeedCache.Snapshot?
+    private var lastSparkURL: URL?
+    private var feedSpark: SparkStatus?
+    private var lastPublishedSpark: SparkStatus?
+    private lazy var sparkPoller = SparkPoller(defaults: defaults) { [weak self] status in
+        guard let self, let url = lastSparkURL, url == UsageClient.independentSparkURL(in: defaults) else { return }
+        publishSpark(status)
+    }
     private var codexReadings: [UsageReading] = []
     private var antigravityReadings: [UsageReading] = []
     private var lastPublished: [UsageReading]?
@@ -183,43 +204,85 @@ final class UsagePoller {
 
     init(defaults: UserDefaults = .standard,
          claudeCacheDirectory: URL = ClaudeDesktopUsageCache.defaultDirectory,
+         feedCacheURL: URL = FeedCache.defaultURL, codexPath: String? = nil, antigravityPath: String? = nil,
+         onSpark: @escaping (SparkStatus?) -> Void = { _ in },
          onReadings: @escaping ([UsageReading]) -> Void) {
         self.defaults = defaults
         self.onReadings = onReadings
+        self.onSpark = onSpark
+        feedCache = FeedCache(file: feedCacheURL)
+        self.codexPath = codexPath
+        self.antigravityPath = antigravityPath
         claudeCache = ClaudeDesktopUsageCache(directory: claudeCacheDirectory,
                                               organizationID: UsageClient.claudeOrganizationID(in: defaults))
         claudeReadings = Self.emptyClaude
     }
 
     func start() {
-        publish()
-        fetchClaude()
-        fetchFeed()
-        fetchCodex()
-        fetchAntigravity()
+        guard settingsTimer == nil else { return }
+        settingsTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.synchronizePolling() }
+        }
+        synchronizePolling()
     }
 
     func stop() {
-        claudeTimer?.invalidate()
-        feedTimer?.invalidate()
-        codexTimer?.invalidate()
-        antigravityTimer?.invalidate()
-        claudeTimer = nil
-        feedTimer = nil
-        codexTimer = nil
-        antigravityTimer = nil
-        claudeTask?.cancel()
-        feedTask?.cancel()
-        codexTask?.cancel()
-        antigravityTask?.cancel()
-        claudeTask = nil
-        feedTask = nil
-        codexTask = nil
-        antigravityTask = nil
+        settingsTimer?.invalidate()
+        settingsTimer = nil
+        Self.cancel(timer: &claudeTimer, task: &claudeTask)
+        Self.cancel(timer: &feedTimer, task: &feedTask)
+        Self.cancel(timer: &codexTimer, task: &codexTask)
+        Self.cancel(timer: &antigravityTimer, task: &antigravityTask)
+        sparkPoller.stop()
+        lastSparkURL = nil
+    }
+
+    private static func cancel(timer: inout Timer?, task: inout Task<Void, Never>?) {
+        timer?.invalidate()
+        timer = nil
+        task?.cancel()
+        task = nil
+    }
+
+    private func synchronizePolling() {
+        synchronizeSources()
+        let url = lastFeedURL
+        let names = UsageClient.feedAccountNames(in: defaults)
+        let sparkURL = UsageClient.independentSparkURL(in: defaults)
+        if lastSparkURL != sparkURL {
+            sparkPoller.stop()
+            let previous = lastSparkURL
+            lastSparkURL = sparkURL
+            if sparkURL == nil, let previous, previous == url {
+                feedSpark = feedSpark ?? lastPublishedSpark
+            }
+            if sparkURL != nil || feedSpark == nil { publishSpark(nil) }
+            if sparkURL != nil { sparkPoller.start() }
+        }
+        publish()
+        if sparkURL == nil { publishSpark(feedSpark) }
+        if url != nil && feedTimer?.isValid != true { fetchFeed() }
+
+        if UsageClient.feedCoversClaude(url: url, names: names) {
+            Self.cancel(timer: &claudeTimer, task: &claudeTask)
+        } else if claudeTimer?.isValid != true {
+            fetchClaude()
+        }
+        if UsageClient.feedCoversCodex(url: url, names: names) {
+            Self.cancel(timer: &codexTimer, task: &codexTask)
+        } else if codexTimer?.isValid != true {
+            fetchCodex()
+        }
+        if UsageClient.feedCoversAntigravity(url: url, names: names) {
+            Self.cancel(timer: &antigravityTimer, task: &antigravityTask)
+        } else if antigravityTimer?.isValid != true {
+            fetchAntigravity()
+        }
     }
 
     private func fetchClaude() {
-        guard claudeTask == nil else { return }
+        guard claudeTask == nil, !UsageClient.feedCoversClaude(url: UsageClient.feedURL(in: defaults),
+                                                               names: UsageClient.feedAccountNames(in: defaults)) else { return }
         let organizationID = UsageClient.claudeOrganizationID(in: defaults)
         let organizationChanged = claudeCache.organizationID != organizationID
         if organizationChanged {
@@ -230,6 +293,8 @@ final class UsagePoller {
             let result = await UsageClient.fetchClaude(cache: claudeCache)
             guard !Task.isCancelled else { return }
             claudeTask = nil
+            guard !UsageClient.feedCoversClaude(url: UsageClient.feedURL(in: defaults),
+                                               names: UsageClient.feedAccountNames(in: defaults)) else { return }
             guard UsageClient.claudeOrganizationID(in: defaults) == organizationID else {
                 fetchClaude()
                 return
@@ -246,39 +311,44 @@ final class UsagePoller {
 
     private func fetchFeed() {
         guard feedTask == nil else { return }
-        let url = UsageClient.feedURL(in: defaults)
+        synchronizeSources()
+        publish()
+        guard let url = lastFeedURL else { return }
         feedTask = Task {
-            let accounts: [FeedAccount]?
-            if let url {
-                accounts = await UsageClient.fetchFeed(from: url)
-            } else {
-                accounts = nil
-            }
+            let feed = await UsageClient.fetchFeed(from: url)
             guard !Task.isCancelled else { return }
             feedTask = nil
             guard UsageClient.feedURL(in: defaults) == url, lastFeedURL == url else {
                 fetchFeed()
                 return
             }
-            if url != nil {
-                let names = UsageClient.feedAccountNames(in: defaults)
-                feedReadings = UsageClient.feedReadings(after: accounts, previous: feedReadings, names: names)
+            let names = UsageClient.feedAccountNames(in: defaults)
+            feedReadings = UsageClient.feedReadings(after: feed?.accounts, previous: feedReadings, names: names)
+            feedSpark = SparkStatus.updated(after: feed?.spark, previous: feedSpark)
+            if let feed, !feed.accounts.isEmpty || feed.spark != nil {
+                let cached = lastFeedSnapshot?.accounts ?? []
+                let accounts = feed.accounts.isEmpty ? cached
+                    : UsageClient.lastGoodAccounts(after: feed.accounts, previous: cached)
+                lastFeedSnapshot = feedCache.save(accounts: accounts, spark: feedSpark, for: url)
             }
+            if UsageClient.independentSparkURL(in: defaults) == nil { publishSpark(feedSpark) }
             feedTimer?.invalidate()
             feedTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated { self?.fetchFeed() }
             }
             publish()
         }
-        if lastFeedURL != url { publish() }
     }
 
     private func fetchCodex(at path: String? = nil) {
-        guard codexTask == nil else { return }
+        guard codexTask == nil, !UsageClient.feedCoversCodex(url: UsageClient.feedURL(in: defaults),
+                                                             names: UsageClient.feedAccountNames(in: defaults)) else { return }
         codexTask = Task {
-            let result = await UsageClient.fetchCodex(at: path)
+            let result = await UsageClient.fetchCodex(at: path ?? codexPath)
             guard !Task.isCancelled else { return }
             codexTask = nil
+            guard !UsageClient.feedCoversCodex(url: UsageClient.feedURL(in: defaults),
+                                              names: UsageClient.feedAccountNames(in: defaults)) else { return }
             codexReadings = UsageClient.codexReadings(after: result, previous: codexReadings)
             codexTimer?.invalidate()
             codexTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
@@ -289,11 +359,14 @@ final class UsagePoller {
     }
 
     private func fetchAntigravity(at path: String? = nil) {
-        guard antigravityTask == nil else { return }
+        guard antigravityTask == nil, !UsageClient.feedCoversAntigravity(url: UsageClient.feedURL(in: defaults),
+                                                                         names: UsageClient.feedAccountNames(in: defaults)) else { return }
         antigravityTask = Task {
-            let result = await UsageClient.fetchAntigravity(at: path, defaults: defaults)
+            let result = await UsageClient.fetchAntigravity(at: path ?? antigravityPath, defaults: defaults)
             guard !Task.isCancelled else { return }
             antigravityTask = nil
+            guard !UsageClient.feedCoversAntigravity(url: UsageClient.feedURL(in: defaults),
+                                                    names: UsageClient.feedAccountNames(in: defaults)) else { return }
             antigravityReadings = UsageClient.antigravityReadings(after: result, previous: antigravityReadings)
             antigravityTimer?.invalidate()
             antigravityTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
@@ -303,27 +376,44 @@ final class UsagePoller {
         }
     }
 
+    /// Applies feed URL and account-list changes to the held readings: a new URL restores its cached
+    /// snapshot, and local readings for accounts the feed now covers are dropped.
+    private func synchronizeSources() {
+        let feedURL = UsageClient.feedURL(in: defaults)
+        let names = UsageClient.feedAccountNames(in: defaults)
+        if lastFeedURL != feedURL {
+            Self.cancel(timer: &feedTimer, task: &feedTask)
+            lastFeedURL = feedURL
+            lastFeedSnapshot = feedURL.flatMap { feedCache.load(for: $0) }
+            feedReadings = UsageClient.feedReadings(from: lastFeedSnapshot?.accounts ?? [], names: names)
+            feedSpark = SparkStatus.updated(after: lastFeedSnapshot?.spark, previous: nil)
+            if lastSparkURL == nil && UsageClient.independentSparkURL(in: defaults) == nil { publishSpark(feedSpark) }
+        }
+        feedReadings = UsageClient.configuredFeedReadings(feedReadings, names: names)
+        if UsageClient.feedCoversClaude(url: feedURL, names: names) { claudeReadings = Self.emptyClaude }
+        if UsageClient.feedCoversCodex(url: feedURL, names: names) { codexReadings = [] }
+        if UsageClient.feedCoversAntigravity(url: feedURL, names: names) { antigravityReadings = [] }
+    }
+
     private func publish() {
         let feedURL = UsageClient.feedURL(in: defaults)
-        let feedAccountNames = UsageClient.feedAccountNames(in: defaults)
-        if lastFeedURL != feedURL {
-            lastFeedURL = feedURL
-            feedReadings = []
-        }
-        feedReadings = UsageClient.configuredFeedReadings(feedReadings, names: feedAccountNames)
-        if !antigravityReadings.isEmpty && UsageClient.feedCoversAntigravity(url: feedURL, names: feedAccountNames) {
-            antigravityReadings = []
-        }
         let readings = UsageClient.mergedReadings(localClaude: claudeReadings, localCodex: codexReadings, feed: feedReadings,
-                                                  feedURL: feedURL, feedAccountNames: feedAccountNames)
+                                                  feedURL: feedURL,
+                                                  feedAccountNames: UsageClient.feedAccountNames(in: defaults))
             + antigravityReadings
         guard lastPublished != readings else { return }
         lastPublished = readings
         onReadings(readings)
     }
+
+    private func publishSpark(_ status: SparkStatus?) {
+        guard lastPublishedSpark != status else { return }
+        lastPublishedSpark = status
+        onSpark(status)
+    }
 }
 
-struct SparkStatus: Decodable, Equatable {
+struct SparkStatus: Codable, Equatable {
     private(set) var reachable: Bool
     private(set) var models: [String]
     let tps: Double?
@@ -356,6 +446,19 @@ struct SparkStatus: Decodable, Equatable {
         reportedLanesTotal = try container.decodeIfPresent(Int.self, forKey: .lanesTotal).map { max(1, $0) }
         reportedLanesOurs = try container.decodeIfPresent(Int.self, forKey: .lanesOurs).map { max(0, $0) }
         checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(reachable, forKey: .reachable)
+        try container.encode(models, forKey: .models)
+        try container.encodeIfPresent(tps, forKey: .tps)
+        try container.encodeIfPresent(tpsAt.map(UsageDate.format), forKey: .tpsAt)
+        try container.encode(running, forKey: .running)
+        try container.encode(waiting, forKey: .waiting)
+        try container.encodeIfPresent(reportedLanesTotal, forKey: .lanesTotal)
+        try container.encodeIfPresent(reportedLanesOurs, forKey: .lanesOurs)
+        try container.encodeIfPresent(checkedAt.map(UsageDate.format), forKey: .checkedAt)
     }
 
     var speedText: String? { tps.map { $0.formatted(.number.precision(.fractionLength(1))) } }
@@ -430,10 +533,12 @@ final class SparkPoller {
         timer = nil
         task?.cancel()
         task = nil
+        lastURL = nil
+        status = nil
     }
 
     private func fetch() {
-        let url = UsageClient.sparkURL(in: defaults)
+        let url = UsageClient.independentSparkURL(in: defaults)
         if lastURL != url {
             lastURL = url
             publish(nil)
@@ -443,7 +548,7 @@ final class SparkPoller {
             let next = await UsageClient.fetchSpark(from: url, session: session)
             guard let self, !Task.isCancelled else { return }
             task = nil
-            guard UsageClient.sparkURL(in: defaults) == url else { fetch(); return }
+            guard UsageClient.independentSparkURL(in: defaults) == url else { fetch(); return }
             schedule()
             publish(SparkStatus.updated(after: next, previous: status, at: now()))
         }
@@ -476,6 +581,11 @@ private enum UsageClient {
 
     static func sparkURL(in defaults: UserDefaults) -> URL? {
         validatedFeedURL(defaults.string(forKey: "SparkStatusURL"))
+    }
+
+    static func independentSparkURL(in defaults: UserDefaults) -> URL? {
+        let url = sparkURL(in: defaults)
+        return url == feedURL(in: defaults) ? nil : url
     }
 
     static func validatedFeedURL(_ text: String?) -> URL? {
@@ -565,9 +675,8 @@ private enum UsageClient {
                             stateIsOK: true, hoverOnly: true, account: claudeAccount)
     }
 
-    static func fetchFeed(from url: URL) async -> [FeedAccount]? {
-        let feed: UsageFeed? = await fetchJSON(from: url, session: feedSession)
-        return feed?.accounts
+    static func fetchFeed(from url: URL) async -> UsageFeed? {
+        await fetchJSON(from: url, session: feedSession)
     }
 
     static func fetchSpark(from url: URL, session: URLSession? = nil) async -> SparkStatus? {
@@ -617,16 +726,37 @@ private enum UsageClient {
 
     static func feedReadings(after accounts: [FeedAccount]?, previous: [UsageReading], names: [String],
                              now: Date = Date()) -> [UsageReading] {
-        names.flatMap { name -> [UsageReading] in
+        let geminiListed = names.contains { $0.caseInsensitiveCompare("Gemini") == .orderedSame }
+        return names.flatMap { name -> [UsageReading] in
             let prior = configuredFeedReadings(previous, names: [name])
-            let fresh = readings(from: accounts ?? [], name: name, now: now)
-            guard prior.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return fresh }
-            guard fresh.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return prior }
-            if let priorAt = latestObservation(in: prior), let freshAt = latestObservation(in: fresh), priorAt > freshAt {
-                return prior
-            }
-            return fresh
+            let alias = !geminiListed && name.lowercased() == "antigravity" ? "Gemini" : nil
+            let fresh = readings(from: accounts ?? [], name: name, alias: alias, now: now)
+            return preferCachedFeedReadings(prior, over: fresh, at: now) ? prior : fresh
         }
+    }
+
+    static func lastGoodAccounts(after accounts: [FeedAccount], previous: [FeedAccount]) -> [FeedAccount] {
+        let now = Date()
+        var merged = accounts
+        for cached in previous {
+            guard let name = cached.name else { continue }
+            let prior = readings(from: [cached], name: name, now: now)
+            let fresh = readings(from: accounts, name: name, now: now)
+            guard preferCachedFeedReadings(prior, over: fresh, at: now) else { continue }
+            if let index = merged.firstIndex(where: { $0.name?.caseInsensitiveCompare(name) == .orderedSame }) {
+                merged[index] = cached
+            } else {
+                merged.append(cached)
+            }
+        }
+        return merged
+    }
+
+    private static func preferCachedFeedReadings(_ prior: [UsageReading], over fresh: [UsageReading], at now: Date) -> Bool {
+        guard prior.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return false }
+        guard fresh.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return true }
+        guard let priorAt = latestObservation(in: prior), let freshAt = latestObservation(in: fresh) else { return false }
+        return priorAt > freshAt
     }
 
     static func configuredFeedReadings(_ readings: [UsageReading], names: some Collection<String>) -> [UsageReading] {
@@ -636,6 +766,7 @@ private enum UsageClient {
         }
     }
 
+    /// Local readings fill only the accounts the feed does not list; a listed account shows the feed alone.
     static func mergedReadings(localClaude: [UsageReading], localCodex: [UsageReading] = [],
                                feed: [UsageReading], feedURL: URL?,
                                feedAccountNames: [String], now: Date = Date()) -> [UsageReading] {
@@ -643,20 +774,14 @@ private enum UsageClient {
         guard feedURL != nil else { return localClaude + currentLocalCodex }
         let accounts = feedAccountNames.map { $0.lowercased() }
         let includesClaude = accounts.contains(claudeAccount)
-        let claude = includesClaude
-            ? preferredClaudeReadings(local: localClaude, feed: configuredFeedReadings(feed, names: [claudeAccount]), now: now)
-            : localClaude
-        let codexAfterClaude = accounts.contains(codexAccount) ? [] : currentLocalCodex
-        let first = includesClaude ? [] : claude + codexAfterClaude
+        let localAfterClaude = accounts.contains(codexAccount) ? [] : currentLocalCodex
+        let first = includesClaude ? [] : localClaude + localAfterClaude
         return first + feedAccountNames.flatMap { name -> [UsageReading] in
+            let rows = configuredFeedReadings(feed, names: [name])
             switch name.lowercased() {
-            case claudeAccount:
-                return claude + codexAfterClaude
-            case codexAccount where !currentLocalCodex.isEmpty:
-                return currentLocalCodex
-            default:
-                let rows = configuredFeedReadings(feed, names: [name])
-                return dormantUntilCurrent.contains(name.lowercased()) ? rows.filter { $0.isCurrent(at: now) } : rows
+            case claudeAccount: return rows + localAfterClaude
+            case let key where dormantUntilCurrent.contains(key): return rows.filter { $0.isCurrent(at: now) }
+            default: return rows
             }
         }
     }
@@ -664,25 +789,20 @@ private enum UsageClient {
     /// Lean providers stay hidden until the feed carries a current reading for them.
     static let dormantUntilCurrent: Set<String> = ["grok", "deepseek", "openrouter"]
 
-    private static func preferredClaudeReadings(local: [UsageReading], feed: [UsageReading], now: Date) -> [UsageReading] {
-        let localIsCurrent = local.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
-        let feedIsCurrent = feed.contains { !$0.hoverOnly && $0.isCurrent(at: now) }
-        if localIsCurrent != feedIsCurrent {
-            return localIsCurrent ? local : feed
-        }
-        if let localAt = latestObservation(in: local),
-           latestObservation(in: feed).map({ localAt > $0 }) ?? true {
-            return local
-        }
-        return feed.isEmpty ? local : feed
-    }
-
     private static func latestObservation(in readings: [UsageReading]) -> Date? {
         readings.compactMap { $0.stateIsOK ? $0.observedAt : nil }.max()
     }
 
     static func feedCoversAntigravity(url: URL?, names: [String]) -> Bool {
         url != nil && names.contains { ["gemini", "antigravity"].contains($0.lowercased()) }
+    }
+
+    static func feedCoversClaude(url: URL?, names: [String]) -> Bool {
+        url != nil && names.contains { $0.lowercased() == claudeAccount }
+    }
+
+    static func feedCoversCodex(url: URL?, names: [String]) -> Bool {
+        url != nil && names.contains { $0.lowercased() == codexAccount }
     }
 
     static func codexReadings(after result: ReadResult, previous: [UsageReading],
@@ -999,13 +1119,14 @@ private enum UsageClient {
         name.lowercased() == claudeAccount ? claudeAccount : "feed:\(name)"
     }
 
-    private static func readings(from accounts: [FeedAccount], name: String, now: Date) -> [UsageReading] {
+    private static func readings(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
         let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
+            ?? alias.flatMap { alias in accounts.first { $0.name?.caseInsensitiveCompare(alias) == .orderedSame } }
         let provider: UsageReading.Provider
         let displayName: String
         switch name.lowercased() {
         case claudeAccount:
-            provider = .claude
+            provider = account?.color.map { .feed(colorHex: $0) } ?? .claude
             displayName = "Claude"
         case codexAccount:
             provider = .codex
@@ -1031,7 +1152,8 @@ private enum UsageClient {
             return [UsageReading.empty(displayName, provider: provider, account: accountID,
                                        isAnthropicFeedAccount: provider == .claude)]
         }
-        let isAnthropic = provider == .claude || account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
+        let isAnthropic = name.lowercased() == claudeAccount
+            || account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
         let observedAt = UsageDate.parse(account.at)
         var rowsByOrder: [Int: UsageReading] = [:]
         for window in account.windows ?? [] {
@@ -1056,7 +1178,8 @@ private enum UsageClient {
             }
             let row = UsageReading(label: label, provider: provider,
                                    duration: order == 0 ? 5 * 3600 : 7 * 86400, used: window.used,
-                                   resetsAt: UsageDate.parse(window.resetsAt), observedAt: observedAt,
+                                   resetsAt: UsageDate.parse(window.resetsAt),
+                                   observedAt: UsageDate.parse(window.measuredAt) ?? observedAt,
                                    stateIsOK: account.state == "ok", hoverOnly: order == 2,
                                    account: accountID, isWeekly: order == 1, bankedResets: account.resets,
                                    isAnthropicFeedAccount: isAnthropic)
@@ -1095,6 +1218,8 @@ enum UsageDate {
         guard let value else { return nil }
         return (try? fractional.parse(value)) ?? (try? plain.parse(value))
     }
+
+    static func format(_ value: Date) -> String { fractional.format(value) }
 }
 
 private struct CodexReply: Decodable {
@@ -1172,13 +1297,199 @@ private struct AntigravityUsage: Decodable {
 }
 
 private struct UsageFeed: Decodable {
-    let accounts: [FeedAccount]?
-    private enum CodingKeys: String, CodingKey { case accounts }
+    let accounts: [FeedAccount]
+    let spark: SparkStatus?
+
+    private enum CodingKeys: String, CodingKey {
+        case accounts, spark
+        case claudePool = "claude_pool", generatedAt = "generated_at"
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        accounts = try container.decodeIfPresent([UsageElement<FeedAccount>].self, forKey: .accounts)?
-            .compactMap(\.value)
+        let pool = (try? container.decodeIfPresent([UsageElement<LadderSeat>].self, forKey: .claudePool))?
+            .compactMap(\.value) ?? []
+        let generatedAt = try? container.decodeIfPresent(String.self, forKey: .generatedAt)
+        spark = try? container.decodeIfPresent(SparkStatus.self, forKey: .spark)
+        let entries = try? container.decodeIfPresent([UsageElement<Account>].self, forKey: .accounts)
+        guard entries != nil || spark != nil else {
+            throw DecodingError.dataCorruptedError(forKey: .accounts, in: container,
+                                                   debugDescription: "Expected usage accounts or Spark status")
+        }
+        let values = (entries ?? []).compactMap(\.value)
+        let ladder = values.compactMap { entry -> LadderAccount? in
+            if case .ladder(let account) = entry { account } else { nil }
+        }
+        // Pool seats lead, so an unpooled Claude row never takes a seat's name; a seat Ladder has not
+        // reported yet stays as an empty Anthropic account that keeps its mark and color.
+        let seats = pool.map { seat in
+            ladder.first { $0.family == .claude && $0.key == seat.key }?
+                .feedAccount(seat: seat, generatedAt: generatedAt) ?? seat.emptyAccount
+        }
+        let seatNames = Set(pool.map { $0.feedName.lowercased() })
+        let rest = values.compactMap { entry -> FeedAccount? in
+            switch entry {
+            case .legacy(let account):
+                return account.name == nil ? nil : account
+            case .ladder(let account):
+                if account.family == .claude {
+                    if pool.contains(where: { $0.key == account.key }) { return nil }
+                    if seatNames.contains((account.label ?? account.family.displayName).lowercased()) { return nil }
+                }
+                return account.feedAccount(seat: nil, generatedAt: generatedAt)
+            }
+        }
+        accounts = seats + rest
+    }
+
+    private enum Account: Decodable {
+        case legacy(FeedAccount)
+        case ladder(LadderAccount)
+
+        private enum CodingKeys: String, CodingKey { case family }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if container.contains(.family) {
+                self = .ladder(try LadderAccount(from: decoder))
+            } else {
+                self = .legacy(try FeedAccount(from: decoder))
+            }
+        }
+    }
+}
+
+private struct LadderSeat: Decodable {
+    let key: String
+    let id: String
+    let name: String
+    let displayName: String?
+    let color: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case key, id, name, color
+        case displayName = "display_name"
+    }
+
+    var feedName: String { displayName ?? (id == "personal" ? "Claude" : name) }
+
+    var emptyAccount: FeedAccount {
+        FeedAccount(name: feedName, maker: "Anthropic", state: "no reading", at: nil, color: color,
+                    windows: [], resets: nil)
+    }
+}
+
+private struct LadderAccount: Decodable {
+    let key: String
+    let family: Family
+    let label: String?
+    let dormant: Bool?
+    let source: String?
+    let fiveHour: UsageElement<Window>?
+    let sevenDay: UsageElement<Window>?
+    let fable: UsageElement<Window>?
+    let primary: UsageElement<Window>?
+    let secondary: UsageElement<Window>?
+    let resets: [UsageElement<BankedReset>]?
+
+    private enum CodingKeys: String, CodingKey {
+        case key, family, label, dormant, source, fable, primary, secondary, resets
+        case fiveHour = "five_hour", sevenDay = "seven_day"
+    }
+
+    enum Family: String, Decodable {
+        case claude, codex, gemini, grok, deepseek, openrouter, spark
+
+        var displayName: String {
+            switch self {
+            case .deepseek: "DeepSeek"
+            case .openrouter: "OpenRouter"
+            default: rawValue.capitalized
+            }
+        }
+    }
+
+    struct Window: Decodable {
+        let used: Double
+        let resetsAt: String
+        let measuredAt: String?
+        let durationMins: Double?
+
+        private enum CodingKeys: String, CodingKey {
+            case used
+            case resetsAt = "resets_at", measuredAt = "measured_at", durationMins = "duration_mins"
+        }
+
+        func feedWindow(label: String, minutes: Double) -> FeedWindow? {
+            // Agent Ladder reports an exhausted window as a little over 100.
+            guard used.isFinite, used >= 0, UsageDate.parse(resetsAt) != nil else { return nil }
+            return FeedWindow(label: label, used: min(used, 100), resetsAt: resetsAt,
+                              durationMins: durationMins ?? minutes, measuredAt: measuredAt)
+        }
+    }
+
+    func feedAccount(seat: LadderSeat?, generatedAt: String?) -> FeedAccount? {
+        guard family != .spark else { return nil }
+        let isClaude = family == .claude
+        let name = isClaude ? seat?.feedName ?? label ?? family.displayName : family.displayName
+        let hasReading = isClaude || (dormant != true && source != nil)
+        var windows: [FeedWindow] = []
+        if hasReading {
+            windows = [fiveHour?.value?.feedWindow(label: "5 hours", minutes: 300),
+                       sevenDay?.value?.feedWindow(label: "week", minutes: 10080),
+                       fable?.value?.feedWindow(label: "Fable", minutes: 10080)].compactMap { $0 }
+            // A slot without a duration is the five-hour window (primary) or the weekly one (secondary).
+            for (slot, defaultMinutes) in [(primary, 300.0), (secondary, 10080.0)] {
+                guard let slot = slot?.value else { continue }
+                switch slot.durationMins ?? defaultMinutes {
+                case 300: if let window = slot.feedWindow(label: "5 hours", minutes: 300) { windows.append(window) }
+                case 10080: if let window = slot.feedWindow(label: "week", minutes: 10080) { windows.append(window) }
+                default: continue
+                }
+            }
+        }
+        return FeedAccount(name: name, maker: isClaude ? "Anthropic" : nil,
+                           state: hasReading ? "ok" : "no reading", at: generatedAt,
+                           color: isClaude ? seat?.color : nil, windows: windows,
+                           resets: resets?.compactMap(\.value))
+    }
+}
+
+private struct FeedCache {
+    static let defaultURL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(Bundle.main.bundleIdentifier ?? "Dockside", isDirectory: true)
+        .appendingPathComponent("last-feed.json")
+
+    struct Snapshot: Codable {
+        let endpoint: Data
+        let accounts: [FeedAccount]
+        let spark: SparkStatus?
+    }
+
+    let file: URL
+
+    func load(for url: URL) -> Snapshot? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: UsageClient.maxResponseBytes + 1),
+              data.count <= UsageClient.maxResponseBytes,
+              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data),
+              snapshot.endpoint == endpoint(for: url) else { return nil }
+        return snapshot
+    }
+
+    func save(accounts: [FeedAccount], spark: SparkStatus?, for url: URL) -> Snapshot {
+        let snapshot = Snapshot(endpoint: endpoint(for: url), accounts: accounts, spark: spark)
+        if let data = try? JSONEncoder().encode(snapshot), data.count <= UsageClient.maxResponseBytes {
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+        }
+        return snapshot
+    }
+
+    // Bind the snapshot to its source without saving the URL, account keys, or other identity fields.
+    private func endpoint(for url: URL) -> Data {
+        Data(SHA256.hash(data: Data(url.absoluteString.utf8)))
     }
 }
 
@@ -1190,7 +1501,7 @@ private struct UsageElement<Value: Decodable>: Decodable {
     }
 }
 
-struct FeedAccount: Decodable {
+struct FeedAccount: Codable {
     let name: String?
     let maker: String?
     let state: String?
@@ -1204,6 +1515,17 @@ struct FeedAccount: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case name, maker, state, at, color, windows, resets
+    }
+
+    fileprivate init(name: String, maker: String?, state: String, at: String?, color: String?,
+                     windows: [FeedWindow], resets: [BankedReset]?) {
+        self.name = name
+        self.maker = maker
+        self.state = state
+        self.at = at
+        self.color = color
+        self.windows = windows
+        self.resets = resets
     }
 
     init(from decoder: Decoder) throws {
@@ -1220,13 +1542,22 @@ struct FeedAccount: Decodable {
     }
 }
 
-struct FeedWindow: Decodable {
+struct FeedWindow: Codable {
     let label: String?
     let used: Double?
     let resetsAt: String?
     let durationMins: Double?
+    let measuredAt: String?
 
-    private enum CodingKeys: String, CodingKey { case label, used, resetsAt, durationMins }
+    private enum CodingKeys: String, CodingKey { case label, used, resetsAt, durationMins, measuredAt }
+
+    fileprivate init(label: String, used: Double, resetsAt: String, durationMins: Double, measuredAt: String?) {
+        self.label = label
+        self.used = used
+        self.resetsAt = resetsAt
+        self.durationMins = durationMins
+        self.measuredAt = measuredAt
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -1235,5 +1566,6 @@ struct FeedWindow: Decodable {
         resetsAt = try container.decodeIfPresent(String.self, forKey: .resetsAt)
         let minutes = try? container.decode(Double.self, forKey: .durationMins)
         durationMins = minutes.flatMap { $0.isFinite ? $0 : nil }
+        measuredAt = try? container.decodeIfPresent(String.self, forKey: .measuredAt)
     }
 }

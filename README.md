@@ -85,7 +85,7 @@ To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Do
 
 ### Optional usage feed
 
-Set `UsageFeedURL` to a JSON feed you host for extra or remote accounts, or to provide fallback readings for Codex.
+Set `UsageFeedURL` to your Agent Ladder `/api/usage` endpoint or to a legacy usage feed you host.
 
 ```sh
 defaults write com.dhrlabs.dockside UsageFeedURL "https://your-host/usage.json"
@@ -93,7 +93,15 @@ defaults write com.dhrlabs.dockside UsageFeedURL "https://your-host/usage.json"
 
 The URL must be http or https. Dockside picks it up within 15 seconds. To turn the feed off, run `defaults delete com.dhrlabs.dockside UsageFeedURL`.
 
-Dockside reads the feed and local Claude cache every 15 seconds. It polls Codex and Antigravity every 60 seconds. The feed uses this shape:
+Dockside reads the feed every 15 seconds. It saves decoded readings in `last-feed.json` in Dockside's macOS caches directory and restores them at launch for the same endpoint. Readings still expire at their original reset times.
+
+Turning the feed off and on again restores the saved readings for its endpoint at once. A reply with no accounts, such as a Spark-only reply, never replaces the saved accounts.
+
+Agent Ladder supplies Claude seat display names and optional icon colors through `claude_pool`. Use those display names in `UsageFeedAccounts`. When a seat omits its display name, Dockside uses the pool name, with `Claude` for the personal seat. Other account names are `Codex`, `Gemini`, `Grok`, `DeepSeek`, and `OpenRouter`.
+
+In Agent Ladder's `/api/usage`, a `primary` window without `duration_mins` is the five-hour window and a `secondary` window without it is the weekly one; any other explicit duration is ignored. A `used` value above 100 shows as 100, and a window without `measured_at` takes the top-level `generated_at`. A `claude_pool` seat Ladder has not reported yet shows an empty meter with its Claude icon and color.
+
+The legacy feed uses this shape:
 
 ```json
 {
@@ -112,7 +120,7 @@ Dockside reads the feed and local Claude cache every 15 seconds. It polls Codex 
 ```
 
 - `name` is matched case-insensitively against the configured account names. `state` must be `ok` for the reading to count.
-- `at` is when the numbers were taken. `used` is a whole-number percent. `resetsAt` is when the window resets. Dates are ISO 8601.
+- `at` is when the numbers were taken. `used` is a percentage from 0 to 100. `resetsAt` is when the window resets. Dates are ISO 8601.
 - The five-hour window accepts `5 hours` or `five_hour` and appears as `<name> 5h`. The weekly window accepts `week` or `seven_day` and appears as `<name>`.
 - A window labeled `primary` or `secondary` uses `durationMins` to select the meter. Use `300` for five hours or `10080` for a week.
 - An optional `Fable`, `fable`, or `seven_day_overage_included` window shows a second weekly number for Fable as `<name> Fable` in the hover card, after the weekly row.
@@ -128,13 +136,11 @@ defaults write com.dhrlabs.dockside UsageFeedAccounts "Work,Codex"
 
 Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. `Grok`, `DeepSeek`, and `OpenRouter` also have built-in colors and stay hidden until the feed carries a current reading for them. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid. Every account whose maker is `Anthropic` fills its bars with Claude orange; its optional `color` tints its Claude icon, so each seat stays recognizable at a glance.
 
-Include `Claude` in `UsageFeedAccounts` to use the feed and desktop cache for the same Claude meters. Dockside shows the source with current usage and the newer reading when both are current.
-
-Include `Codex` in `UsageFeedAccounts` to give Codex a position in the feed order. Dockside shows one Codex group and switches to the feed when the local readings are missing or expired. A temporary CLI failure keeps the last local readings until their reset times. When the feed is disabled or its account list omits Codex, Dockside puts available local Codex meters immediately after Claude.
+With a feed URL set, listing `Claude`, `Codex`, or `Gemini` (including `Antigravity`) pauses that provider's local poller. Unlisted accounts continue polling locally. The Claude cache runs every 15 seconds, and the Codex and Antigravity commands run every 60 seconds. A listed provider shows the feed alone: local readings for it are dropped when the feed covers it. Setting changes take effect while Dockside is running.
 
 ### Optional Spark status
 
-Set `SparkStatusURL` to the full HTTP or HTTPS address of your Agent Ladder `/api/usage` endpoint.
+Dockside uses the `spark` object from `UsageFeedURL` when `SparkStatusURL` is unset or matches the feed URL. Set `SparkStatusURL` to a distinct Agent Ladder `/api/usage` endpoint to poll Spark separately.
 
 ```sh
 defaults write com.dhrlabs.dockside SparkStatusURL "<Agent Ladder usage endpoint>"
@@ -144,7 +150,7 @@ The Spark cell uses NVIDIA green. Dockside reads the endpoint's `spark` object e
 
 Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble keeps the last model name and lanes in gray and shows `--` for speed, as does the hover card. A reading whose `checked_at` is more than three minutes old counts as offline. A partial offline reply keeps the known models and updates each lane count independently when supplied.
 
-To remove the cell, run `defaults delete com.dhrlabs.dockside SparkStatusURL`.
+Delete `SparkStatusURL` to return to the usage feed's Spark status. The cell is hidden when neither source supplies a reading.
 
 ## Buttons from other apps
 

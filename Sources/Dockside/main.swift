@@ -8,7 +8,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var buttonHost: DockButtonHost!
     private var dockTracker: DockTracker!
     private var usagePoller: UsagePoller!
-    private var sparkPoller: SparkPoller!
     private var systemStatsPoller: SystemStatsPoller!
     private(set) var selectedTheme: DocksideTheme = .material
     private(set) var selectedTemperatureUnit: TemperatureUnit = .system
@@ -44,11 +43,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stripPanel.onInvoke = { [weak self] key in self?.buttonHost.invoke(key) }
         buttonHost = DockButtonHost { [weak self] buttons in self?.stripPanel.update(buttons) }
         stripPanel.onHostedButtonsChanged = { [weak self] keys in self?.buttonHost.setHostedButtons(keys) }
-        usagePoller = UsagePoller { [weak self] readings in
-            self?.panel.update(readings)
-        }
-        sparkPoller = SparkPoller { [weak self] status in
+        usagePoller = UsagePoller(onSpark: { [weak self] status in
             self?.panel.updateSpark(status)
+        }) { [weak self] readings in
+            self?.panel.update(readings)
         }
         systemStatsPoller = SystemStatsPoller { [weak self] reading in
             self?.stripPanel.updateStats(reading)
@@ -73,7 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.applyDockState()
         }
         usagePoller.start()
-        sparkPoller.start()
         dockTracker.start()
         buttonHost.start()
     }
@@ -106,7 +103,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buttonHost?.stop()
         systemStatsPoller?.stop()
         usagePoller?.stop()
-        sparkPoller?.stop()
         if let localeObserver { NotificationCenter.default.removeObserver(localeObserver) }
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
     }
