@@ -95,7 +95,11 @@ The URL must be http or https. Dockside picks it up within 15 seconds. To turn t
 
 Dockside reads the feed every 15 seconds. It saves decoded readings in `last-feed.json` in Dockside's macOS caches directory and restores them at launch for the same endpoint. Readings still expire at their original reset times.
 
+Turning the feed off and on again restores the saved readings for its endpoint at once. A reply with no accounts, such as a Spark-only reply, never replaces the saved accounts.
+
 Agent Ladder supplies Claude seat display names and optional icon colors through `claude_pool`. Use those display names in `UsageFeedAccounts`. When a seat omits its display name, Dockside uses the pool name, with `Claude` for the personal seat. Other account names are `Codex`, `Gemini`, `Grok`, `DeepSeek`, and `OpenRouter`.
+
+In Agent Ladder's `/api/usage`, a `primary` window without `duration_mins` is the five-hour window and a `secondary` window without it is the weekly one; any other explicit duration is ignored. A `used` value above 100 shows as 100, and a window without `measured_at` takes the top-level `generated_at`. A `claude_pool` seat Ladder has not reported yet shows an empty meter with its Claude icon and color.
 
 The legacy feed uses this shape:
 
@@ -132,7 +136,7 @@ defaults write com.dhrlabs.dockside UsageFeedAccounts "Work,Codex"
 
 Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. `Grok`, `DeepSeek`, and `OpenRouter` also have built-in colors and stay hidden until the feed carries a current reading for them. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid. Every account whose maker is `Anthropic` fills its bars with Claude orange; its optional `color` tints its Claude icon, so each seat stays recognizable at a glance.
 
-With a feed URL set, listing `Claude`, `Codex`, or `Gemini` (including `Antigravity`) pauses that provider's local poller. Unlisted accounts continue polling locally. The Claude cache runs every 15 seconds, and the Codex and Antigravity commands run every 60 seconds. Setting changes take effect while Dockside is running.
+With a feed URL set, listing `Claude`, `Codex`, or `Gemini` (including `Antigravity`) pauses that provider's local poller. Unlisted accounts continue polling locally. The Claude cache runs every 15 seconds, and the Codex and Antigravity commands run every 60 seconds. A listed provider shows the feed alone: local readings for it are dropped when the feed covers it. Setting changes take effect while Dockside is running.
 
 ### Optional Spark status
 
