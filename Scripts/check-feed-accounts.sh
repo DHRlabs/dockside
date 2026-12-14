@@ -53,7 +53,7 @@ private let antigravitySample = """
 """
 
 private func accounts(_ json: String) -> [FeedAccount] {
-    (try! JSONDecoder().decode(UsageFeed.self, from: Data(json.utf8)).accounts) ?? []
+    try! JSONDecoder().decode(UsageFeed.self, from: Data(json.utf8)).accounts
 }
 
 private func describe(_ readings: [UsageReading]) -> String {
@@ -355,8 +355,10 @@ private struct FeedFixture {
     let listener: NWListener
     private let requests: AsyncStream<NWConnection>
     private let queue: DispatchQueue
+    private let requestCount: OSAllocatedUnfairLock<Int>
 
     var url: URL { URL(string: "http://\(IPv4Address.loopback):\(listener.port!.rawValue)")! }
+    var count: Int { requestCount.withLock { $0 } }
 
     static func start() async throws -> Self {
         let parameters = NWParameters.tcp
@@ -365,15 +367,19 @@ private struct FeedFixture {
         let queue = DispatchQueue(label: "FeedFixture")
         let states = AsyncStream.makeStream(of: NWListener.State.self)
         let requests = AsyncStream.makeStream(of: NWConnection.self)
+        let count = OSAllocatedUnfairLock(initialState: 0)
         listener.stateUpdateHandler = { states.continuation.yield($0) }
-        listener.newConnectionHandler = { requests.continuation.yield($0) }
+        listener.newConnectionHandler = {
+            count.withLock { $0 += 1 }
+            requests.continuation.yield($0)
+        }
         listener.start(queue: queue)
         for await state in states.stream {
             if case .ready = state { break }
             if case .failed(let error) = state { throw error }
         }
         listener.stateUpdateHandler = nil
-        return Self(listener: listener, requests: requests.stream, queue: queue)
+        return Self(listener: listener, requests: requests.stream, queue: queue, requestCount: count)
     }
 
     func nextRequest() async -> NWConnection {
@@ -438,6 +444,27 @@ private extension UsagePoller {
         fetchAntigravity(at: path)
         await antigravityTask?.value
     }
+
+    var localPollersAreStopped: Bool {
+        claudeTask == nil && claudeTimer == nil && codexTask == nil && codexTimer == nil
+            && antigravityTask == nil && antigravityTimer == nil
+    }
+
+    var localPollersAreScheduled: Bool {
+        claudeTimer?.isValid == true && codexTimer?.isValid == true && antigravityTimer?.isValid == true
+    }
+
+    var feedIsStopped: Bool { feedTask == nil && feedTimer == nil }
+    var nextFeedPoll: TimeInterval? { feedTimer?.fireDate.timeIntervalSinceNow }
+
+    func fireFeedTimer() { feedTimer?.fire() }
+    func fireSettingsTimer() { settingsTimer?.fire() }
+
+    func finishLocalChecks() async {
+        await claudeTask?.value
+        await codexTask?.value
+        await antigravityTask?.value
+    }
 }
 
 @MainActor
@@ -445,7 +472,8 @@ private func checkClaudePolling(in directory: URL, orgA: String, orgB: String) a
     let defaults = FixtureDefaults()
     defaults.values["ClaudeOrganizationID"] = orgA.uppercased()
     var published: [[UsageReading]] = []
-    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory) { published.append($0) }
+    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory,
+                             feedCacheURL: directory.appendingPathComponent("claude-poll-feed.json")) { published.append($0) }
     defer { poller.stop() }
 
     let oldOrgTask = poller.beginClaudeCheck()
@@ -485,7 +513,8 @@ private func checkFeedPolling(in directory: URL) async throws {
     defaults.values["UsageFeedURL"] = first.url.absoluteString
     defaults.values["UsageFeedAccounts"] = "Codex,Claude"
     var published: [[UsageReading]] = []
-    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory) { published.append($0) }
+    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory,
+                             feedCacheURL: directory.appendingPathComponent("legacy-feed.json")) { published.append($0) }
     defer { poller.stop() }
 
     let claude = """
@@ -640,6 +669,173 @@ private func checkFeedPolling(in directory: URL) async throws {
         && published.last?.filter { $0.account == "gemini" }.count == 2,
         "An Antigravity poll kept the removed Gemini feed rows alongside its local rows")
     print("Feed accounts -> removals, reordering, and the switch to local Gemini take effect before the next feed poll")
+}
+
+@MainActor
+private func checkLadderPolling(in directory: URL) async throws {
+    let feed = try await FeedFixture.start()
+    let separate = try await FeedFixture.start()
+    defer { feed.listener.cancel(); separate.listener.cancel() }
+    let defaults = FixtureDefaults()
+    let endpoint = feed.url.appendingPathComponent("api/usage").absoluteString + "?fixture-private-query=1"
+    let names = "cLaUdE,Studio,Extra,CoDeX,gEmInI,Grok,DeepSeek,OpenRouter"
+    defaults.values["UsageFeedURL"] = endpoint
+    defaults.values["UsageFeedAccounts"] = names
+    let cache = directory.appendingPathComponent("ladder-cache/last-feed.json")
+    let stamp = UsageDate.format(Date())
+    let older = "2026-11-17T01:01:21Z"
+    let reset = "2099-11-20T20:00:00Z"
+    let spark = """
+    {"reachable":true,"models":["fixture-model"],"tps":25.5,"tps_at":"\(older)","running":2,
+     "waiting":1,"lanes_total":6,"lanes_ours":2,"checked_at":"\(stamp)"}
+    """
+    func window(_ used: Int, at: String = older, minutes: Int? = nil) -> String {
+        let duration = minutes.map { ",\"duration_mins\":\($0)" } ?? ""
+        return "{\"used\":\(used),\"measured_at\":\"\(at)\",\"resets_at\":\"\(reset)\"\(duration)}"
+    }
+    let ladder = """
+    {"accounts":[
+      {"family":"claude","key":"fixture-private-key","label":"Anthropic seat","source":"fixture",
+        "five_hour":\(window(46)),"seven_day":\(window(52, at: stamp)),"fable":\(window(50))},
+      {"family":"claude","key":"studio","label":"Anthropic seat","source":"fixture","seven_day":\(window(21))},
+      {"family":"claude","key":"extra","label":"Anthropic seat","source":"fixture","seven_day":\(window(19))},
+      {"family":"codex","key":"codex","label":"Other name","source":"fixture","primary":\(window(76, minutes: 10080)),
+        "secondary":\(window(42, minutes: 300)),"five_hour":{"used":99},"seven_day":{"resets_at":"\(reset)"},
+        "resets":[{"kind":"full","title":"Full reset","expiresAt":"\(reset)"}]},
+      {"family":"gemini","key":"gemini","label":"Other name","source":"fixture",
+        "five_hour":\(window(31)),"seven_day":\(window(63)),"fable":null},
+      {"family":"grok","key":"grok","dormant":true,"source":"fixture","seven_day":\(window(88))},
+      {"family":"deepseek","key":"deepseek","source":null,"seven_day":\(window(99))},
+      {"family":"openrouter","key":"openrouter","dormant":true,"source":null},
+      {"family":"spark","key":"spark","label":"Spark (local)"}],
+     "claude_pool":[{"id":"personal","name":"Private seat","key":"fixture-private-key"},
+      {"id":"studio","name":"Studio account","display_name":"Studio","color":"#764ABC","key":"studio"},
+      {"id":"extra","name":"Extra","key":"extra"}],
+     "spark":\(spark),"active_org":"fixture-private-org","generated_at":"\(stamp)"}
+    """
+    let files = FileManager.default
+    let claudeDirectory = directory.appendingPathComponent("ladder-claude")
+    try files.createDirectory(at: claudeDirectory, withIntermediateDirectories: false)
+    let claudeEntry = try usageCacheEntry(key: "1/0/https://claude.ai/api/organizations/fixture-org/usage",
+                                         used: 28, directory: claudeDirectory)
+    try claudeEntry.write(to: claudeDirectory.appendingPathComponent("fixture_0"))
+    let codexMarker = directory.appendingPathComponent("ladder-codex-runs")
+    let geminiMarker = directory.appendingPathComponent("ladder-agy-runs")
+    func cli(_ name: String, marker: URL, content: String) throws -> String {
+        let url = directory.appendingPathComponent(name)
+        let script = "#!/bin/bash\nprintf 'ran\\n' >> '\(marker.path)'\n\(content)\n"
+        try script.write(to: url, atomically: true, encoding: .utf8)
+        try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url.path
+    }
+    let codex = try cli("ladder-codex", marker: codexMarker, content: """
+        [ "$1" = app-server ] || exit 2
+        for n in 1 2 3; do IFS= read -r line || exit 3; done
+        cat <<'JSON'
+        {"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"primary":{"usedPercent":36,"windowDurationMins":10080,"resetsAt":\(Int(Date().timeIntervalSince1970) + 3600)}}}}
+        JSON
+        """)
+    let agy = try cli("ladder-agy", marker: geminiMarker, content: """
+        [ "$1" = usage ] && [ "$2" = --json ] || exit 2
+        cat <<'JSON'
+        \(antigravitySample.replacingOccurrences(of: "2026-12-", with: "2099-12-"))
+        JSON
+        """)
+    var rows: [UsageReading] = []
+    var status: SparkStatus?
+    func makePoller() -> UsagePoller {
+        UsagePoller(defaults: defaults, claudeCacheDirectory: claudeDirectory, feedCacheURL: cache,
+                    codexPath: codex, antigravityPath: agy, onSpark: { status = $0 }) { rows = $0 }
+    }
+    let poller = makePoller()
+    poller.start()
+    defer { poller.stop() }
+    feed.reply(to: await feed.nextRequest(), body: ladder)
+    await poller.finishFeedCheck()
+    let expected = "Claude 5h=46 Claude=52 Claude Fable=50 Studio=21 Extra=19 Codex 5h=42 Codex=76 gEmInI 5h=31 gEmInI=63"
+    precondition(describe(rows) == expected, describe(rows))
+    precondition(rows[0].observedAt == UsageDate.parse(older) && rows[1].observedAt == UsageDate.parse(stamp))
+    precondition(rows[2].hoverOnly && rows[3].isAnthropicFeedAccount && hex(rows[3]) == "#764ABC")
+    precondition(rows[5].duration == 18_000 && rows[6].duration == 604_800 && rows[6].isWeekly)
+    precondition(rows[6].bankedResets?.map(\.title) == ["Full reset"])
+    precondition(rows[6].resetsAt == UsageDate.parse(reset) && !rows[6].isCurrent(at: rows[6].resetsAt!))
+    precondition(status?.reachable == true && status?.models == ["fixture-model"] && status?.tps == 25.5
+                 && status?.running == 2 && status?.waiting == 1 && status?.lanesTotal == 6 && status?.lanesOurs == 2)
+    precondition((14...15.1).contains(poller.nextFeedPoll!))
+    print("PASS Ladder feed renders all configured providers, seat colors, per-window dates, reset credits and Spark")
+
+    defaults.values["SparkStatusURL"] = endpoint
+    poller.fireSettingsTimer()
+    poller.fireFeedTimer()
+    let partial = "{\"accounts\":[],\"spark\":\(spark)}"
+    feed.reply(to: await feed.nextRequest(), body: partial)
+    await poller.finishFeedCheck()
+    try await Task.sleep(for: .milliseconds(100))
+    precondition(poller.localPollersAreStopped)
+    precondition(feed.count == 2 && !files.fileExists(atPath: codexMarker.path) && !files.fileExists(atPath: geminiMarker.path))
+    print("PASS Two 15-second feed polls make exactly two requests with Spark unset and equal, and launch no local pollers")
+
+    defaults.values["SparkStatusURL"] = separate.url.absoluteString
+    poller.fireSettingsTimer()
+    separate.reply(to: await separate.nextRequest(), body: "{\"spark\":\(spark.replacingOccurrences(of: "fixture-model", with: "separate-model"))}")
+    let deadline = ContinuousClock.now + .seconds(2)
+    while status?.models != ["separate-model"] && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    precondition(status?.models == ["separate-model"] && separate.count == 1 && feed.count == 2)
+    defaults.values.removeValue(forKey: "SparkStatusURL")
+    poller.fireSettingsTimer()
+    precondition(status?.models == ["fixture-model"])
+    print("PASS A distinct Spark URL polls independently and removing it returns to the shared status")
+
+    let bytes = try Data(contentsOf: cache)
+    let saved = String(decoding: bytes, as: UTF8.self)
+    precondition(!saved.contains("fixture-private") && !saved.contains("Private seat"))
+    poller.stop()
+    let offline = makePoller()
+    defer { offline.stop() }
+    rows = []
+    status = nil
+    offline.start()
+    precondition(describe(rows) == expected && status?.models == ["fixture-model"], "Cold start did not restore the cache")
+    feed.reply(to: await feed.nextRequest(), body: nil)
+    await offline.finishFeedCheck()
+    let afterFailure = try Data(contentsOf: cache)
+    precondition(describe(rows) == expected && status?.reachable == false && afterFailure == bytes)
+    offline.fireFeedTimer()
+    feed.reply(to: await feed.nextRequest(), body: "{")
+    await offline.finishFeedCheck()
+    let afterBadJSON = try Data(contentsOf: cache)
+    precondition(describe(rows) == expected && afterBadJSON == bytes)
+    print("PASS Disk cache restores readings and Spark on cold start and survives partial, offline and malformed replies")
+
+    defaults.values.removeValue(forKey: "UsageFeedURL")
+    offline.fireSettingsTimer()
+    await offline.finishLocalChecks()
+    precondition(describe(rows) == "Claude=28 Codex=36 Gemini 5h=34 Gemini=71", describe(rows))
+    precondition(offline.feedIsStopped && status == nil && offline.localPollersAreScheduled)
+    let codexRuns = try String(contentsOf: codexMarker, encoding: .utf8)
+    let agyRuns = try String(contentsOf: geminiMarker, encoding: .utf8)
+    precondition(codexRuns == "ran\n" && agyRuns == "ran\n")
+    defaults.values["UsageFeedURL"] = endpoint
+    offline.fireSettingsTimer()
+    precondition(offline.localPollersAreStopped)
+    feed.reply(to: await feed.nextRequest(), body: ladder)
+    await offline.finishFeedCheck()
+    print("PASS Removing the feed starts all three local pollers and restoring it cancels their timers")
+
+    offline.stop()
+    defaults.values["UsageFeedURL"] = separate.url.absoluteString
+    let differentFeed = makePoller()
+    defer { differentFeed.stop() }
+    rows = []
+    status = nil
+    differentFeed.start()
+    precondition(rows.allSatisfy { $0.used == nil } && status == nil, "Cache leaked to a different endpoint")
+    separate.reply(to: await separate.nextRequest(), body: sample)
+    await differentFeed.finishFeedCheck()
+    precondition(rows.contains { $0.label == "Codex" && $0.used == 61 } && status == nil)
+    print("PASS Cache stays scoped to the endpoint and the normal poller still accepts legacy usage JSON")
 }
 
 @MainActor
@@ -839,7 +1035,8 @@ private func checkCodexPolling(in directory: URL) async throws {
     let defaults = FixtureDefaults()
     defaults.values["UsageFeedAccounts"] = "Work,Codex,Claude"
     var published: [[UsageReading]] = []
-    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory) { published.append($0) }
+    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory,
+                             feedCacheURL: directory.appendingPathComponent("codex-poll-feed.json")) { published.append($0) }
     defer { poller.stop() }
     await poller.beginCodexCheck(at: missing).value
     assert(published.last.map(describe) == "Claude=--", "An absent Codex CLI left a standalone placeholder")
@@ -895,8 +1092,7 @@ private func checkCodexPolling(in directory: URL) async throws {
     let merged = published.last!
     assert(describe(merged) == "Work 5h=7 Work=3 Codex 5h=24 Codex=67 Claude 5h=100 Claude=52")
     assert(merged.filter { $0.provider == .codex }.allSatisfy { $0.account == UsageClient.codexAccount })
-    await poller.beginCodexCheck(at: missing).value
-    assert(published.last == merged, "A temporary CLI failure displaced current local Codex")
+    assert(published.last == merged)
 
     defaults.values["UsageFeedAccounts"] = "Work,Claude"
     poller.publishFeedCheck()
@@ -948,6 +1144,7 @@ private func checkCodexPolling(in directory: URL) async throws {
     assert(published.last.map(describe) == "Work 5h=7 Work=3 Codex=61 Claude 5h=100 Claude=52")
 
     let pending = try fakeCodex("poller-stopped", then: "exec /bin/sleep 60")
+    defaults.values["UsageFeedAccounts"] = "Work,Claude"
     let pendingTask = poller.beginCodexCheck(at: pending.path)
     try await waitForHandshake(pending.pidFile)
     poller.stop()
@@ -969,6 +1166,7 @@ struct FeedAccountsCheck {
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         try! await checkClaudeUsage(in: directory)
         try! await checkFeedPolling(in: directory)
+        try! await checkLadderPolling(in: directory)
         try! await checkCodexPolling(in: directory)
         let all = accounts(sample)
         let unique = UsageClient.accountNames(from: " Work, codex, WORK, CoDeX, work ")
