@@ -21,4 +21,4 @@ done
 swiftc -module-cache-path "$temp_dir/modules" -parse-as-library \
     "$temp_dir/SparkCellCheck.swift" "${source_files[@]}" -o "$temp_dir/check"
 cp -R "$repo_root/Sources/Dockside/AccountIcons" "$temp_dir/"
-"$temp_dir/check" "${DOCKSIDE_SPARK_RENDER_DIR:-/tmp/ladder-glance/dockside-shots}"
+"$temp_dir/check" "${DOCKSIDE_SPARK_RENDER_DIR:-$temp_dir/renders}"

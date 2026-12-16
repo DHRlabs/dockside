@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 APP="build/Dockside.app"
 BIN="Dockside"
 BUNDLE_ID="com.dhrlabs.dockside"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.7.0}"
 
 echo "Compiling…"
 swift build -c release

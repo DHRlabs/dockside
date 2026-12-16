@@ -322,6 +322,7 @@ final class DockStripPanel: NSPanel {
     var onHostedButtonsChanged: ((Set<String>) -> Void)?
     var onStatsVisibilityChanged: ((Bool) -> Void)?
     private var showingStats = false
+    private var statsEnabled = true
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
@@ -359,6 +360,15 @@ final class DockStripPanel: NSPanel {
     }
 
     func setTemperatureUnit(_ unit: TemperatureUnit) { stripView.setTemperatureUnit(unit) }
+
+    func setSettings(_ settings: DocksideSettings) {
+        let enabled = settings.enabled(.systemStats)
+        if statsEnabled != enabled { stage = nil }
+        statsEnabled = enabled
+        stripView.setSettings(settings)
+        if let location { apply(location) }
+        if !enabled { setStatsVisible(false) }
+    }
 
     func place(at location: DockLocation) {
         if let previous = lastVisibleLocation,
@@ -424,10 +434,13 @@ final class DockStripPanel: NSPanel {
         let height = location.orientation == .bottom ? location.frame.height : location.frame.width
         let ordered = buttons.sorted { $0.registrationOrder < $1.registrationOrder }
         if location.orientation == .bottom {
-            return StripLayout.bottom(available: location.screenFrame.maxX - location.frame.maxX - BubblePanel.dockGap - 4,
-                                      height: height, previous: stage, buttons: ordered,
-                                      normal: stripView.statsWidth(for: height, compact: false),
-                                      compact: stripView.statsWidth(for: height, compact: true))
+            let available = location.screenFrame.maxX - location.frame.maxX - BubblePanel.dockGap - 4
+            let normal = stripView.statsWidth(for: height, compact: false)
+            if !statsEnabled || normal == 0 {
+                return StripLayout.buttonsOnly(available: available, height: height, buttons: ordered)
+            }
+            return StripLayout.bottom(available: available, height: height, previous: stage, buttons: ordered,
+                                      normal: normal, compact: stripView.statsWidth(for: height, compact: true))
         }
         return StripLayout.side(location: location, gap: BubblePanel.dockGap, buttons: ordered)
     }
@@ -488,6 +501,17 @@ struct StripLayout {
             occupied += width
             return true
         }
+    }
+
+    static func buttonsOnly(available: CGFloat, height: CGFloat, buttons: [DockButton]) -> Self {
+        var best = Self(stage: .hidden)
+        for desktop in [desktopWidth(for: height), 26, 22] {
+            let fitted = fittingButtons(buttons, available: available, ordinaryWidth: height, desktopWidth: desktop)
+            if fitted.count > best.buttons.count {
+                best = Self(stage: .normal, desktopWidth: desktop, buttons: fitted)
+            }
+        }
+        return best
     }
 
     static func side(location: DockLocation, gap: CGFloat, buttons: [DockButton]) -> Self {
@@ -602,6 +626,8 @@ private final class DockStripView: NSView {
 
     func statsWidth(for height: CGFloat, compact: Bool) -> CGFloat { statsView.width(for: height, compact: compact) }
 
+    func setSettings(_ settings: DocksideSettings) { statsView.setSettings(settings) }
+
     func updateStats(_ reading: SystemStatsReading) {
         statsView.update(reading)
         statsView.needsDisplay = true
@@ -702,6 +728,9 @@ enum DocksideContextMenu {
     static func popUp(with event: NSEvent, for view: NSView) {
         let menu = NSMenu()
         let delegate = NSApp.delegate as? AppDelegate
+        let settings = menu.addItem(withTitle: "Settings…", action: #selector(AppDelegate.openSettings(_:)), keyEquivalent: ",")
+        settings.target = delegate
+        menu.addItem(.separator())
         let login = menu.addItem(withTitle: "Open at Login", action: #selector(AppDelegate.toggleOpenAtLogin(_:)),
                                  keyEquivalent: "")
         login.target = delegate
@@ -709,13 +738,7 @@ enum DocksideContextMenu {
         let theme = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
         let themeMenu = NSMenu()
         for option in DocksideTheme.allCases {
-            let title = switch option {
-            case .material: "Material"
-            case .glass: "Glass"
-            case .pixel: "Pixel"
-            case .ticks: "Rounded Ticks"
-            }
-            let item = NSMenuItem(title: title,
+            let item = NSMenuItem(title: option.title,
                                   action: #selector(AppDelegate.selectTheme(_:)), keyEquivalent: "")
             item.target = delegate
             item.representedObject = option.rawValue

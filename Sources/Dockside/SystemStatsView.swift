@@ -5,6 +5,15 @@ final class SystemStatsView: NSView {
     enum Metric: Int, CaseIterable {
         case cpu, gpu, ram, temperature
 
+        var preference: DocksideSettings.Toggle {
+            switch self {
+            case .cpu: .cpu
+            case .gpu: .gpu
+            case .ram: .ram
+            case .temperature: .temperature
+            }
+        }
+
         var label: String {
             switch self {
             case .cpu: "CPU"
@@ -26,14 +35,15 @@ final class SystemStatsView: NSView {
     private var pinnedSince: [Metric: TimeInterval] = [:]
     private var swapStartedAt: TimeInterval?
     private var sustainedThrashCount = 0
-    private var cpuHistory: [(at: Date, value: Double)] = []
-    private var gpuHistory: [(at: Date, value: Double)] = []
-    private var swapHistory: [(at: Date, rate: Double?)] = []
-    private let hoverPanel = MeterHoverPanel()
-    private var hoveredMeter: Metric?
+    private var history = MinuteSamples<SystemStatsReading>()
+    private var metrics = Metric.allCases
+    private var showsComet = true
+    private var showsPeak = true
+    private let hoverPanel = StatsHoverPanel()
     private var hoverGeneration = 0
     private var hoverTimer: Timer?
-    private var topApp: String?
+    private var topAppsTimer: Timer?
+    private var topApps: [Metric: String] = [:]
     private var occlusionObserver: NSObjectProtocol?
     private var displayOptionsObserver: NSObjectProtocol?
 
@@ -56,7 +66,7 @@ final class SystemStatsView: NSView {
         setAccessibilityLabel("System stats")
         updateAccessibilityValue()
         addTrackingArea(NSTrackingArea(rect: .zero,
-                                       options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                                       options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
         displayOptionsObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
@@ -72,14 +82,39 @@ final class SystemStatsView: NSView {
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
     }
 
-    func width(for height: CGFloat, compact: Bool) -> CGFloat {
-        height * (compact ? 5.80 : 7.44)
+    func setSettings(_ settings: DocksideSettings) {
+        let enabled = settings.enabled(.systemStats)
+        let visible = enabled ? Metric.allCases.filter { settings.enabled($0.preference) } : []
+        let comet = settings.enabled(.comet)
+        let peak = settings.enabled(.peak)
+        guard metrics != visible || showsComet != comet || showsPeak != peak else { return }
+        if metrics != visible { dismissHover() }
+        if showsComet != comet || metrics != visible { pinnedSince.removeAll() }
+        metrics = visible
+        showsComet = comet
+        showsPeak = peak
+        if metrics.isEmpty {
+            reading = nil
+            clearHistory()
+        }
+        updateAccessibilityValue()
+        visibilityChanged()
     }
+
+    private func cellSpan(compact: Bool) -> CGFloat {
+        guard !metrics.isEmpty else { return 0 }
+        let cells = compact ? Self.compactCells : Self.normalCells
+        let inset: CGFloat = compact ? 10 : 12
+        let gutter: CGFloat = compact ? 10 : 18
+        return 2 * inset + CGFloat(metrics.count - 1) * gutter + metrics.reduce(0) { $0 + cells[$1.rawValue] }
+    }
+
+    func width(for height: CGFloat, compact: Bool) -> CGFloat { height / 50 * cellSpan(compact: compact) }
 
     func update(_ reading: SystemStatsReading) {
         self.reading = reading
         let now = ProcessInfo.processInfo.systemUptime
-        for metric in [Metric.cpu, .gpu] {
+        for metric in [Metric.cpu, .gpu] where showsComet && metrics.contains(metric) {
             if (value(metric) ?? 0) < Self.pinnedPercent {
                 pinnedSince[metric] = nil
             } else if pinnedSince[metric] == nil {
@@ -87,37 +122,26 @@ final class SystemStatsView: NSView {
             }
         }
         let at = reading.sampledAt
-        if let last = swapHistory.last, at < last.at { clearHistory() }
-        if let cpu = reading.cpuPercent { cpuHistory.append((at, cpu)) }
-        if let gpu = reading.gpuPercent { gpuHistory.append((at, gpu)) }
-        let cutoff = at.addingTimeInterval(-60)
-        cpuHistory.removeAll { $0.at < cutoff }
-        gpuHistory.removeAll { $0.at < cutoff }
-        if let last = swapHistory.last, at.timeIntervalSince(last.at) > 30 { sustainedThrashCount = 0 }
+        if let last = history.last, at < last.at { clearHistory() }
+        if let last = history.last, at.timeIntervalSince(last.at) > 30 { sustainedThrashCount = 0 }
         if !memory.isThrashingSample {
             sustainedThrashCount = 0
-        } else if swapHistory.last?.at != at {
+        } else if history.last?.at != at {
             sustainedThrashCount = min(3, sustainedThrashCount + 1)
         }
-        swapHistory.append((at, reading.swapWriteBytesPerSec))
-        swapHistory.removeAll { $0.at < cutoff }
+        history.append(reading, at: at)
         updateAccessibilityValue()
         visibilityChanged()
         if hoverPanel.isVisible { refreshHover() }
     }
 
     func peakPercent(for metric: Metric) -> Double? {
-        switch metric {
-        case .cpu: cpuHistory.map(\.value).max()
-        case .gpu: gpuHistory.map(\.value).max()
-        case .ram, .temperature: nil
-        }
+        let now = reading?.sampledAt ?? Date()
+        return history.samples(at: now).compactMap { value(metric, in: $0.value) }.max()
     }
 
     private func clearHistory() {
-        cpuHistory.removeAll()
-        gpuHistory.removeAll()
-        swapHistory.removeAll()
+        history.removeAll()
         sustainedThrashCount = 0
     }
 
@@ -182,8 +206,9 @@ final class SystemStatsView: NSView {
         hoverGeneration += 1
         hoverTimer?.invalidate()
         hoverTimer = nil
-        hoveredMeter = nil
-        topApp = nil
+        topAppsTimer?.invalidate()
+        topAppsTimer = nil
+        topApps.removeAll()
         hoverPanel.orderOut(nil)
     }
 
@@ -210,7 +235,7 @@ final class SystemStatsView: NSView {
     private func updateAnimations(now: TimeInterval, allowsMotion: Bool) {
         let deadlines = allowsMotion ? pinnedSince.values.map { $0 + Self.engageAfter } : []
         scheduleEngagement(at: deadlines.filter { $0 > now }.min(), now: now)
-        if allowsMotion, stage.rawValue >= DockStage.compact.rawValue, memory.isWriting {
+        if allowsMotion, metrics.contains(.ram), stage.rawValue >= DockStage.compact.rawValue, memory.isWriting {
             if swapStartedAt == nil { swapStartedAt = now }
         } else {
             swapStartedAt = nil
@@ -265,10 +290,12 @@ final class SystemStatsView: NSView {
         for metric in pinnedSince.keys where cometPhase(metric, now: now) != nil {
             setNeedsDisplay(cell(metric))
         }
-        if swapStartedAt != nil { setNeedsDisplay(cell(.ram)) }
+        if swapStartedAt != nil, metrics.contains(.ram) { setNeedsDisplay(cell(.ram)) }
     }
 
-    private func value(_ metric: Metric) -> Double? {
+    private func value(_ metric: Metric) -> Double? { value(metric, in: reading) }
+
+    private func value(_ metric: Metric, in reading: SystemStatsReading?) -> Double? {
         switch metric {
         case .cpu: reading?.cpuPercent
         case .gpu: reading?.gpuPercent
@@ -315,37 +342,37 @@ final class SystemStatsView: NSView {
     }
 
     private func cell(_ metric: Metric) -> NSRect {
-        let index = metric.rawValue
+        guard let index = metrics.firstIndex(of: metric) else { return .zero }
         if stage.rawValue >= DockStage.compact.rawValue {
             let compact = stage == .compact
             let widths = compact ? Self.compactCells : Self.normalCells
             let pad: CGFloat = compact ? 10 : 12
             let gutter: CGFloat = compact ? 10 : 18
-            let scale = bounds.width / (compact ? 290 : 372)
-            let x = pad + CGFloat(index) * gutter + widths.prefix(index).reduce(0, +)
-            return NSRect(x: x * scale, y: 0, width: widths[index] * scale, height: bounds.height)
+            let scale = bounds.width / cellSpan(compact: compact)
+            let x = pad + CGFloat(index) * gutter + metrics.prefix(index).reduce(0) { $0 + widths[$1.rawValue] }
+            return NSRect(x: x * scale, y: 0, width: widths[metric.rawValue] * scale, height: bounds.height)
         }
-        let width = bounds.width / 4
+        let width = bounds.width / CGFloat(metrics.count)
         return NSRect(x: CGFloat(index) * width, y: 0, width: width, height: bounds.height)
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard bounds.width > 0, bounds.height > 0, !metrics.isEmpty else { return }
         let palette = docksidePalette
         if stage == .micro {
-            for metric in Metric.allCases {
-                let y = bounds.midY + (1.5 - CGFloat(metric.rawValue)) * min(7, bounds.height / 6)
+            for (index, metric) in metrics.enumerated() {
+                let y = bounds.midY + (CGFloat(metrics.count - 1) / 2 - CGFloat(index)) * min(7, bounds.height / 6)
                 drawRail(metric, in: NSRect(x: bounds.midX - 6, y: y - 1, width: 12, height: 2), palette: palette)
             }
         } else if stage.rawValue < DockStage.compact.rawValue {
             drawVerticalMeters(palette)
         } else {
             let s = min(1.25, max(0.9, bounds.height / 50))
-            for (left, right) in zip(Metric.allCases, Metric.allCases.dropFirst()) {
+            for (left, right) in zip(metrics, metrics.dropFirst()) {
                 let center = (cell(left).maxX + cell(right).minX) / 2
                 CockpitDraw.divider(at: center, height: bounds.height, scale: s, color: palette.border)
             }
-            for metric in Metric.allCases where needsToDraw(cell(metric)) {
+            for metric in metrics where needsToDraw(cell(metric)) {
                 drawCockpit(metric, scale: s, palette: palette)
             }
         }
@@ -377,7 +404,7 @@ final class SystemStatsView: NSView {
                            scale s: CGFloat, palette: DocksidePalette) {
         let color = accent(metric, palette: palette)
         let fraction = fraction(metric)
-        let peak = peakPercent(for: metric).flatMap { peak in
+        let peak = (showsPeak ? peakPercent(for: metric) : nil).flatMap { peak in
             value(metric).flatMap { peak >= $0 + 3 ? peak / 100 : nil }
         }
         if theme == .material {
@@ -643,7 +670,7 @@ final class SystemStatsView: NSView {
     }
 
     private func drawVerticalMeters(_ palette: DocksidePalette) {
-        for metric in Metric.allCases {
+        for metric in metrics {
             let cell = cell(metric)
             guard needsToDraw(cell) else { continue }
             let fullLabels = stage == .pinchedPlus
@@ -730,125 +757,111 @@ final class SystemStatsView: NSView {
         .monospacedDigitSystemFont(ofSize: size, weight: weight)
     }
 
-    override func mouseEntered(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil)) }
-    override func mouseMoved(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseEntered(with event: NSEvent) { beginHover() }
     override func mouseExited(with event: NSEvent) { dismissHover() }
 
-    private func hover(at point: CGPoint) {
-        guard bounds.contains(point), stage != .hidden else { dismissHover(); return }
-        let metric = stage == .micro ? Metric.ram : Metric.allCases.first { cell($0).contains(point) }
-        guard let metric, metric != hoveredMeter else { return }
-        dismissHover()
-        hoveredMeter = metric
+    func beginHover() {
+        guard hoverTimer == nil, !hoverPanel.isVisible, !metrics.isEmpty, stage != .hidden else { return }
         hoverTimer = Timer.scheduledTimer(withTimeInterval: stage.hoverDelay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.showHover(metric) }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.hoverTimer = nil
+                guard self.availableForEffects else { return }
+                self.refreshHover()
+                self.loadTopApps()
+                self.topAppsTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.loadTopApps() }
+                }
+            }
         }
     }
 
-    private func showHover(_ metric: Metric) {
-        guard availableForEffects, hoveredMeter == metric else { return }
-        refreshHover()
-        guard stage != .micro, metric == .cpu || metric == .ram else { return }
+    private func loadTopApps() {
         let generation = hoverGeneration
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let text: String
-            if metric == .cpu {
-                text = TopProcesses.topCPU().map { "\($0.name) (\(Int($0.percent.rounded()))%)" } ?? "Unavailable"
-            } else {
-                text = TopProcesses.topMemory().map { "\($0.name) (\(Self.bytes($0.bytes)))" } ?? "Unavailable"
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.hoverGeneration == generation, self.availableForEffects else { return }
-                self.topApp = text
-                self.refreshHover()
+        for metric in metrics where metric == .cpu || metric == .ram {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let text: String
+                if metric == .cpu {
+                    text = TopProcesses.topCPU().map { "\($0.name) (\(Int($0.percent.rounded()))%)" } ?? "Unavailable"
+                } else {
+                    text = TopProcesses.topMemory().map { "\($0.name) (\(Self.gigabytes($0.bytes)))" } ?? "Unavailable"
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.hoverGeneration == generation, self.availableForEffects else { return }
+                    self.topApps[metric] = text
+                    self.refreshHover()
+                }
             }
         }
     }
 
     private func refreshHover() {
-        guard let metric = hoveredMeter, let window, let location, availableForEffects else { return }
-        let center = stage == .micro ? bounds.midX : cell(metric).midX
-        let anchor = window.convertPoint(toScreen: convert(NSPoint(x: center, y: bounds.maxY), to: nil))
-        let title: String
-        let badge: (String, MemoryTankStage)?
-        let rows: [(String, String)]
-        let chart: MeterHoverPanel.Chart?
-        if stage == .micro {
-            title = "SYSTEM"
-            badge = nil
-            chart = nil
-            rows = Metric.allCases.map { metric in
-                (metric == .ram ? memory.stageLabel : metric.label, valueText(metric))
-            } + [("CPU 1m peak", peakText(.cpu)), ("GPU 1m peak", peakText(.gpu))]
-        } else {
+        guard let window, let location, availableForEffects else { return }
+        let anchor = window.convertPoint(toScreen: convert(NSPoint(x: bounds.midX, y: bounds.maxY), to: nil))
+        let now = reading?.sampledAt ?? Date()
+        let samples = history.samples(at: now)
+        let palette = docksidePalette
+        var tiles: [StatsOverlayView.Tile] = []
+        var leaders: [(String, String)] = []
+        for metric in metrics {
+            let graph: [MinuteSamples<Double?>.Sample] = samples.map {
+                MinuteSamples<Double?>.Sample(at: $0.at, value: value(metric, in: $0.value))
+            }
+            let peak = graph.compactMap(\.value).max()
+            let live = formatted(value(metric), for: metric)
+            let detail: String?
+            if metric == .ram {
+                if let swap = reading?.swapUsedBytes {
+                    let state = memory.isWriting ? "writing" : "idle"
+                    detail = "Swap \(Self.gigabytes(swap)) · \(state)"
+                } else {
+                    detail = "Swap unavailable"
+                }
+            } else {
+                detail = nil
+            }
+            let range = metric == .temperature ? Self.thermalFloor...SystemStatsTemperature.fullScale : 0...100
+            tiles.append(StatsOverlayView.Tile(title: metric == .temperature ? "Temperature" : metric.label,
+                                               live: live, peak: formatted(peak, for: metric), detail: detail,
+                                               samples: graph, range: range, color: accent(metric, palette: palette)))
             switch metric {
-            case .ram:
-                title = "MEMORY"
-                badge = memory.stage.map { ($0.label, $0) }
-                chart = .memory(memory, swapHistory)
-                rows = [
-                    ("App + Wired", Self.bytes(memory.appAndWired)),
-                    ("Compressed", Self.bytes(reading?.compressedBytes)),
-                    ("Free / Available", Self.bytes(memory.headroom)),
-                    ("Physical used / total", "\(Self.bytes(reading?.memoryUsedBytes)) / \(Self.bytes(reading?.physicalMemoryBytes))"),
-                    ("Swap on disk", Self.bytes(reading?.swapUsedBytes)),
-                    ("Swap write", Self.rate(reading?.swapWriteBytesPerSec)),
-                    ("Swap written since boot", Self.bytes(reading?.swapWrittenSinceBootBytes)),
-                    ("Swap read", Self.rate(reading?.swapReadBytesPerSec)),
-                    ("Decompression", Self.rate(reading?.decompressionBytesPerSec)),
-                    ("Kernel pressure", (reading?.memoryPressureLevel ?? .unknown).rawValue.capitalized),
-                    ("Top RAM app", topApp ?? "Loading…")
-                ]
-            case .temperature:
-                title = "TEMPERATURE"
-                badge = nil
-                chart = nil
-                let temp = reading?.temperatureCelsius
-                let c = ("Celsius", temp.map { String(format: "%.2f°C", $0) } ?? "Unavailable")
-                let f = ("Fahrenheit", temp.map { String(format: "%.2f°F", TemperatureUnit.fahrenheit.displayDegrees($0)) } ?? "Unavailable")
-                rows = (temperatureUnit == .fahrenheit ? [f, c] : [c, f])
-                    + [("CPU sensors", reading?.temperatureSensorCount.map(String.init) ?? "Unavailable")]
-            case .cpu, .gpu:
-                title = metric.label
-                badge = nil
-                chart = nil
-                let app = metric == .cpu ? topApp ?? "Loading…" : reading?.topGPUApp.map {
-                    "\($0.name) (\(Int($0.percent.rounded()))%)"
-                } ?? "Unavailable"
-                rows = [("Utilization", valueText(metric)), ("1m peak", peakText(metric)), ("Top app", app)]
+            case .cpu: leaders.append(("Top CPU", topApps[metric] ?? "Loading…"))
+            case .gpu:
+                let topGPU = reading?.topGPUApp.map { "\($0.name) (\(Int($0.percent.rounded()))%)" } ?? "Unavailable"
+                leaders.append(("Top GPU", topGPU))
+            case .ram: leaders.append(("Top RAM", topApps[metric] ?? "Loading…"))
+            case .temperature: break
             }
         }
-        hoverPanel.show(title: title, badge: badge, rows: rows, chart: chart,
-                        at: anchor, location: location)
+        hoverPanel.show(tiles: tiles, apps: leaders, now: now, at: anchor, location: location)
     }
 
-    private func peakText(_ metric: Metric) -> String {
-        peakPercent(for: metric).map { "\(Int($0.rounded()))%" } ?? "Unavailable"
+    nonisolated private static func gigabytes(_ bytes: UInt64) -> String {
+        String(format: "%.1f GB", Double(bytes) / 1_073_741_824)
     }
 
-    nonisolated private static func bytes(_ value: UInt64?) -> String {
-        guard let value else { return "—" }
-        return String(format: "%.1f GB", Double(value) / 1_073_741_824)
-    }
-
-    private static func rate(_ value: Double?) -> String {
-        guard let value, value.isFinite, value >= 0 else { return "—" }
-        let rate = value / 1_000_000
-        if rate > 0, rate < 0.001 { return "<0.001 MB/s" }
-        return String(format: rate < 1 ? "%.3f MB/s" : "%.1f MB/s", rate)
+    private func formatted(_ value: Double?, for metric: Metric) -> String {
+        if metric == .temperature { return temperatureUnit.formatted(value) }
+        return value.map { "\(Int($0.rounded()))%" } ?? "—"
     }
 
     private func updateAccessibilityValue() {
-        func utilization(_ metric: Metric) -> String {
-            value(metric).map { "\(Int($0.rounded())) percent" } ?? "unavailable"
+        let descriptions = metrics.map { metric in
+            switch metric {
+            case .cpu, .gpu:
+                let text = value(metric).map { "\(Int($0.rounded())) percent" } ?? "unavailable"
+                return "\(metric.label) \(text)"
+            case .ram:
+                let used = memory.percent.map { "\(Int($0.rounded())) percent physical memory" } ?? "unavailable"
+                return "RAM \(used), \(memory.stageLabel), SSD \(memory.ssdCaption)"
+            case .temperature:
+                let temp = value(metric).map {
+                    "\(Int(temperatureUnit.displayDegrees($0).rounded())) \(temperatureUnit.spokenUnit)"
+                } ?? "unavailable"
+                return "Average CPU temperature \(temp)"
+            }
         }
-        let temp = reading?.temperatureCelsius.map {
-            "\(Int(temperatureUnit.displayDegrees($0).rounded())) \(temperatureUnit.spokenUnit)"
-        } ?? "unavailable"
-        let m = memory
-        let used = m.percent.map { "\(Int($0.rounded())) percent physical memory" } ?? "unavailable"
-        let ram = m.stage == nil ? used : "\(used), \(m.stageLabel), SSD \(m.ssdCaption)"
-        setAccessibilityValue("CPU \(utilization(.cpu)), GPU \(utilization(.gpu)), RAM \(ram), average CPU temperature \(temp)")
+        setAccessibilityValue(descriptions.joined(separator: ", "))
     }
     private static let dotGlyphs: [Character: [UInt8]] = [
         "0": [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
@@ -863,148 +876,4 @@ final class SystemStatsView: NSView {
         "9": [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
         "-": [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000]
     ]
-}
-
-@MainActor
-private final class MeterHoverPanel: NSPanel {
-    enum Chart {
-        case memory(MemoryGauge, [(at: Date, rate: Double?)])
-    }
-
-    private let card = StatsHoverCard()
-    private let backdrop: GlassBackdropView
-
-    init() {
-        backdrop = GlassBackdropView(contentView: card, cornerRadius: 12)
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10),
-                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        contentView = backdrop
-        level = .statusBar
-        collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
-        ignoresMouseEvents = true
-        hidesOnDeactivate = false
-        isReleasedWhenClosed = false
-    }
-
-    func setTheme(_ theme: DocksideTheme) {
-        hasShadow = theme == .material
-        backdrop.setTheme(theme)
-    }
-    func refreshGlassAppearance() { backdrop.refreshAppearance() }
-
-    func show(title: String, badge: (String, MemoryTankStage)?, rows: [(String, String)], chart: Chart?,
-              at point: CGPoint, location: DockLocation) {
-        card.update(title: title, badge: badge, rows: rows, chart: chart)
-        let width: CGFloat = chart == nil ? (title == "SYSTEM" ? 164 : 240) : 280
-        let height = CGFloat(43 + rows.count * 19 + (chart == nil ? 0 : 75))
-        let frame = location.hoverFrame(size: CGSize(width: width, height: height),
-                                        x: point.x - width / 2, above: point.y)
-        if self.frame != frame { setFrame(frame, display: true) }
-        if !isVisible { orderFrontRegardless() }
-    }
-}
-
-@MainActor
-private final class StatsHoverCard: NSView {
-    private var title = ""
-    private var badge: (String, MemoryTankStage)?
-    private var rows: [(String, String)] = []
-    private var chart: MeterHoverPanel.Chart?
-
-    func update(title: String, badge: (String, MemoryTankStage)?, rows: [(String, String)],
-                chart: MeterHoverPanel.Chart?) {
-        self.title = title
-        self.badge = badge
-        self.rows = rows
-        self.chart = chart
-        setAccessibilityElement(true)
-        setAccessibilityLabel(title)
-        setAccessibilityValue(rows.map { "\($0.0) \($0.1)" }.joined(separator: ", "))
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let palette = docksidePalette
-        let width = bounds.width - 28
-        var y = bounds.maxY - 28
-        let headerFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        drawText(title, in: NSRect(x: 14, y: y, width: width, height: 15), font: headerFont, color: palette.primary)
-        if let (label, tier) = badge {
-            let color = palette.legible(palette.memory(tier))
-            let badgeWidth = ceil(textSize(label, font: headerFont).width) + 12
-            let box = NSRect(x: bounds.maxX - 14 - badgeWidth, y: y - 1, width: badgeWidth, height: 17)
-            color.withAlphaComponent(0.10).setFill()
-            NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
-            drawText(label, in: box.insetBy(dx: 3, dy: 1), font: headerFont, color: color, alignment: .center)
-        }
-        y -= 24
-        if case .memory(let memory, let history) = chart {
-            drawMemorySummary(memory, in: NSRect(x: 14, y: y + 6, width: width, height: 7), palette: palette)
-            drawLegend(memory, in: NSRect(x: 14, y: y - 10, width: width, height: 13), palette: palette)
-            y -= 25
-            drawText("SWAP-OUT · 60S", in: NSRect(x: 14, y: y - 1, width: width, height: 12),
-                     font: .monospacedDigitSystemFont(ofSize: 9, weight: .medium), color: palette.secondary)
-            let stroke = memory.isWriting ? palette.memory(memory.stage) : palette.secondary
-            drawSparkline(history, in: NSRect(x: 14, y: y - 26, width: width, height: 22), color: stroke, palette: palette)
-            y -= 46
-        }
-        let rowFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        for (label, value) in rows {
-            guard y >= 0 else { break }
-            palette.border.setFill()
-            NSRect(x: 14, y: y + 15, width: width, height: 0.5).fill()
-            let labelWidth = min(ceil(textSize(label, font: rowFont).width) + 2, width * 0.56)
-            drawText(label, in: NSRect(x: 14, y: y, width: labelWidth, height: 15),
-                     font: rowFont, color: palette.secondary)
-            drawText(value, in: NSRect(x: 19 + labelWidth, y: y, width: width - labelWidth - 5, height: 15),
-                     font: valueFont, color: palette.primary, alignment: .right)
-            y -= 19
-        }
-    }
-
-    private func drawMemorySummary(_ memory: MemoryGauge, in rect: NSRect, palette: DocksidePalette) {
-        let color = palette.memory(memory.stage)
-        CockpitDraw.fillBar(rect, fraction: memory.usedFraction, radius: 2, lit: color, ghost: palette.ghost(color))
-        let compressed = min(memory.usedFraction, memory.compressedFraction)
-        palette.ramCompressed.setFill()
-        NSRect(x: rect.minX + rect.width * (memory.usedFraction - compressed), y: rect.minY,
-               width: rect.width * compressed, height: rect.height).fill()
-    }
-
-    private func drawLegend(_ memory: MemoryGauge, in rect: NSRect, palette: DocksidePalette) {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
-        var x = rect.minX
-        for (text, color) in [("App + Wired", palette.memory(memory.stage)), ("Compressed", palette.ramCompressed),
-                              ("Free", palette.secondary)] {
-            let width = ceil(textSize(text, font: font).width)
-            drawText(text, in: NSRect(x: x, y: rect.minY, width: width + 1, height: rect.height),
-                     font: font, color: palette.legible(color))
-            x += width + 8
-        }
-    }
-
-    private func drawSparkline(_ history: [(at: Date, rate: Double?)], in rect: NSRect,
-                               color: NSColor, palette: DocksidePalette) {
-        palette.track.setFill()
-        NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: 0.5).fill()
-        guard let last = history.last, history.contains(where: { $0.rate != nil }) else { return }
-        let maxRate = max(1_000_000, history.compactMap(\.rate).max() ?? 0)
-        let stroke = NSBezierPath()
-        var previous: Date?
-        for sample in history {
-            guard let rate = sample.rate else { previous = nil; continue }
-            let x = rect.maxX - rect.width * last.at.timeIntervalSince(sample.at) / 60
-            let point = CGPoint(x: x, y: rect.minY + rect.height * rate / maxRate)
-            if let previous, sample.at.timeIntervalSince(previous) < 5 { stroke.line(to: point) }
-            else { stroke.move(to: point) }
-            previous = sample.at
-        }
-        color.setStroke()
-        stroke.lineWidth = 1.25
-        stroke.stroke()
-    }
 }

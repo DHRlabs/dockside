@@ -64,7 +64,7 @@ struct UsageReading: Equatable {
     let hoverOnly: Bool
     /// Names the account a reading belongs to, apart from its label, so a Fable reading finds its own weekly meter.
     let account: String?
-    /// True for the reading an account's weekly window made, the one meter a Fable sub-bar can sit under.
+    /// True when the source identifies this as the weekly window.
     let isWeekly: Bool
     /// The account's banked resets, when supplied by the source.
     let bankedResets: [BankedReset]?
@@ -197,6 +197,7 @@ final class UsagePoller {
     private var codexReadings: [UsageReading] = []
     private var antigravityReadings: [UsageReading] = []
     private var lastPublished: [UsageReading]?
+    private var settings: DocksideSettings { DocksideSettings(defaults: defaults) }
 
     private static let emptyClaude = [
         UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400, account: UsageClient.claudeAccount)
@@ -226,6 +227,17 @@ final class UsagePoller {
         synchronizePolling()
     }
 
+    func reloadSettings() {
+        guard settingsTimer != nil else { return }
+        if claudeCache.organizationID != UsageClient.claudeOrganizationID(in: defaults) {
+            Self.cancel(timer: &claudeTimer, task: &claudeTask)
+            claudeCache = ClaudeDesktopUsageCache(directory: claudeCache.directory,
+                                                  organizationID: UsageClient.claudeOrganizationID(in: defaults))
+            claudeReadings = Self.emptyClaude
+        }
+        synchronizePolling()
+    }
+
     func stop() {
         settingsTimer?.invalidate()
         settingsTimer = nil
@@ -235,6 +247,7 @@ final class UsagePoller {
         Self.cancel(timer: &antigravityTimer, task: &antigravityTask)
         sparkPoller.stop()
         lastSparkURL = nil
+        publishSpark(nil)
     }
 
     private static func cancel(timer: inout Timer?, task: inout Task<Void, Never>?) {
@@ -248,7 +261,7 @@ final class UsagePoller {
         synchronizeSources()
         let url = lastFeedURL
         let names = UsageClient.feedAccountNames(in: defaults)
-        let sparkURL = UsageClient.independentSparkURL(in: defaults)
+        let sparkURL = settings.enabled(.spark) ? UsageClient.independentSparkURL(in: defaults) : nil
         if lastSparkURL != sparkURL {
             sparkPoller.stop()
             let previous = lastSparkURL
@@ -263,17 +276,17 @@ final class UsagePoller {
         if sparkURL == nil { publishSpark(feedSpark) }
         if url != nil && feedTimer?.isValid != true { fetchFeed() }
 
-        if UsageClient.feedCoversClaude(url: url, names: names) {
+        if !settings.accountEnabled("claude") || UsageClient.feedCoversClaude(url: url, names: names) {
             Self.cancel(timer: &claudeTimer, task: &claudeTask)
         } else if claudeTimer?.isValid != true {
             fetchClaude()
         }
-        if UsageClient.feedCoversCodex(url: url, names: names) {
+        if !settings.accountEnabled("codex") || UsageClient.feedCoversCodex(url: url, names: names) {
             Self.cancel(timer: &codexTimer, task: &codexTask)
         } else if codexTimer?.isValid != true {
             fetchCodex()
         }
-        if UsageClient.feedCoversAntigravity(url: url, names: names) {
+        if !settings.accountEnabled("gemini") || UsageClient.feedCoversAntigravity(url: url, names: names) {
             Self.cancel(timer: &antigravityTimer, task: &antigravityTask)
         } else if antigravityTimer?.isValid != true {
             fetchAntigravity()
@@ -281,7 +294,7 @@ final class UsagePoller {
     }
 
     private func fetchClaude() {
-        guard claudeTask == nil, !UsageClient.feedCoversClaude(url: UsageClient.feedURL(in: defaults),
+        guard settings.accountEnabled("claude"), claudeTask == nil, !UsageClient.feedCoversClaude(url: UsageClient.feedURL(in: defaults),
                                                                names: UsageClient.feedAccountNames(in: defaults)) else { return }
         let organizationID = UsageClient.claudeOrganizationID(in: defaults)
         let organizationChanged = claudeCache.organizationID != organizationID
@@ -341,7 +354,7 @@ final class UsagePoller {
     }
 
     private func fetchCodex(at path: String? = nil) {
-        guard codexTask == nil, !UsageClient.feedCoversCodex(url: UsageClient.feedURL(in: defaults),
+        guard settings.accountEnabled("codex"), codexTask == nil, !UsageClient.feedCoversCodex(url: UsageClient.feedURL(in: defaults),
                                                              names: UsageClient.feedAccountNames(in: defaults)) else { return }
         codexTask = Task {
             let result = await UsageClient.fetchCodex(at: path ?? codexPath)
@@ -359,7 +372,7 @@ final class UsagePoller {
     }
 
     private func fetchAntigravity(at path: String? = nil) {
-        guard antigravityTask == nil, !UsageClient.feedCoversAntigravity(url: UsageClient.feedURL(in: defaults),
+        guard settings.accountEnabled("gemini"), antigravityTask == nil, !UsageClient.feedCoversAntigravity(url: UsageClient.feedURL(in: defaults),
                                                                          names: UsageClient.feedAccountNames(in: defaults)) else { return }
         antigravityTask = Task {
             let result = await UsageClient.fetchAntigravity(at: path ?? antigravityPath, defaults: defaults)
@@ -401,23 +414,25 @@ final class UsagePoller {
                                                   feedURL: feedURL,
                                                   feedAccountNames: UsageClient.feedAccountNames(in: defaults))
             + antigravityReadings
-        guard lastPublished != readings else { return }
-        lastPublished = readings
-        onReadings(readings)
+        let displayed = settings.displayedReadings(readings)
+        guard lastPublished != displayed else { return }
+        lastPublished = displayed
+        onReadings(displayed)
     }
 
     private func publishSpark(_ status: SparkStatus?) {
-        guard lastPublishedSpark != status else { return }
-        lastPublishedSpark = status
-        onSpark(status)
+        let displayed = settings.enabled(.spark) ? status : nil
+        guard lastPublishedSpark != displayed else { return }
+        lastPublishedSpark = displayed
+        onSpark(displayed)
     }
 }
 
 struct SparkStatus: Codable, Equatable {
     private(set) var reachable: Bool
     private(set) var models: [String]
-    let tps: Double?
-    let tpsAt: Date?
+    private(set) var tps: Double?
+    private(set) var tpsAt: Date?
     private(set) var running: Int
     private(set) var waiting: Int
     private var reportedLanesTotal: Int?
@@ -487,7 +502,7 @@ struct SparkStatus: Codable, Equatable {
         return previous?.offline(keeping: nil)
     }
 
-    private func isStale(at now: Date) -> Bool {
+    func isStale(at now: Date) -> Bool {
         checkedAt.map { now.timeIntervalSince($0) > Self.staleAfter } ?? false
     }
 
@@ -498,6 +513,10 @@ struct SparkStatus: Codable, Equatable {
         status.running = 0
         status.waiting = 0
         if status.models.isEmpty, let known { status.models = known.models }
+        if status.tps == nil {
+            status.tps = known?.tps
+            status.tpsAt = known?.tpsAt
+        }
         status.reportedLanesTotal = reportedLanesTotal ?? known?.reportedLanesTotal
         status.reportedLanesOurs = reportedLanesOurs ?? known?.reportedLanesOurs
         return status
@@ -568,7 +587,7 @@ final class SparkPoller {
     }
 }
 
-private enum UsageClient {
+enum UsageClient {
     enum ReadResult {
         case readings([UsageReading])
         case unavailable
@@ -660,6 +679,10 @@ private enum UsageClient {
                                       duration: 7 * 86400, observedAt: observedAt, isWeekly: true))
         if let fable = fableReading(from: response.limits, observedAt: observedAt) {
             readings.append(fable)
+        } else if let window = response.fable, let reset = UsageDate.parse(window.resetsAt) {
+            readings.append(UsageReading(label: "Claude Fable", provider: .claude, duration: 7 * 86400,
+                                         used: window.utilization, resetsAt: reset, observedAt: observedAt,
+                                         stateIsOK: true, hoverOnly: true, account: claudeAccount))
         }
         return readings
     }
@@ -675,7 +698,7 @@ private enum UsageClient {
                             stateIsOK: true, hoverOnly: true, account: claudeAccount)
     }
 
-    static func fetchFeed(from url: URL) async -> UsageFeed? {
+    fileprivate static func fetchFeed(from url: URL) async -> UsageFeed? {
         await fetchJSON(from: url, session: feedSession)
     }
 
@@ -881,11 +904,14 @@ private enum UsageClient {
                 }
                 if count > 0 {
                     received += count
+                    // The bytes held from the previous read have already been searched for line endings.
+                    var searchStart = pending.endIndex
                     pending.append(contentsOf: buffer.prefix(count))
-                    while let newline = pending.firstIndex(of: 0x0A) {
+                    while let newline = pending[searchStart...].firstIndex(of: 0x0A) {
                         let line = pending.prefix(upTo: newline)
                         if (try? decoder.decode(CodexReply.ID.self, from: line))?.id == 2 { return line }
                         pending.removeSubrange(pending.startIndex...newline)
+                        searchStart = pending.startIndex
                     }
                 } else if count == 0 {
                     return (try? decoder.decode(CodexReply.ID.self, from: pending))?.id == 2 ? pending : nil

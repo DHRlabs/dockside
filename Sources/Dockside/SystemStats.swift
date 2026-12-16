@@ -2,6 +2,51 @@ import Darwin
 import Foundation
 import IOKit
 
+/// Bounded, timestamped samples for charts that only show the last minute.
+struct MinuteSamples<Value> {
+    struct Sample {
+        let at: Date
+        let value: Value
+    }
+
+    private var storage: [Sample?]
+    private var next = 0
+    private var count = 0
+
+    init(capacity: Int = 32) {
+        storage = Array(repeating: nil, count: capacity)
+    }
+
+    var last: Sample? { count == 0 ? nil : storage[(next + storage.count - 1) % storage.count] }
+
+    mutating func append(_ value: Value, at date: Date, replacingLast: Bool = true) {
+        if let last, date <= last.at {
+            if date == last.at, replacingLast {
+                storage[(next + storage.count - 1) % storage.count] = Sample(at: date, value: value)
+            }
+            return
+        }
+        storage[next] = Sample(at: date, value: value)
+        next = (next + 1) % storage.count
+        count = min(count + 1, storage.count)
+    }
+
+    func samples(at now: Date) -> [Sample] {
+        let start = (next + storage.count - count) % storage.count
+        return (0..<count).compactMap { offset in
+            guard let sample = storage[(start + offset) % storage.count],
+                  (0...60).contains(now.timeIntervalSince(sample.at)) else { return nil }
+            return sample
+        }
+    }
+
+    mutating func removeAll() {
+        storage = Array(repeating: nil, count: storage.count)
+        next = 0
+        count = 0
+    }
+}
+
 public struct SystemStatsReading: Sendable {
     public var cpuPercent: Double?
     public var gpuPercent: Double?
@@ -248,7 +293,7 @@ public final class SystemStatsPoller {
         source.setEventHandler(handler: sample)
         timer = source
         queue.async(execute: sample)
-        source.schedule(deadline: .now() + .milliseconds(500), repeating: .seconds(2), leeway: .milliseconds(100))
+        source.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2), leeway: .milliseconds(100))
         source.resume()
     }
 

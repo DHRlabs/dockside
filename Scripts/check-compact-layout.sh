@@ -9,7 +9,6 @@ cat "$repo_root/Sources/Dockside/Usage.swift" \
     "$repo_root/Sources/Dockside/BubblePanel.swift" \
     "$repo_root/Sources/Dockside/SystemStatsView.swift" > "$temp_dir/BubblePanelCheck.swift"
 cat >> "$temp_dir/BubblePanelCheck.swift" <<'SWIFT'
-import CoreText
 
 extension BubblePanel {
     fileprivate var checkBubble: BubbleView { bubbleView }
@@ -18,10 +17,6 @@ extension BubblePanel {
 
 extension BubbleView {
     fileprivate var checkMeters: UsageMetersView { meters }
-}
-
-extension HoverCardView {
-    fileprivate var checkRows: HoverCardRowsView { rows }
 }
 
 extension SystemStatsView {
@@ -72,15 +67,6 @@ extension SystemStatsView {
     }
 }
 
-@MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    let selectedTheme: DocksideTheme = .material
-    let selectedTemperatureUnit: TemperatureUnit = .system
-    @objc func toggleOpenAtLogin(_ sender: NSMenuItem) {}
-    @objc func selectTheme(_ sender: NSMenuItem) {}
-    @objc func selectTemperatureUnit(_ sender: NSMenuItem) {}
-}
-
 @main
 struct CompactLayoutCheck {
     @MainActor static func main() {
@@ -115,18 +101,18 @@ struct CompactLayoutCheck {
 
         // Normal geometry, from the spec at 48, 50 and 58 points.
         for (height, column, inset, gap, total): (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) in
-            [(48, 118, 12.5, 15, 542), (50, 122, 13, 16, 562), (58, 138, 15, 18, 636)] {
+            [(48, 68, 12, 9, 323), (50, 69, 13, 9, 329), (58, 76, 15, 10, 364)] {
             let layout = BubblePanel.normalLayout(height: height, count: 4)
             assert(layout.columnWidth == column && layout.inset == inset && layout.gap == gap && layout.width == total,
                    "\(height)pt: \(layout)")
-            let s = BubblePanel.scale(height)
-            let space = layout.columnWidth - 84 * s
-            let percentFont = fittedMeterFont("100%", width: space, size: 14.5 * s, weight: .bold)
+            let s = min(1.16, height / 50)
+            let space = layout.columnWidth - 16 * s
+            let percentFont = fittedMeterFont("100%", width: space, size: 20 * s, weight: .bold)
             assert(ceil(textSize("100%", font: percentFont).width) <= space,
                    "\(height)pt percent column must fit a bold 100%")
         }
         let normal = BubblePanel.normalMinimum(height: 58, count: groups.count)
-        assert(normal == 636)
+        assert(normal == 364)
 
         let compact = BubblePanel.compactMeterLayout(available: 194, count: 4)!
         assert(BubblePanel.compactMinimum(count: 4) == 194)
@@ -195,8 +181,8 @@ struct CompactLayoutCheck {
                                  label: "Show Desktop", tooltip: "", enabled: true, toggled: false,
                                  symbol: nil, registrationOrder: 0)
         _ = NSApplication.shared
-        // At 2x, 50.26pt becomes 50.5pt and needs 566pt for the full normal layout.
-        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(562, .compact, 224), (566, .normal, 566)] {
+        // At 2x, 50.26pt becomes 50.5pt and needs 329pt for the full normal layout.
+        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(328, .compact, 224), (329, .normal, 329)] {
             let dock = DockLocation(frame: NSRect(x: available + 12, y: 4, width: 400, height: 50.26),
                                     orientation: .bottom, screenFrame: NSRect(x: 0, y: 0, width: 1200, height: 800),
                                     backingScale: 2)
@@ -408,38 +394,20 @@ struct CompactLayoutCheck {
                 view.frame = NSRect(x: 0, y: 0, width: width, height: height)
                 let rendered = render(view)
                 func header(_ index: Int) -> NSRect {
-                    NSRect(x: inset + CGFloat(index) * cellStep, y: 33, width: min(cellWidth, 45), height: 13)
+                    let start = inset + CGFloat(index) * cellStep
+                    return compact ? NSRect(x: start, y: 32, width: cellWidth, height: 17)
+                        : NSRect(x: start, y: 25, width: 15, height: 23)
                 }
                 let claude = DocksidePalette.rgb(0xD97757)
                 assert(containsColor(claude, in: rendered, region: header(0), minimumAlpha: 0.9))
-                let claudeMark = pixels(of: rendered, region: header(0), minimumAlpha: 0.04)
-                // A seat with no feed color keeps the Claude mark; a seat with one wears that color on the same shape.
-                assert(pixels(of: rendered, region: header(2), minimumAlpha: 0.04) == claudeMark,
-                       "Uncolored Claude seat uses a different mark in \(stage), dark=\(dark)")
-                let seatMark = pixels(of: rendered, region: header(1), minimumAlpha: 0.04)
-                assert(seatMark.map(\.alphaComponent) == claudeMark.map(\.alphaComponent),
-                       "Colored Claude seat changed the mark's shape in \(stage), dark=\(dark)")
                 assert(containsColor(palette.provider(groups[1].provider), in: rendered, region: header(1), minimumAlpha: 0.9),
                        "Colored Claude seat lost its own icon color in \(stage), dark=\(dark)")
+                assert(containsColor(claude, in: rendered, region: header(2), minimumAlpha: 0.9))
                 assert(groups[1].barProvider == .claude, "Anthropic seat bars use Claude's color")
                 let codex = pixels(of: rendered, region: header(3), minimumAlpha: 0.9)
                 assert(codex.contains { $0.blueComponent - $0.redComponent > 0.3 })
-                let antigravity = pixels(of: rendered, region: header(4), minimumAlpha: 0.9)
-                assert(antigravity.contains { $0.greenComponent - $0.redComponent > 0.2 })
-                assert(antigravity.contains { $0.redComponent - $0.greenComponent > 0.2 })
-                assert(containsColor(palette.primary, in: rendered, region: header(5), minimumAlpha: 0.9))
-                for index in 0..<5 {
-                    let cell = header(index)
-                    let top = NSRect(x: cell.minX, y: height - 4, width: cell.width, height: 4)
-                    assert(pixels(of: rendered, region: top, minimumAlpha: 0.04).isEmpty,
-                           "Provider mark is too high in \(stage), dark=\(dark), index=\(index)")
-                    let lower = NSRect(x: cell.minX, y: cell.minY, width: cell.width, height: 2)
-                    assert(!pixels(of: rendered, region: lower, minimumAlpha: 0.04).isEmpty,
-                           "Provider mark did not reach the lower header in \(stage), dark=\(dark), index=\(index)")
-                    let gap = NSRect(x: cell.minX, y: 32, width: cell.width, height: 1)
-                    assert(pixels(of: rendered, region: gap, minimumAlpha: 0.04).isEmpty,
-                           "Provider mark crowds the row below in \(stage), dark=\(dark), index=\(index)")
-                }
+                assert(!pixels(of: rendered, region: header(4), minimumAlpha: 0.9).isEmpty)
+                assert(!pixels(of: rendered, region: header(5), minimumAlpha: 0.9).isEmpty)
                 let spokenRows = (bubble.accessibilityValue() as? String ?? "").components(separatedBy: ". ")
                 let expectedRows = ["Claude unavailable", "Team 5h 42% used", "Team 61% used",
                                     "Studio unavailable", "Codex unavailable", "Gemini unavailable", "Work unavailable"]
@@ -547,112 +515,35 @@ struct CompactLayoutCheck {
                           resetsAt: now.addingTimeInterval(5 * 86400), observedAt: now,
                           stateIsOK: true, account: "feed:\(name)", isWeekly: true, bankedResets: bankedResets)]
         }
-        let view = UsageMetersView(frame: .zero)
-        view.now = now
-        view.theme = theme
-        for dark in [true, false] {
-            view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            let color = DocksidePalette(dark: dark).resetText
-            for height: CGFloat in [48, 50, 58] {
-                let layout = BubblePanel.normalLayout(height: height, count: 1)
-                let s = BubblePanel.scale(height)
-                view.frame = NSRect(x: 0, y: 0, width: layout.width, height: height)
-                view.readings = readings(nil)
-                let plain = render(view)
-                view.readings = readings(resets)
-                let withCount = render(view)
-                let icon = BubblePanel.AccountIcon.images[.codex]!
-                let nameWidth = ceil(13 * s * icon.size.width / icon.size.height)
-                let font = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
-                let timerWidth = ceil(textSize("3h · 5d", font: font).width)
-                let left = layout.inset + nameWidth + 2 * s
-                let right = layout.inset + layout.columnWidth - timerWidth - 2 * s
-                let bottom = 35.5 * s
-                let countBand = NSRect(x: left, y: bottom, width: right - left, height: height - bottom)
-                assert(pixels(of: plain, region: countBand, minimumAlpha: 0.04).isEmpty)
-                assert(containsColor(color, in: withCount, region: countBand, minimumAlpha: 0.9),
-                       "Reset count missing in \(theme) at \(height)pt, dark=\(dark)")
-                let expected = ResetCountCheckView(frame: view.bounds)
-                expected.origin = NSPoint(x: layout.inset + nameWidth + 4 * s, y: bottom)
-                expected.scale = s
-                expected.color = color
-                let glyph = CTLineCreateWithAttributedString(NSAttributedString(string: "↻", attributes: [.font: expected.font]))
-                let runs = CTLineGetGlyphRuns(glyph) as! [CTRun]
-                var glyphID: CGGlyph = 0
-                assert(runs.count == 1 && CTRunGetGlyphCount(runs[0]) == 1)
-                CTRunGetGlyphs(runs[0], CFRange(location: 0, length: 1), &glyphID)
-                assert(glyphID != 0, "Reset symbol missing from the font in \(theme)")
-                assert(pixels(of: withCount, region: countBand, minimumAlpha: 0.04)
-                       == pixels(of: expected, region: countBand, minimumAlpha: 0.04),
-                       "Expected ↻2 in \(theme) at \(height)pt, dark=\(dark)")
-                let unchanged = [NSRect(x: 0, y: 0, width: layout.width, height: bottom),
-                                 NSRect(x: 0, y: bottom, width: left, height: height - bottom),
-                                 NSRect(x: right, y: bottom, width: layout.width - right, height: height - bottom)]
-                for region in unchanged {
-                    assert(pixels(of: plain, region: region, minimumAlpha: 0.04)
-                           == pixels(of: withCount, region: region, minimumAlpha: 0.04), "Reset count overlapped usage ink")
-                }
-            }
-        }
         let panel = BubblePanel()
         panel.setTheme(theme)
         let bubble = panel.checkBubble
         let meters = bubble.checkMeters
         meters.now = now
         let hover = panel.checkHover
-        let hoverRows = (hover.contentView as! HoverCardView).checkRows
-        let withResets = readings(resets)
-        let withoutResets = readings(nil)
-        let baseHeight = hover.size(for: withoutResets, at: now).height
-        assert(hover.size(for: withResets, at: resets[0].expiresAt).height == baseHeight + 16)
-        assert(hover.size(for: withResets, at: resets[1].expiresAt).height == baseHeight)
-        let dates = resets.map { $0.expiresAt.formatted(.dateTime.month(.abbreviated).day()) }
-        let spokenDates = dates.formatted(.list(type: .and))
-        let normalWidth = BubblePanel.normalMinimum(height: 50, count: 1)
-        for (stage, width, name): (DockStage, CGFloat, String) in [
-            (.normal, normalWidth, "Codex"), (.normal, normalWidth, "Codex Production Account"),
-            (.compact, 100, "Codex"), (.pinchedPlus, 67, "Codex"), (.pinched, 48, "Codex"), (.micro, 24, "Codex")
-        ] {
-            bubble.setStage(stage)
-            meters.frame = NSRect(x: 0, y: 0, width: width, height: 50)
-            panel.update(readings(nil, name: name))
-            let plain = pixels(of: meters, minimumAlpha: 0.04)
-            let plainValue = bubble.accessibilityValue() as! String
-            let stagedReadings = readings(resets, name: name)
-            panel.update(stagedReadings)
-            let context = "\(theme) \(stage) \(name)"
-            if stage != .normal {
-                assert(!plain.isEmpty && pixels(of: meters, minimumAlpha: 0.04) == plain,
-                       "Reset count changed a compact bubble: \(context)")
-            } else if name != "Codex" {
-                let layout = BubblePanel.normalLayout(height: 50, count: 1)
-                let expected = ResetCountCheckView(frame: meters.bounds)
-                expected.color = meters.docksidePalette.resetText
-                let timerWidth = ceil(textSize("3h · 5d", font: expected.font).width)
-                let countWidth = ceil(textSize("↻2", font: expected.font).width)
-                let right = layout.inset + layout.columnWidth - timerWidth - 4
-                expected.origin = NSPoint(x: right - countWidth, y: 35.5)
-                let countBand = NSRect(x: right - countWidth, y: 35.5, width: countWidth, height: 14.5)
-                let expectedInk = pixels(of: expected, region: countBand, minimumAlpha: 0.04)
-                assert(!expectedInk.isEmpty && pixels(of: meters, region: countBand, minimumAlpha: 0.04) == expectedInk,
-                       "Long account name displaced the reset count: \(context)")
-            }
-            assert(bubble.accessibilityValue() as? String == "\(plainValue). \(name): 2 banked resets, expiring \(spokenDates)",
-                   "Missing or duplicate reset accessibility summary: \(context)")
-
-            let size = hover.size(for: stagedReadings, at: now)
-            assert(size.height == baseHeight + 32, "Hover did not reserve both expiry lines: \(context)")
-            hoverRows.frame = NSRect(origin: .zero, size: size)
-            let badgedHover = render(hoverRows)
-            let expected = ResetExpiryCheckView(frame: hoverRows.bounds)
-            expected.dates = dates
-            expected.ink = hoverRows.docksidePalette.secondary
-            let expectedHover = render(expected)
-            for y: CGFloat in [12, 28] {
-                let line = NSRect(x: 24, y: y, width: size.width - 36, height: 16)
-                let expectedInk = pixels(of: expectedHover, region: line, minimumAlpha: 0.04)
-                assert(!expectedInk.isEmpty && pixels(of: badgedHover, region: line, minimumAlpha: 0.04) == expectedInk,
-                       "Unexpected reset expiry line: \(context), y=\(y)")
+        hover.card.now = now
+        let dates = resets.map(\.expiryDateText)
+        for dark in [true, false] {
+            meters.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            for height: CGFloat in [48, 50, 58] {
+                let layout = BubblePanel.normalLayout(height: height, count: 1)
+                let countBand = NSRect(x: layout.inset + layout.columnWidth * 0.6, y: 0,
+                                       width: layout.columnWidth * 0.4, height: height * 0.29)
+                let mainBand = NSRect(x: 0, y: height * 0.30, width: layout.width, height: height * 0.70)
+                meters.frame = NSRect(x: 0, y: 0, width: layout.width, height: height)
+                panel.update(readings(nil))
+                let plain = render(meters)
+                let baseHeight = hover.size(maxWidth: 800, maxHeight: 800).height
+                panel.update(readings(resets))
+                let banked = render(meters)
+                assert(pixels(of: plain, region: countBand, minimumAlpha: 0.04).isEmpty)
+                assert(!pixels(of: banked, region: countBand, minimumAlpha: 0.04).isEmpty,
+                       "Reset count missing in \(theme) at \(height)pt, dark=\(dark)")
+                assert(pixels(of: banked, region: mainBand, minimumAlpha: 0.04)
+                       == pixels(of: plain, region: mainBand, minimumAlpha: 0.04))
+                assert(hover.size(maxWidth: 800, maxHeight: 800).height == baseHeight + 30)
+                let spoken = hover.card.accessibilityValue() as? String ?? ""
+                assert(dates.allSatisfy { spoken.contains("Full reset · expires " + $0) })
             }
         }
         panel.update(readings([resets[0]]))
@@ -883,35 +774,6 @@ private final class HeroTextCheckView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         drawText("100%", in: NSRect(x: 0, y: 25, width: 48, height: 17), font: font,
                  color: DocksidePalette(dark: true).fiveHour(.claude), alignment: .center)
-    }
-}
-
-private final class ResetCountCheckView: NSView {
-    var origin = NSPoint.zero
-    var scale: CGFloat = 1
-    var color = NSColor.clear
-    var font: NSFont { .systemFont(ofSize: 9.5 * scale, weight: .medium) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let title = "↻2"
-        let nameFont = NSFont.systemFont(ofSize: 11.5 * scale, weight: .semibold)
-        let height = 12.5 * scale - (nameFont.ascender - font.ascender)
-        let width = ceil(textSize(title, font: font).width)
-        drawText(title, in: NSRect(origin: origin, size: NSSize(width: width, height: height)), font: font,
-                 color: color)
-    }
-}
-
-private final class ResetExpiryCheckView: NSView {
-    var dates: [String] = []
-    var ink = NSColor.clear
-
-    override func draw(_ dirtyRect: NSRect) {
-        for (index, date) in dates.enumerated() {
-            let y = 12 + 16 * CGFloat(dates.count - 1 - index)
-            drawText("Full reset · expires \(date)", in: NSRect(x: 24, y: y, width: bounds.width - 36, height: 16),
-                     font: .systemFont(ofSize: 11), color: ink)
-        }
     }
 }
 

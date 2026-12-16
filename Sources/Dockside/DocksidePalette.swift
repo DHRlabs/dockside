@@ -3,6 +3,15 @@ import AppKit
 enum DocksideTheme: String, CaseIterable {
     case material, glass, pixel, ticks
 
+    var title: String {
+        switch self {
+        case .ticks: "Rounded Ticks"
+        case .glass: "Glass"
+        case .material: "Material"
+        case .pixel: "Pixel"
+        }
+    }
+
     var usesGlass: Bool { self != .material }
 }
 
@@ -46,7 +55,11 @@ struct DocksidePalette {
         case .deepseek: return pair(0x6F8AFF, 0x3E55D6)
         case .openrouter: return pair(0x9AA7C7, 0x56648A)
         case .feed(let hex):
-            guard let base = feedColor(hex) else { return primary }
+            guard var base = feedColor(hex) else { return primary }
+            if let (hue, saturation, brightness) = base.hsb, saturation > 0.34, hue < 0.045 || hue > 0.94 {
+                base = NSColor(srgbRed: max(0.60, brightness), green: max(0.36, brightness * 0.51),
+                               blue: max(0.20, brightness * 0.31), alpha: 1)
+            }
             return dark ? base : deepened(base, contrast: 3)
         }
     }
