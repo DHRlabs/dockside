@@ -156,7 +156,8 @@ final class SystemStatsView: NSView {
     func setStage(_ stage: DockStage, location: DockLocation?) {
         self.location = location
         guard self.stage != stage else {
-            if hoverPanel.isVisible { refreshHover() }
+            if location == nil { dismissHover() }
+            else if hoverPanel.isVisible { refreshHover() }
             return
         }
         self.stage = stage
@@ -766,8 +767,11 @@ final class SystemStatsView: NSView {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.hoverTimer = nil
+                self.topAppsTimer?.invalidate()
+                self.topAppsTimer = nil
                 guard self.availableForEffects else { return }
                 self.refreshHover()
+                guard self.hoverPanel.isVisible else { return }
                 self.loadTopApps()
                 self.topAppsTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: true) { [weak self] _ in
                     MainActor.assumeIsolated { self?.loadTopApps() }

@@ -2,7 +2,7 @@ import AppKit
 
 func drawOverlayTile(_ rect: NSRect, palette: DocksidePalette) {
     let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
-    palette.buttonHighlight.withAlphaComponent(palette.dark ? 0.06 : 0.035).setFill()
+    palette.tile.setFill()
     path.fill()
     palette.border.setStroke()
     path.lineWidth = 0.75

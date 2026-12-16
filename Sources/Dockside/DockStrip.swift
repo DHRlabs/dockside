@@ -323,6 +323,7 @@ final class DockStripPanel: NSPanel {
     var onStatsVisibilityChanged: ((Bool) -> Void)?
     private var showingStats = false
     private var statsEnabled = true
+    private var alignment = DockAlignment.beside
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
@@ -365,6 +366,7 @@ final class DockStripPanel: NSPanel {
         let enabled = settings.enabled(.systemStats)
         if statsEnabled != enabled { stage = nil }
         statsEnabled = enabled
+        alignment = settings.alignment
         stripView.setSettings(settings)
         if let location { apply(location) }
         if !enabled { setStatsVisible(false) }
@@ -462,7 +464,9 @@ final class DockStripPanel: NSPanel {
             x = min(max(screen.minX, aligned), screen.maxX - width)
             y = dock.minY - BubblePanel.dockGap - height
         } else {
-            x = dock.maxX + BubblePanel.dockGap
+            let start = dock.maxX + BubblePanel.dockGap
+            let free = max(0, screen.maxX - 4 - start - width)
+            x = start + (alignment == .centered ? free / 2 : 0)
             y = location.plateY
         }
         let plate = location.snapped(CGRect(x: x, y: y, width: width, height: height))

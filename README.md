@@ -77,6 +77,7 @@ To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Do
 - Hover the System Stats strip for the past minute of CPU, GPU, RAM, and temperature, plus swap and the top apps for CPU, GPU, and memory.
 - Right-click either strip and choose **Settings…**. **General** controls which strips run, Spark, login, and Dock alignment. **Accounts & Feed** controls the feed, Claude organization, and account order. **Appearance** selects one of four themes. **Resources** controls individual stats, gauge effects, and the temperature unit.
 - Settings apply immediately. If both strips are hidden, reopen Dockside from Applications to reach Settings again. Show Desktop remains available when its provider is running and the button fits.
+- **Centered** places each strip in the free space on its side of a bottom Dock.
 
 ## Requirements and notes
 

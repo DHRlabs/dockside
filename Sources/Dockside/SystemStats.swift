@@ -55,16 +55,11 @@ public struct SystemStatsReading: Sendable {
     // The app that used the most GPU time since the last sample, with its share of the GPU.
     public var topGPUApp: (name: String, percent: Double)?
     public var physicalMemoryBytes: UInt64
-    public var memoryUsedBytes: UInt64?
     public var compressedBytes: UInt64?
     public var swapUsedBytes: UInt64?
-    public var swapTotalBytes: UInt64?
     public var swapWriteBytesPerSec: Double?
     public var swapReadBytesPerSec: Double?
-    public var swapWrittenSinceBootBytes: UInt64?
-    public var decompressionBytesPerSec: Double?
     public var memoryPressureLevel: MemoryPressureLevel
-    public var temperatureSensorCount: Int?
     public var sampledAt: Date
 
     public init(
@@ -75,15 +70,10 @@ public struct SystemStatsReading: Sendable {
         topGPUApp: (name: String, percent: Double)? = nil,
         swapUsedBytes: UInt64? = nil,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
-        memoryUsedBytes: UInt64? = nil,
         compressedBytes: UInt64? = nil,
-        swapTotalBytes: UInt64? = nil,
         swapWriteBytesPerSec: Double? = nil,
         swapReadBytesPerSec: Double? = nil,
-        swapWrittenSinceBootBytes: UInt64? = nil,
-        decompressionBytesPerSec: Double? = nil,
         memoryPressureLevel: MemoryPressureLevel = .unknown,
-        temperatureSensorCount: Int? = nil,
         sampledAt: Date = Date()
     ) {
         self.cpuPercent = Self.percentage(cpuPercent)
@@ -92,16 +82,11 @@ public struct SystemStatsReading: Sendable {
         self.temperatureCelsius = temperatureCelsius.flatMap { SystemStatsTemperature.isValid($0) ? $0 : nil }
         self.topGPUApp = topGPUApp
         self.physicalMemoryBytes = physicalMemoryBytes
-        self.memoryUsedBytes = memoryUsedBytes
         self.compressedBytes = compressedBytes
         self.swapUsedBytes = swapUsedBytes
-        self.swapTotalBytes = swapTotalBytes
         self.swapWriteBytesPerSec = swapWriteBytesPerSec
         self.swapReadBytesPerSec = swapReadBytesPerSec
-        self.swapWrittenSinceBootBytes = swapWrittenSinceBootBytes
-        self.decompressionBytesPerSec = decompressionBytesPerSec
         self.memoryPressureLevel = memoryPressureLevel
-        self.temperatureSensorCount = temperatureSensorCount
         self.sampledAt = sampledAt
     }
 
@@ -161,16 +146,14 @@ struct VMSample {
     let at: TimeInterval
 
     func rates(since previous: Self?, pageSize: UInt64)
-        -> (written: Double, read: Double, decompressed: Double)? {
+        -> (written: Double, read: Double)? {
         guard let previous else { return nil }
         let elapsed = at - previous.at
         guard elapsed > 0, elapsed <= 30, pageSize > 0,
-              stats.swapouts >= previous.stats.swapouts, stats.swapins >= previous.stats.swapins,
-              stats.decompressions >= previous.stats.decompressions else { return nil }
+              stats.swapouts >= previous.stats.swapouts, stats.swapins >= previous.stats.swapins else { return nil }
         let scale = Double(pageSize) / elapsed
         return (Double(stats.swapouts - previous.stats.swapouts) * scale,
-                Double(stats.swapins - previous.stats.swapins) * scale,
-                Double(stats.decompressions - previous.stats.decompressions) * scale)
+                Double(stats.swapins - previous.stats.swapins) * scale)
     }
 
     func usedBytes(pageSize: UInt64, physicalMemory: UInt64) -> UInt64 {
@@ -193,11 +176,6 @@ struct MemoryGauge {
 
     var percent: Double? { reading?.memoryPercent }
     var physical: UInt64 { reading?.physicalMemoryBytes ?? 0 }
-    var headroom: UInt64? { reading?.memoryUsedBytes.map { physical - min(physical, $0) } }
-    var appAndWired: UInt64? {
-        guard let used = reading?.memoryUsedBytes, let compressed = reading?.compressedBytes else { return nil }
-        return used - min(used, compressed)
-    }
     var swap: UInt64 { reading?.swapUsedBytes ?? 0 }
     var compressed: UInt64 { reading?.compressedBytes ?? 0 }
     var usedFraction: Double { min(1, max(0, (percent ?? 0) / 100)) }
@@ -405,7 +383,6 @@ private final class SystemStatsSampler: @unchecked Sendable {
     private var smoothedCPU = SmoothedMetric()
     private var smoothedGPU = SmoothedMetric()
     private var smoothedTemperature = SmoothedMetric()
-    private var sensorCount: Int?
     private let temperatures = SMCTemperatureReader()
     private let hostPort = mach_host_self()
     private lazy var pageSize: UInt64 = {
@@ -447,10 +424,7 @@ private final class SystemStatsSampler: @unchecked Sendable {
         previousVM = vm
         let used = vm.map { $0.usedBytes(pageSize: pageSize, physicalMemory: physicalMemory) }
         let swap = readSwap()
-        let temperature = temperatures.readAverageCPU(at: now)
-        if let temperature { sensorCount = temperature.count }
-        let smoothed = smoothedTemperature.update(temperature?.value, at: now)
-        if smoothed == nil { sensorCount = nil }
+        let smoothed = smoothedTemperature.update(temperatures.readAverageCPU(at: now), at: now)
         let livePressure = MemoryPressureLevel.read()
 
         return SystemStatsReading(
@@ -461,18 +435,10 @@ private final class SystemStatsSampler: @unchecked Sendable {
             topGPUApp: topGPUApp,
             swapUsedBytes: swap?.xsu_used,
             physicalMemoryBytes: physicalMemory,
-            memoryUsedBytes: used,
             compressedBytes: vm.map { UInt64($0.stats.compressor_page_count) * pageSize },
-            swapTotalBytes: swap?.xsu_total,
             swapWriteBytesPerSec: rates?.written,
             swapReadBytesPerSec: rates?.read,
-            swapWrittenSinceBootBytes: vm.flatMap {
-                let result = $0.stats.swapouts.multipliedReportingOverflow(by: pageSize)
-                return result.overflow ? nil : result.partialValue
-            },
-            decompressionBytesPerSec: rates?.decompressed,
-            memoryPressureLevel: livePressure == .unknown ? pressure : livePressure,
-            temperatureSensorCount: sensorCount
+            memoryPressureLevel: livePressure == .unknown ? pressure : livePressure
         )
     }
 
@@ -676,7 +642,7 @@ private final class SMCTemperatureReader {
 
     deinit { close() }
 
-    func readAverageCPU(at now: TimeInterval) -> (value: Double, count: Int)? {
+    func readAverageCPU(at now: TimeInterval) -> Double? {
         guard now >= retryAt else { return nil }
         guard openIfNeeded() else {
             retryAt = now + 60
@@ -691,7 +657,7 @@ private final class SMCTemperatureReader {
             retryAt = now + 60
             return nil
         }
-        return (average, readings.count)
+        return average
     }
 
     private func openIfNeeded() -> Bool {

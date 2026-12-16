@@ -17,19 +17,6 @@ enum CockpitDraw {
         path.stroke()
     }
 
-    /// Clip each cut independently so overlapping cuts still reveal the backdrop.
-    static func clipping(out cuts: [NSRect], within rect: NSRect, _ body: () -> Void) {
-        NSGraphicsContext.saveGraphicsState()
-        for cut in cuts {
-            let path = NSBezierPath(rect: rect)
-            path.appendRect(cut.intersection(rect))
-            path.windingRule = .evenOdd
-            path.addClip()
-        }
-        body()
-        NSGraphicsContext.restoreGraphicsState()
-    }
-
     static func clipping(to rect: NSRect, radius: CGFloat, _ body: () -> Void) {
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).addClip()

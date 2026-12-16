@@ -403,6 +403,13 @@ struct CompactLayoutCheck {
                 assert(containsColor(palette.provider(groups[1].provider), in: rendered, region: header(1), minimumAlpha: 0.9),
                        "Colored Claude seat lost its own icon color in \(stage), dark=\(dark)")
                 assert(containsColor(claude, in: rendered, region: header(2), minimumAlpha: 0.9))
+                let alphaMasks = (0...2).map { index in
+                    pixels(of: rendered, region: header(index), minimumAlpha: 0)
+                        .map { Int(($0.alphaComponent * 255).rounded()) }
+                }
+                assert(alphaMasks[0].contains(0) && alphaMasks[0].contains(255)
+                       && alphaMasks[0] == alphaMasks[1] && alphaMasks[0] == alphaMasks[2],
+                       "Tinting must preserve the Claude mark's exact alpha mask in \(stage), dark=\(dark)")
                 assert(groups[1].barProvider == .claude, "Anthropic seat bars use Claude's color")
                 let codex = pixels(of: rendered, region: header(3), minimumAlpha: 0.9)
                 assert(codex.contains { $0.blueComponent - $0.redComponent > 0.3 })
@@ -559,7 +566,7 @@ struct CompactLayoutCheck {
         let gib: UInt64 = 1 << 30
         var reading = SystemStatsReading(cpuPercent: 42, gpuPercent: 68, memoryPercent: 18.5 / 24 * 100,
                                          temperatureCelsius: 52, swapUsedBytes: 0, physicalMemoryBytes: 24 * gib,
-                                         memoryUsedBytes: 37 * gib / 2, compressedBytes: 6 * gib,
+                                         compressedBytes: 6 * gib,
                                          swapWriteBytesPerSec: 0, swapReadBytesPerSec: 0,
                                          memoryPressureLevel: .normal, sampledAt: now)
         for dark in [true, false] {

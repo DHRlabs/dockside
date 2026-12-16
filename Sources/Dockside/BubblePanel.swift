@@ -204,6 +204,7 @@ final class BubblePanel: NSPanel {
     private let hoverCard = HoverCardPanel()
     private var alignment = DockAlignment.beside
     private var sparkHistory = MinuteSamples<Double?>(capacity: 65)
+    private var lastSparkSampleTime: Date?
     private var closeTimer: Timer?
     private var location: DockLocation?
     private var stage: DockStage?
@@ -247,18 +248,20 @@ final class BubblePanel: NSPanel {
         updateContents()
     }
 
-    func updateSpark(_ status: SparkStatus?) {
+    func updateSpark(_ status: SparkStatus?, at now: Date = Date()) {
         if let status {
-            let now = Date()
             let sampleTime = status.tpsAt ?? status.checkedAt ?? now
             if status.reachable, let speed = status.tps, speed.isFinite, speed >= 0,
-               sampleTime <= now, now.timeIntervalSince(sampleTime) <= 60 {
-                sparkHistory.append(speed, at: sampleTime, replacingLast: false)
+               SparkStatus.speedSampleAge.contains(now.timeIntervalSince(sampleTime)),
+               lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
+                sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)
+                lastSparkSampleTime = sampleTime
             } else if !status.reachable || status.tps == nil {
                 sparkHistory.append(nil, at: now)
             }
         } else {
             sparkHistory.removeAll()
+            lastSparkSampleTime = nil
         }
         spark = status
         updateContents()
@@ -585,9 +588,10 @@ final class UsageMetersView: NSView {
         let share = reading.share(at: now) ?? 0
         let radius = roundsUsageBars ? bar.height / 2 : 0
         let segments = theme == .ticks ? 10 : theme == .pixel ? 12 : 1
-        let step = bar.width / CGFloat(segments)
+        let gap = scale
+        let width = (bar.width - CGFloat(segments - 1) * gap) / CGFloat(segments)
+        let step = width + gap
         for index in 0..<segments {
-            let width = step - (index + 1 < segments ? scale : 0)
             let segment = NSRect(x: bar.minX + CGFloat(index) * step, y: bar.minY,
                                  width: width, height: bar.height)
             let value = min(1, max(0, (bar.width * share - CGFloat(index) * step) / width))
@@ -766,8 +770,11 @@ final class UsageMetersView: NSView {
                     (group.weekly, NSRect(x: bounds.midX - 6, y: center - 1.75, width: 12, height: min(2, step / 2)))
                 ]
                 for case (let reading?, let rect) in rows {
-                    drawMeter(reading, in: rect, at: now, dockHeight: bounds.height,
-                              palette: palette, theme: .material, showsPace: false)
+                    palette.track.setFill()
+                    NSRect(x: rect.minX, y: rect.midY - 0.375, width: rect.width, height: 0.75).fill()
+                    meterFillColor(for: reading, palette: palette).setFill()
+                    NSRect(x: rect.minX, y: rect.minY,
+                           width: rect.width * (reading.share(at: now) ?? 0), height: rect.height).fill()
                     if let pace = reading.pace(at: now) {
                         palette.primary.setFill()
                         NSRect(x: rect.minX + rect.width * pace - 0.25, y: rect.minY - 0.5,
@@ -987,56 +994,6 @@ private final class OpaqueBackdropView: NSView {
     }
 }
 
-@MainActor
-private func drawMeter(_ reading: UsageReading, in rect: NSRect, at now: Date,
-                       dockHeight: CGFloat, palette: DocksidePalette, theme: DocksideTheme,
-                       segmentBasis: CGFloat? = nil, showsPace: Bool = true) {
-    guard rect.width > 0, rect.height > 0 else { return }
-    let share = reading.share(at: now)
-    let filledColor = meterFillColor(for: reading, palette: palette)
-    if theme == .material {
-        let trackHeight = showsPace ? 1 : 0.75
-        palette.track.setFill()
-        NSRect(x: rect.minX, y: rect.midY - trackHeight / 2, width: rect.width, height: trackHeight).fill()
-        filledColor.setFill()
-        NSRect(x: rect.minX, y: rect.minY, width: rect.width * (share ?? 0), height: rect.height).fill()
-    } else if theme == .pixel || theme == .ticks {
-        let gap = max(0.7, rect.height * 0.24)
-        let count = max(1, Int(rect.width / ((segmentBasis ?? rect.height) * 1.65)))
-        let segmentWidth = max(0, (rect.width - gap * CGFloat(count - 1)) / CGFloat(count))
-        let filledSegments: CGFloat = CGFloat(min(1, max(0, share ?? 0))) * CGFloat(count)
-        for index in 0..<count {
-            let segment = NSRect(x: rect.minX + CGFloat(index) * (segmentWidth + gap), y: rect.minY,
-                                 width: segmentWidth, height: rect.height)
-            (CGFloat(index) < filledSegments
-             ? filledColor : palette.track).setFill()
-            segment.fill()
-        }
-    } else {
-        let track = NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2)
-        palette.track.setFill()
-        track.fill()
-        if let share, share > 0 {
-            let fill = NSRect(x: rect.minX, y: rect.minY, width: rect.width * share, height: rect.height)
-            NSGraphicsContext.saveGraphicsState()
-            track.addClip()
-            filledColor.setFill()
-            fill.fill()
-            NSGraphicsContext.restoreGraphicsState()
-        }
-    }
-    if showsPace, let pace = reading.pace(at: now) {
-        let tickWidth = theme == .material ? 1 : max(1.5, dockHeight * 2 / 58)
-        let tickExtension = theme == .material ? (9 - rect.height) / 2 : dockHeight * 3 / 58
-        let tick = NSRect(x: rect.minX + rect.width * pace - tickWidth / 2,
-                          y: rect.minY - tickExtension,
-                          width: tickWidth, height: rect.height + 2 * tickExtension)
-        palette.primary.setFill()
-        tick.fill()
-    }
-}
-
-func meterFillColor(for reading: UsageReading, palette: DocksidePalette) -> NSColor {
-    if reading.hoverOnly { return palette.fable }
-    return reading.isFiveHour ? palette.fiveHour(reading.barProvider) : palette.provider(reading.barProvider)
+private func meterFillColor(for reading: UsageReading, palette: DocksidePalette) -> NSColor {
+    reading.isFiveHour ? palette.fiveHour(reading.barProvider) : palette.provider(reading.barProvider)
 }

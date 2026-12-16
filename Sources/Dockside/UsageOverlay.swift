@@ -169,8 +169,8 @@ final class UsageOverlayView: NSView {
         for (group, rect) in zip(groups, layout.cards) where needsToDraw(rect) {
             drawAccount(group, in: rect, now: now, palette: palette)
         }
-        if let spark, let rect = layout.cards.last, needsToDraw(rect) {
-            drawSpark(spark, in: rect, now: now, palette: palette)
+        if let spark, let rect = layout.cards.last {
+            if dirtyRect.intersects(rect) { drawSpark(spark, in: rect, now: now, palette: palette) }
         } else if groups.isEmpty {
             drawText("Waiting for usage readings", in: NSRect(x: pad, y: 90, width: bounds.width - 2 * pad, height: 18),
                      font: Self.medium, color: palette.secondary)
@@ -189,7 +189,7 @@ final class UsageOverlayView: NSView {
         drawText(weekly?.percentageText(at: now) ?? "--",
                  in: NSRect(x: x + width - 49, y: top - 2, width: 49, height: 22),
                  font: Self.number, color: palette.primary, alignment: .right)
-        let resetCount = weekly?.availableResets(at: now).count ?? 0
+        let resetCount = group.lead?.availableResets(at: now).count ?? 0
         let note = ["Weekly", weekly.flatMap { paceText($0, at: now) },
                     resetCount > 0 ? "↻\(resetCount) banked" : nil].compactMap { $0 }.joined(separator: " · ")
         drawText(note, in: NSRect(x: x, y: top + 22, width: width, height: 14),
@@ -303,9 +303,10 @@ final class UsageOverlayView: NSView {
             CockpitDraw.roundTick(from: NSPoint(x: x, y: baseY - 2), to: NSPoint(x: x, y: baseY + 2),
                                   width: 0.8, color: palette.secondary)
             let date = now.addingTimeInterval(Double(day) * 86400)
-            let label = day == 0 ? "Now" : day == 7 ? "+7 days" : date.formatted(.dateTime.weekday(.abbreviated))
-            let left = day == 0 ? x - 4 : day == 7 ? x - 34 : x - 19
-            drawText(label, in: NSRect(x: left, y: baseY + 3, width: 38, height: 13),
+            let label = day == 0 ? "Now" : day == 7 ? "+7d" : date.formatted(.dateTime.weekday(.abbreviated))
+            let labelWidth = min(38, width / 7)
+            let left = day == 0 ? x - 4 : day == 7 ? x + 4 - labelWidth : x - labelWidth / 2
+            drawText(label, in: NSRect(x: left, y: baseY + 3, width: labelWidth, height: 13),
                      font: Self.small, color: palette.secondary,
                      alignment: day == 0 ? .left : day == 7 ? .right : .center)
         }
@@ -381,7 +382,7 @@ final class UsageOverlayView: NSView {
 
     private func isLive(_ status: SparkStatus, at now: Date) -> Bool {
         status.reachable && status.running > 0 && !status.isStale(at: now)
-            && status.tpsAt.map { (0...60).contains(now.timeIntervalSince($0)) } != false
+            && (status.tpsAt ?? status.checkedAt).map { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) } != false
     }
 
     private func resetText(_ reading: UsageReading, at now: Date) -> String? {
@@ -393,6 +394,6 @@ final class UsageOverlayView: NSView {
         guard let share = reading.share(at: now), let elapsed = reading.pace(at: now) else { return nil }
         let delta = Int(((share - elapsed) * 100).rounded())
         if delta == 0 { return "On pace" }
-        return delta > 0 ? "+\(delta)% ahead" : "\(delta)% under"
+        return delta > 0 ? "+\(delta)% ahead" : "\(-delta)% under"
     }
 }

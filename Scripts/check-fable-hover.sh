@@ -104,9 +104,9 @@ struct FableHoverCheck {
         assert(fable.hoverOnly)
         assert(fable.percentageText(at: now) == "0%", fable.percentageText(at: now))
         assert(fable.resetLine(at: now) != nil)
-        assert(hex(fable) == violet && hex(main[1]) == "#E07850" && hex(main[0]) == "#FFB89D", hex(fable))
+        assert(hex(main[1]) == "#E07850" && hex(main[0]) == "#FFB89D")
         print("a. with Fable -> hover \(describe(hover(main))); bubble \(describe(bubble(main))); "
-              + "Claude Fable \(fable.percentageText(at: now)) resets in \(fable.resetLine(at: now)!) color \(hex(fable))")
+              + "Claude Fable \(fable.percentageText(at: now)) resets in \(fable.resetLine(at: now)!)")
 
         // b. Feed account with a Fable window.
         let work = UsageClient.feedReadings(from: accounts(feedWithFable),
@@ -114,9 +114,8 @@ struct FableHoverCheck {
         assert(describe(hover(work)) == "Work 5h=7 Work=3 Work Fable=46", describe(work))
         assert(describe(bubble(work)) == "Work 5h=7 Work=3", describe(bubble(work)))
         assert(work[2].hoverOnly && !work[0].hoverOnly && !work[1].hoverOnly)
-        assert(hex(work[2]) == violet && hex(work[1]) == "#D9923F", hex(work[2]))
-        print("b. Work with Fable -> hover \(describe(hover(work))); bubble \(describe(bubble(work))); "
-              + "Work Fable color \(hex(work[2]))")
+        assert(hex(work[1]) == "#D9923F")
+        print("b. Work with Fable -> hover \(describe(hover(work))); bubble \(describe(bubble(work)))")
 
         // c. No Fable entry and no Fable window: nothing added anywhere.
         let plain = claudeReadings(withoutFable, observedAt: now)
@@ -232,7 +231,7 @@ struct FableHoverCheck {
          "seven_day_overage_included":{"utilization":21,"resets_at":"2099-11-22T00:00:00Z"}}
         """, observedAt: now)
         assert(describe(direct) == "Claude=41 Claude Fable=21")
-        assert(hex(DocksidePalette(dark: false).fable) == "#5B4FD6")
+        assert(hex(DocksidePalette(dark: true).fable) == violet && hex(DocksidePalette(dark: false).fable) == "#5B4FD6")
         assert(hex(DocksidePalette(dark: false).provider(.claude)) == "#B04E2B")
         assert(hex(DocksidePalette(dark: true).provider(.gemini)) == "#CF52FF")
         print("Fable hover checks passed")

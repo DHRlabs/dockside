@@ -2,27 +2,60 @@ import AppKit
 
 extension BubblePanel {
     fileprivate var usageOverlay: HoverCardPanel { hoverCard }
+    fileprivate func speedSamples(at now: Date) -> [MinuteSamples<Double?>.Sample] { sparkHistory.samples(at: now) }
 }
 
 extension SystemStatsView {
     fileprivate var statsOverlay: StatsHoverPanel { hoverPanel }
     fileprivate var historySampleCount: Int { history.samples(at: reading?.sampledAt ?? Date()).count }
+    fileprivate var pendingHover: Bool { hoverTimer != nil }
+    fileprivate var topAppsRefresh: Timer? { topAppsTimer }
+    fileprivate var canShowHover: Bool { availableForEffects }
 }
+
+extension NSPasteboard {
+    @objc fileprivate class func docksideCheckPasteboard() -> NSPasteboard { isolatedPasteboard }
+}
+
+private let isolatedPasteboard = NSPasteboard.withUniqueName()
 
 @main
 @MainActor
 private enum OverlaySettingsCheck {
-    static func main() async throws {
+    static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        try verifyUsage()
-        try await verifySettings()
-        print("PASS Dockside v0.7 production overlays, settings actions, persisted defaults and Halfwin host layout")
+        let delegate = AppDelegate()
+        delegate.installMainMenu()
+        Task {
+            do {
+                try verifyUsage()
+                try verifySparkClockAndPartialRedraw()
+                verifyUsageDrawing()
+                verifyLightTextContrast()
+                try await verifySettings()
+                print("PASS Dockside v0.7 production overlays, settings actions, persisted defaults and Halfwin host layout")
+                exit(EXIT_SUCCESS)
+            } catch {
+                FileHandle.standardError.write(Data("\(error)\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+        }
+        app.run()
     }
 
     private static var dock: DockLocation {
-        DockLocation(frame: NSRect(x: 760, y: 5, width: 480, height: 50), orientation: .bottom,
+        DockLocation(frame: NSRect(x: 720, y: 5, width: 480, height: 50), orientation: .bottom,
                      screenFrame: NSRect(x: 0, y: 0, width: 1920, height: 1080), backingScale: 2)
+    }
+
+    private static func spark(speed: Int, at timestamp: Date) throws -> SparkStatus {
+        let time = UsageDate.format(timestamp)
+        let json = """
+        {"reachable":true,"models":["Sample Model"],"tps":\(speed),
+         "tps_at":"\(time)","checked_at":"\(time)","running":2,"waiting":1,"lanes_total":6,"lanes_ours":3}
+        """
+        return try JSONDecoder().decode(SparkStatus.self, from: Data(json.utf8))
     }
 
     private static func usage(at now: Date) -> [UsageReading] {
@@ -62,12 +95,7 @@ private enum OverlaySettingsCheck {
         defer { panel.stop() }
         panel.update(readings)
         for (index, offset) in [-45.0, -30, -15, -1].enumerated() {
-            let time = UsageDate.format(now + offset)
-            let json = """
-            {"reachable":true,"models":["Sample Model"],"tps":\(12 + index * 2),
-             "tps_at":"\(time)","checked_at":"\(time)","running":2,"waiting":1,"lanes_total":6,"lanes_ours":3}
-            """
-            panel.updateSpark(try JSONDecoder().decode(SparkStatus.self, from: Data(json.utf8)))
+            panel.updateSpark(try spark(speed: 12 + index * 2, at: now + offset))
         }
         let bubble = panel.contentView!
         let overlay = panel.usageOverlay
@@ -106,7 +134,144 @@ private enum OverlaySettingsCheck {
                 precondition(hasColor(.white, in: bubbleImage, tolerance: 0.015), "White pace tick, \(theme)")
                 precondition(hasColor(palette.fable, in: aiImage), "Dedicated Fable bar, \(theme)")
                 precondition(hasColor(palette.spark, in: aiImage), "Spark lane or chart, \(theme)")
+                precondition(hasColor(palette.legible(palette.spark), in: aiImage), "Spark speed text, \(theme)")
                 precondition(hasColor(palette.provider(.codex), in: aiImage), "Codex projection, \(theme)")
+            }
+        }
+    }
+
+    private static func verifySparkClockAndPartialRedraw() throws {
+        let panel = BubblePanel()
+        defer { panel.stop() }
+        let now = Date()
+        let card = panel.usageOverlay.card
+        for (index, age) in [45.0, 30, 15, 0].enumerated() {
+            let received = now - age
+            let status = try spark(speed: 12 + index, at: received + 0.050)
+            card.now = received
+            panel.updateSpark(status, at: received)
+            let spoken = card.accessibilityValue() as? String ?? ""
+            precondition(spoken.contains("tokens per second live"), spoken)
+        }
+        let samples = panel.speedSamples(at: now)
+        precondition(samples.compactMap(\.value) == [12, 13, 14, 15]
+                     && samples.map(\.at) == [now - 45, now - 30, now - 15, now],
+                     "Future feed samples must be recorded at receipt")
+        panel.updateSpark(try spark(speed: 15, at: now + 0.050), at: now + 1)
+        precondition(panel.speedSamples(at: now + 1).count == 4, "A cached Spark reading must not repeat")
+
+        card.frame.size = card.fit(maxWidth: 330)
+        let dirty = NSRect(x: 0, y: 0, width: 330, height: 89)
+        let statusBand = NSRect(x: 12, y: 92, width: 306, height: 20)
+        let fullSpark = render(card, background: false)
+        precondition(regionPixels(fullSpark, statusBand).contains { $0 != 0 }, "Spark card must paint on a full redraw")
+        let partialSpark = render(card, background: false, draw: { card.draw(dirty) })
+        precondition(regionPixels(partialSpark, statusBand).allSatisfy { $0 == 0 },
+                     "A partial redraw outside the Spark card must leave the status band alone")
+        panel.updateSpark(nil)
+        let empty = render(card, background: false, draw: { card.draw(dirty) })
+        precondition(regionPixels(empty, statusBand).contains { $0 != 0 }, "The empty state must still paint its message")
+    }
+
+    private static func verifyUsageDrawing() {
+        let now = Date()
+        let red = UsageReading.Provider.feed(colorHex: "#FF0000")
+        func reading(_ hours: Double, used: Double, remaining: Double, resets: [BankedReset]? = nil) -> UsageReading {
+            UsageReading(label: hours == 5 ? "Sample 5h" : "Sample", provider: red, duration: hours * 3600,
+                         used: used, resetsAt: now + remaining * 3600, observedAt: now,
+                         stateIsOK: true, account: "Sample", isWeekly: hours > 5, bankedResets: resets)
+        }
+        let week = reading(168, used: 19, remaining: 84)
+        let fiveHour = reading(5, used: 62, remaining: 3)
+        let panel = BubblePanel()
+        defer { panel.stop() }
+        let card = panel.usageOverlay.card
+        card.now = now
+        panel.update([week, fiveHour])
+        card.frame.size = card.fit(maxWidth: 1000)
+        precondition(card.bounds.width == 330)
+        let spoken = card.accessibilityValue() as? String ?? ""
+        precondition(spoken.contains("31% under") && !spoken.contains("-31% under"), spoken)
+
+        for dark in [false, true] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let palette = card.docksidePalette
+            let image = render(card)
+            let colors = [palette.provider(red), palette.fiveHour(red)]
+            precondition(colors.allSatisfy { hasColor($0, in: image) && !isRed($0) },
+                         "The red feed must render two colors outside the red hue range")
+            if let pixel = firstRedPixel(image) {
+                preconditionFailure("Red feed color leaked into the AI Usage overlay (dark=\(dark)): \(pixel)")
+            }
+        }
+
+        card.appearance = NSAppearance(named: .aqua)
+        let palette = card.docksidePalette
+        let transparent = render(card, background: false, draw: { card.draw(card.bounds) })
+        let timelineLabels = NSRect(x: 252, y: 69, width: 65, height: 13)
+        let daySix = (now + 6 * 86400).formatted(.dateTime.weekday(.abbreviated))
+        let daySixX = CGFloat(22) + 286 * (CGFloat(6) / 7) - 19
+        let expectedLabels = render(card, background: false, draw: {
+            drawOverlayTile(NSRect(x: 12, y: 35, width: 306, height: 48), palette: palette)
+            let font = NSFont.systemFont(ofSize: 10)
+            drawText(daySix, in: NSRect(x: daySixX, y: 69, width: 38, height: 13),
+                     font: font, color: palette.secondary, alignment: .center)
+            drawText("+7d", in: NSRect(x: 274, y: 69, width: 38, height: 13),
+                     font: font, color: palette.secondary, alignment: .right)
+        })
+        let labels = regionPixels(transparent, timelineLabels)
+        precondition(labels == regionPixels(expectedLabels, timelineLabels),
+                     "The 330-point timeline must draw day six and the compact day-seven label")
+
+        let reset = BankedReset(kind: "full", title: "Full reset", expiresAt: now + 86400)
+        panel.update([reading(5, used: 62, remaining: 3, resets: [reset])])
+        card.frame.size = card.fit(maxWidth: 1000)
+        let bankedNote = NSRect(x: 60, y: 121, width: 108, height: 14)
+        let banked = regionPixels(render(card), bankedNote)
+        precondition((card.accessibilityValue() as? String)?.contains(reset.expiryLine) == true)
+        panel.update([fiveHour])
+        card.frame.size = card.fit(maxWidth: 1000)
+        precondition(banked != regionPixels(render(card), bankedNote), "A five-hour-only account must draw its banked count")
+
+        let bubble = panel.contentView!
+        let full = UsageReading(label: "Sample", provider: red, duration: nil, used: 100,
+                                resetsAt: now + 86400, observedAt: now, stateIsOK: true, isWeekly: true)
+        panel.update([full])
+        panel.place(leftOf: dock)
+        for (theme, expectedCount) in [(DocksideTheme.ticks, 10), (.pixel, 12)] {
+            panel.setTheme(theme)
+            let scale = 12
+            let image = render(bubble, scale: scale)
+            let color = bubble.docksidePalette.provider(red)
+            let y = Int((bubble.bounds.height - 18.5) * CGFloat(scale))
+            var widths: [Int] = []
+            var width = 0
+            for x in 0..<image.pixelsWide {
+                if let pixel = image.colorAt(x: x, y: y), matches(color, pixel, tolerance: 0.12) {
+                    width += 1
+                } else if width > 0 {
+                    widths.append(width)
+                    width = 0
+                }
+            }
+            precondition(widths.count == expectedCount && widths.max()! - widths.min()! <= 3,
+                         "\(theme) segment widths must match: \(widths)")
+        }
+    }
+
+    private static func verifyLightTextContrast() {
+        let light = DocksidePalette(dark: false)
+        let providers: [UsageReading.Provider] = [.claude, .codex, .gemini, .grok, .deepseek, .openrouter,
+                                                 .feed(colorHex: "#FF0000"), .feed(colorHex: "#B0FF9A")]
+        let bubbleText = [light.primary, light.secondary, light.resetText] + providers.flatMap {
+            [light.usageText($0, fiveHour: false), light.usageText($0, fiveHour: true)]
+        }
+        let tile = DocksidePalette.mix(light.plate, .black, light.tile.alphaComponent)
+        for (background, text) in [(light.plate, bubbleText), (tile, [light.secondary, light.legible(light.spark)])] {
+            let luminance = DocksidePalette.luminance(background)
+            for color in text {
+                let ratio = (luminance + 0.05) / (DocksidePalette.luminance(color) + 0.05)
+                precondition(ratio >= 4.5, "Light-mode small text contrast is \(ratio):1 for \(color)")
             }
         }
     }
@@ -121,12 +286,23 @@ private enum OverlaySettingsCheck {
         defaults.set(TemperatureUnit.celsius.rawValue, forKey: TemperatureUnit.preferenceKey)
         let settings = DocksideSettings(defaults: defaults)
         let strip = DockStripPanel()
+        let usagePanel = BubblePanel()
+        usagePanel.place(leftOf: dock)
         let stats = SystemStatsView(frame: NSRect(x: 0, y: 0, width: 372, height: 50))
         let surface = NSPanel(contentRect: NSRect(x: 120, y: 8, width: 372, height: 50),
                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         surface.contentView = stats
+        surface.level = .statusBar
+        surface.hidesOnDeactivate = false
         surface.orderFrontRegardless()
-        defer { stats.dismissHover(); surface.orderOut(nil); strip.orderOut(nil) }
+        defer { usagePanel.stop(); stats.dismissHover(); surface.orderOut(nil); strip.orderOut(nil) }
+        stats.setStage(.normal, location: nil)
+        await pump(until: { stats.canShowHover })
+        stats.beginHover()
+        precondition(stats.pendingHover)
+        await pump(until: { !stats.pendingHover })
+        precondition(!stats.statsOverlay.isVisible && stats.topAppsRefresh == nil,
+                     "A hover without a Dock location must not start a repeating timer")
         stats.setStage(.normal, location: dock)
         let button = DockButton(provider: "com.example.desktop", providerSession: UUID().uuidString,
                                 buttonID: "show-desktop", presentation: .desktopStrip, label: "Show Desktop",
@@ -140,6 +316,8 @@ private enum OverlaySettingsCheck {
         var simulatedLogin = false
         let controller = SettingsWindowController(settings: settings, onChange: {
             changes += 1
+            usagePanel.setAlignment(settings.alignment)
+            usagePanel.place(leftOf: settings.enabled(.aiUsage) ? dock : nil)
             stats.setSettings(settings)
             stats.setTemperatureUnit(settings.unit)
             stats.setTheme(settings.theme)
@@ -162,6 +340,7 @@ private enum OverlaySettingsCheck {
         for (mode, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
             try save(render(content), name: "settings-" + mode)
+            verifySidebarPill(buttons[0])
         }
         func buttonNamed(_ title: String) -> NSButton {
             descendants(content).compactMap { $0 as? NSButton }.first { $0.title == title }!
@@ -185,15 +364,35 @@ private enum OverlaySettingsCheck {
             .first { $0.accessibilityLabel() == "Launch at Login" }!
         login.state = .on
         precondition(login.sendAction(login.action, to: login.target) && simulatedLogin)
+        change(.aiUsage, to: true)
         let align = descendants(content).compactMap { $0 as? NSPopUpButton }.first!
+        let leftBeside = usagePanel.frame
+        let rightBeside = strip.frame
         align.selectItem(withTitle: "Centered")
         precondition(align.sendAction(align.action, to: align.target) && settings.alignment == .centered)
+        let left = usagePanel.frame
+        let right = strip.frame
+        let gap = BubblePanel.dockGap
+        precondition(left.minX < leftBeside.minX && right.minX > rightBeside.minX)
+        precondition(left.size == leftBeside.size && right.size == rightBeside.size)
+        let leftCenter = (dock.screenFrame.minX + 4 + dock.frame.minX - gap) / 2
+        let rightCenter = (dock.frame.maxX + gap + dock.screenFrame.maxX - 4) / 2
+        precondition(abs(left.midX - leftCenter) <= 0.5, "The usage bubble center is \(left.midX), expected \(leftCenter)")
+        precondition(abs(right.midX - rightCenter) <= 0.5, "The stats strip center is \(right.midX), expected \(rightCenter)")
+        align.selectItem(withTitle: "Beside Dock")
+        precondition(align.sendAction(align.action, to: align.target))
+        precondition(usagePanel.frame == leftBeside && strip.frame == rightBeside && strip.hostedKeys == [button.key])
 
         buttonNamed("Accounts & Feed").performClick(nil)
-        let url = descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == "Usage Feed URL" }!
-        precondition(window.makeFirstResponder(url) && url.currentEditor() != nil)
-        url.currentEditor()?.string = "http://localhost:1/updated"
-        window.makeFirstResponder(nil)
+        func field(_ label: String) -> NSTextField {
+            descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == label }!
+        }
+        await pump(until: { NSApp.keyWindow === window })
+        verifySettingsShortcuts(window, field: field("Usage Feed URL"))
+        precondition(!window.isVisible)
+        controller.open()
+        let url = field("Usage Feed URL")
+        type("http://localhost:1/updated", into: url, in: window)
         buttonNamed("Apply").performClick(nil)
         precondition(UsageClient.feedURL(in: defaults)?.path == "/updated")
         precondition(settings.accounts().first?.name == "Codex")
@@ -204,16 +403,38 @@ private enum OverlaySettingsCheck {
         buttonNamed("Studio").performClick(nil)
         precondition(!settings.accountEnabled("studio"))
         precondition(!settings.displayedReadings(usage(at: Date())).contains { $0.account == "Studio" })
-        let organization = descendants(content).compactMap { $0 as? NSTextField }
-            .first { $0.accessibilityLabel() == "Claude Organization ID" }!
-        precondition(window.makeFirstResponder(organization))
-        organization.currentEditor()?.string = "example-organization"
-        window.makeFirstResponder(nil)
-        precondition(defaults.string(forKey: "ClaudeOrganizationID") == "example-organization")
+        let organization = field("Claude Organization ID")
+        type("  example-organization  ", into: organization, in: window)
+        precondition(defaults.string(forKey: "ClaudeOrganizationID") == "example-organization",
+                     "Typing must persist before the field editor resigns")
+        buttonNamed("Codex").performClick(nil)
+        precondition(!settings.accountEnabled("codex")
+                     && defaults.string(forKey: "ClaudeOrganizationID") == "example-organization")
+        type("close-organization", into: organization, in: window)
+        window.performClose(nil)
+        precondition(!window.isVisible && defaults.string(forKey: "ClaudeOrganizationID") == "close-organization")
+
+        defaults.set("http://localhost:1/fresh", forKey: "UsageFeedURL")
+        defaults.set("Sample,Codex", forKey: "UsageFeedAccounts")
+        defaults.set("fresh-organization", forKey: "ClaudeOrganizationID")
+        defaults.set(true, forKey: DocksideSettings.Toggle.spark.rawValue)
+        settings.setAccount("codex", enabled: true)
+        controller.open()
+        precondition(field("Usage Feed URL").stringValue == "http://localhost:1/fresh"
+                     && field("Claude Organization ID").stringValue == "fresh-organization")
+        precondition(buttonNamed("Sample").state == .on && buttonNamed("Codex").state == .on)
+        precondition(!descendants(content).compactMap { $0 as? NSButton }.contains { $0.title == "Studio" })
         buttonNamed("Clear").performClick(nil)
         precondition(UsageClient.feedURL(in: defaults) == nil)
-        precondition(defaults.string(forKey: "UsageFeedAccounts") == "Codex,Claude,Studio,Gemini")
+        precondition(defaults.string(forKey: "UsageFeedAccounts") == "Sample,Codex")
 
+        buttonNamed("General").performClick(nil)
+        window.performClose(nil)
+        defaults.set(false, forKey: DocksideSettings.Toggle.spark.rawValue)
+        controller.open()
+        precondition(descendants(content).compactMap { $0 as? NSSwitch }
+            .first { $0.identifier?.rawValue == DocksideSettings.Toggle.spark.rawValue }?.state == .off,
+                     "Reopening General must refresh external toggle changes")
         buttonNamed("Appearance").performClick(nil)
         let theme = descendants(content).compactMap { $0 as? NSPopUpButton }.first!
         precondition(theme.titleOfSelectedItem == "Glass")
@@ -251,6 +472,8 @@ private enum OverlaySettingsCheck {
         stats.setTheme(settings.theme)
         stats.beginHover()
         await pump(until: { stats.statsOverlay.isVisible })
+        let refresh = stats.topAppsRefresh
+        precondition(refresh?.isValid == true)
         let overlay = stats.statsOverlay
         let overlayWords = overlay.card.accessibilityValue() as? String ?? ""
         precondition(overlayWords.components(separatedBy: "60-second peak").count == 5, overlayWords)
@@ -275,20 +498,110 @@ private enum OverlaySettingsCheck {
         precondition(strip.frame.width < full)
         stats.beginHover()
         await pump(until: { overlay.isVisible })
+        let filteredRefresh = stats.topAppsRefresh
+        precondition(filteredRefresh?.isValid == true)
         let filtered = overlay.card.accessibilityValue() as? String ?? ""
         precondition(filtered.components(separatedBy: "60-second peak").count == 4 && !filtered.contains("GPU"), filtered)
+        stats.setStage(.normal, location: nil)
+        precondition(refresh?.isValid == false && filteredRefresh?.isValid == false
+                     && stats.topAppsRefresh == nil && !overlay.isVisible)
     }
 
-    private static func pump(until condition: () -> Bool) async {
+    private static func type(_ text: String, into field: NSTextField, in window: NSWindow) {
+        precondition(window.makeFirstResponder(field))
+        let editor = field.currentEditor() as! NSTextView
+        let range = NSRange(location: 0, length: (editor.string as NSString).length)
+        editor.insertText(text, replacementRange: range)
+    }
+
+    private static func verifySettingsShortcuts(_ window: NSWindow, field: NSTextField) {
+        let general = class_getClassMethod(NSPasteboard.self, #selector(getter: NSPasteboard.general))!
+        let fixture = class_getClassMethod(NSPasteboard.self, #selector(NSPasteboard.docksideCheckPasteboard))!
+        method_exchangeImplementations(general, fixture)
+        defer { method_exchangeImplementations(general, fixture); isolatedPasteboard.releaseGlobally() }
+        precondition(NSApp.activationPolicy() == .accessory && NSApp.keyWindow === window)
+        precondition(window.makeFirstResponder(field))
+        let editor = field.currentEditor() as! NSTextView
+        let initial = editor.string
+        let replacement = "https://example.test/feed"
+        isolatedPasteboard.clearContents()
+        precondition(isolatedPasteboard.setString(replacement, forType: .string))
+        let menu = NSApp.mainMenu!
+        func press(_ character: String, code: UInt16, shift: Bool = false) {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
+                                         modifierFlags: shift ? [.command, .shift] : [.command],
+                                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                         context: nil, characters: character, charactersIgnoringModifiers: character,
+                                         isARepeat: false, keyCode: code)!
+            menu.update()
+            precondition(menu.performKeyEquivalent(with: event),
+                         "Settings menu failed to route \(shift ? "Cmd-Shift" : "Cmd")-\(character)")
+        }
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        press("a", code: 0)
+        precondition(editor.selectedRange() == NSRange(location: 0, length: (initial as NSString).length))
+        press("v", code: 9)
+        precondition(editor.string == replacement, "Paste must replace the selected URL")
+        press("a", code: 0)
+        isolatedPasteboard.clearContents()
+        press("c", code: 8)
+        precondition(isolatedPasteboard.string(forType: .string) == replacement && editor.string == replacement)
+        isolatedPasteboard.clearContents()
+        press("x", code: 7)
+        precondition(isolatedPasteboard.string(forType: .string) == replacement && editor.string.isEmpty)
+        // The synthetic menu calls run in one event. Give the native typing action its own undo group.
+        let undo = editor.undoManager!
+        let groupsByEvent = undo.groupsByEvent
+        undo.removeAllActions()
+        undo.groupsByEvent = false
+        undo.beginUndoGrouping()
+        editor.insertText(replacement, replacementRange: NSRange(location: 0, length: 0))
+        editor.breakUndoCoalescing()
+        undo.endUndoGrouping()
+        press("z", code: 6)
+        precondition(editor.string.isEmpty, "Undo must remove the typed URL")
+        press("Z", code: 6, shift: true)
+        precondition(editor.string == replacement, "Redo must restore the typed URL")
+        undo.groupsByEvent = groupsByEvent
+        precondition(field.currentEditor() === editor)
+        press("w", code: 13)
+    }
+
+    private static func verifySidebarPill(_ button: NSButton) {
+        precondition(button.state == .on)
+        let size = NSSize(width: button.bounds.width + 8, height: button.bounds.height + 8)
+        func drawButton() -> NSBitmapImageRep {
+            drawImage(size: size, appearance: button.effectiveAppearance) { graphics in
+                graphics.cgContext.translateBy(x: 4, y: 4)
+                button.draw(button.bounds)
+            }
+        }
+        let selected = drawButton()
+        button.state = .off
+        let plain = drawButton()
+        button.state = .on
+        let body = NSRect(origin: NSPoint(x: 4, y: 4), size: button.bounds.size)
+        precondition(regionPixels(selected, body) != regionPixels(plain, body), "The selection pill must be visible")
+        for x in [0, body.maxX] {
+            let margin = NSRect(x: x, y: 0, width: 4, height: size.height)
+            precondition(regionPixels(selected, margin) == regionPixels(plain, margin),
+                         "The selection pill painted outside the button bounds")
+        }
+    }
+
+    private static func pump(until condition: () -> Bool, line: UInt = #line) async {
         let end = Date() + 5
         while !condition(), Date() < end {
             pumpAppKit()
             await Task.yield()
         }
-        precondition(condition(), "Timed out waiting for the production hover panel")
+        precondition(condition(), "Timed out waiting for AppKit", line: line)
     }
 
     private static func pumpAppKit() {
+        while let event = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
+            NSApp.sendEvent(event)
+        }
         RunLoop.current.run(until: Date() + 0.025)
     }
 
@@ -303,27 +616,85 @@ private enum OverlaySettingsCheck {
         [view] + view.subviews.flatMap(descendants)
     }
 
-    private static func render(_ view: NSView) -> NSBitmapImageRep {
+    private static func render(_ view: NSView, scale: Int = 2, background: Bool = true,
+                               draw: (() -> Void)? = nil) -> NSBitmapImageRep {
         view.layoutSubtreeIfNeeded()
-        let width = Int(view.bounds.width.rounded(.up))
-        let height = Int(view.bounds.height.rounded(.up))
-        let context = CGContext(data: nil, width: width * 2, height: height * 2,
+        let appearance = view.appearance ?? view.effectiveAppearance
+        return drawImage(size: view.bounds.size, scale: scale, appearance: appearance,
+                         flipped: draw != nil && view.isFlipped) { graphics in
+            if background {
+                DocksidePalette(appearance).plate.setFill()
+                view.bounds.fill()
+            }
+            if let draw { draw() }
+            else { view.displayIgnoringOpacity(view.bounds, in: graphics) }
+        }
+    }
+
+    private static func drawImage(size: NSSize, scale: Int = 2, appearance: NSAppearance, flipped: Bool = false,
+                                  _ draw: (NSGraphicsContext) -> Void) -> NSBitmapImageRep {
+        let width = Int(size.width.rounded(.up))
+        let height = Int(size.height.rounded(.up))
+        let context = CGContext(data: nil, width: width * scale, height: height * scale,
                                 bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        context.scaleBy(x: 2, y: 2)
-        let graphics = NSGraphicsContext(cgContext: context, flipped: false)
-        let appearance = view.appearance ?? view.effectiveAppearance
+        context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        if flipped {
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: 1, y: -1)
+        }
+        let graphics = NSGraphicsContext(cgContext: context, flipped: flipped)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = graphics
-        appearance.performAsCurrentDrawingAppearance {
-            DocksidePalette(appearance).plate.setFill()
-            view.bounds.fill()
-            view.displayIgnoringOpacity(view.bounds, in: graphics)
-        }
+        appearance.performAsCurrentDrawingAppearance { draw(graphics) }
         NSGraphicsContext.restoreGraphicsState()
         let image = NSBitmapImageRep(cgImage: context.makeImage()!)
         image.size = NSSize(width: width, height: height)
         return image
+    }
+
+    /// Pixel values in a crop measured from the top left in points.
+    private static func regionPixels(_ image: NSBitmapImageRep, _ region: NSRect) -> [UInt32] {
+        let scale = CGFloat(image.pixelsWide) / image.size.width
+        let x = Int((region.minX * scale).rounded())..<Int((region.maxX * scale).rounded())
+        let y = Int((region.minY * scale).rounded())..<Int((region.maxY * scale).rounded())
+        var rgba = [Int](repeating: 0, count: 4)
+        return y.flatMap { row in
+            x.map { column in
+                image.getPixel(&rgba, atX: column, y: row)
+                return rgba.reduce(0) { ($0 << 8) | UInt32($1) }
+            }
+        }
+    }
+
+    private static func matches(_ expected: NSColor, _ pixel: NSColor, tolerance: CGFloat) -> Bool {
+        guard let expected = expected.usingColorSpace(.sRGB), let pixel = pixel.usingColorSpace(.sRGB) else { return false }
+        return pixel.alphaComponent > 0.8 && abs(expected.redComponent - pixel.redComponent) < tolerance
+            && abs(expected.greenComponent - pixel.greenComponent) < tolerance
+            && abs(expected.blueComponent - pixel.blueComponent) < tolerance
+    }
+
+    private static func isRed(_ color: NSColor) -> Bool {
+        guard let color = color.usingColorSpace(.sRGB) else { return false }
+        return isRed(color.redComponent, color.greenComponent, color.blueComponent)
+    }
+
+    private static func isRed(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> Bool {
+        let spread = red - min(green, blue)
+        guard red >= max(green, blue), spread > 0.20 * red else { return false }
+        let hue = (green - blue) / (6 * spread)
+        return hue > -0.06 && hue < 0.045
+    }
+
+    private static func firstRedPixel(_ image: NSBitmapImageRep) -> (x: Int, y: Int, rgba: [Int])? {
+        var rgba = [Int](repeating: 0, count: 4)
+        for y in 0..<image.pixelsHigh {
+            for x in 0..<image.pixelsWide {
+                image.getPixel(&rgba, atX: x, y: y)
+                if rgba[3] > 204, isRed(CGFloat(rgba[0]), CGFloat(rgba[1]), CGFloat(rgba[2])) { return (x, y, rgba) }
+            }
+        }
+        return nil
     }
 
     private static func hasColor(_ color: NSColor, in image: NSBitmapImageRep, tolerance: CGFloat = 0.04) -> Bool {

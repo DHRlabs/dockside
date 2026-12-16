@@ -128,7 +128,7 @@ struct DocksideSettings {
 }
 
 @MainActor
-final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
+final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, NSWindowDelegate {
     enum Section: Int, CaseIterable {
         case general, accounts, appearance, resources
 
@@ -159,6 +159,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private let sections = NSViewController()
     private let scroll = NSScrollView()
     private let page = NSStackView()
+    private var currentSection = Section.general
     private var feedField: NSTextField?
     private var feedStatus: NSTextField?
     private var organizationField: NSTextField?
@@ -181,6 +182,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         window.minSize = NSSize(width: 590, height: 360)
         window.isReleasedWhenClosed = false
         super.init(window: window)
+        window.delegate = self
         build(window)
         window.setContentSize(NSSize(width: 665, height: 460))
         window.center()
@@ -189,7 +191,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     required init?(coder: NSCoder) { nil }
 
     func open() {
-        syncMenuSelections()
+        if window?.isVisible == false { showSection(currentSection) }
+        else { syncMenuSelections() }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
@@ -203,7 +206,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private func build(_ window: NSWindow) {
         let split = NSSplitViewController()
         let navigation = NSViewController()
-        navigation.view = SettingsSidebarView()
+        navigation.view = NSView()
         sidebar.orientation = .vertical
         sidebar.alignment = .leading
         sidebar.spacing = 4
@@ -211,8 +214,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         navigation.view.addSubview(sidebar)
         NSLayoutConstraint.activate([
             sidebar.topAnchor.constraint(equalTo: navigation.view.topAnchor, constant: 14),
-            sidebar.leadingAnchor.constraint(equalTo: navigation.view.leadingAnchor, constant: 9),
-            sidebar.trailingAnchor.constraint(equalTo: navigation.view.trailingAnchor, constant: -9)
+            sidebar.leadingAnchor.constraint(equalTo: navigation.view.leadingAnchor, constant: 6),
+            sidebar.trailingAnchor.constraint(equalTo: navigation.view.trailingAnchor, constant: -6)
         ])
         for section in Section.allCases {
             let button = SettingsSidebarButton(title: section.title, target: self, action: #selector(switchSection(_:)))
@@ -231,7 +234,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             button.heightAnchor.constraint(equalToConstant: 28).isActive = true
             sidebarButtons.append(button)
         }
-        let item = NSSplitViewItem(viewController: navigation)
+        let item = NSSplitViewItem(sidebarWithViewController: navigation)
         item.minimumThickness = 155
         item.maximumThickness = 175
         item.canCollapse = false
@@ -269,6 +272,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     }
 
     private func showSection(_ section: Section) {
+        currentSection = section
         for button in sidebarButtons { button.state = button.tag == section.rawValue ? .on : .off }
         for child in page.arrangedSubviews { child.removeFromSuperview() }
         feedField = nil
@@ -337,6 +341,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         org.placeholderString = "Optional"
         org.setAccessibilityLabel("Claude Organization ID")
         org.delegate = self
+        org.target = self
+        org.action = #selector(commitOrganization)
         organizationField = org
         addFullWidth(box("Usage Feed URL", rows: [feedEditor, status]), to: page)
         addFullWidth(box("Claude Organization ID", rows: [org]), to: page)
@@ -476,6 +482,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     }
 
     @objc private func applyFeed() {
+        window?.makeFirstResponder(nil)
         let input = feedField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if input.isEmpty { clearFeed(); return }
         guard let url = UsageClient.validatedFeedURL(input) else {
@@ -489,6 +496,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     }
 
     @objc private func clearFeed() {
+        window?.makeFirstResponder(nil)
         settings.defaults.removeObject(forKey: "UsageFeedURL")
         feedField?.stringValue = ""
         onChange()
@@ -502,9 +510,20 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             : "Uses the feed for accounts listed in UsageFeedAccounts."
     }
 
+    func controlTextDidChange(_ notification: Notification) {
+        if notification.object as? NSTextField === organizationField { commitOrganization() }
+    }
+
     func controlTextDidEndEditing(_ notification: Notification) {
-        guard let field = notification.object as? NSTextField, field === organizationField else { return }
-        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if notification.object as? NSTextField === organizationField { commitOrganization() }
+    }
+
+    func windowWillClose(_ notification: Notification) { window?.makeFirstResponder(nil) }
+    func windowDidResignKey(_ notification: Notification) { window?.makeFirstResponder(nil) }
+
+    @objc private func commitOrganization() {
+        guard let field = organizationField else { return }
+        let value = (field.currentEditor()?.string ?? field.stringValue).trimmingCharacters(in: .whitespacesAndNewlines)
         guard value != (settings.defaults.string(forKey: "ClaudeOrganizationID") ?? "") else { return }
         if value.isEmpty { settings.defaults.removeObject(forKey: "ClaudeOrganizationID") }
         else { settings.defaults.set(value, forKey: "ClaudeOrganizationID") }
@@ -529,21 +548,11 @@ private final class FlippedSettingsView: NSView {
     override var isFlipped: Bool { true }
 }
 
-private final class SettingsSidebarView: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        let palette = docksidePalette
-        let color = DocksidePalette.mix(palette.plate, palette.primary, palette.dark ? 0.05 : 0.045)
-        color.setFill()
-        dirtyRect.fill()
-    }
-}
-
 private final class SettingsSidebarButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         if state == .on {
             NSColor.controlAccentColor.withAlphaComponent(0.22).setFill()
-            let row = bounds.insetBy(dx: -3, dy: 0)
-            NSBezierPath(roundedRect: row, xRadius: 6, yRadius: 6).fill()
+            NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
         }
         super.draw(dirtyRect)
     }

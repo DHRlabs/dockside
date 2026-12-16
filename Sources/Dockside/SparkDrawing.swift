@@ -50,7 +50,8 @@ enum SparkDrawing {
         guard let icon, let context = NSGraphicsContext.current?.cgContext else { return }
         NSGraphicsContext.saveGraphicsState()
         context.beginTransparencyLayer(auxiliaryInfo: nil)
-        icon.draw(in: rect)
+        icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+                  hints: [.interpolation: NSImageInterpolation.high])
         context.setBlendMode(.sourceIn)
         context.setFillColor(color.cgColor)
         context.fill(rect)

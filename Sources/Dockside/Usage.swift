@@ -444,6 +444,7 @@ struct SparkStatus: Codable, Equatable {
 
     /// A successful reading older than this no longer counts as live.
     static let staleAfter: TimeInterval = 180
+    static let speedSampleAge: ClosedRange<TimeInterval> = -30...60
 
     private enum CodingKeys: String, CodingKey {
         case reachable, models, tps, running, waiting
