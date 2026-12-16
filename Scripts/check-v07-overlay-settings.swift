@@ -395,6 +395,10 @@ private enum OverlaySettingsCheck {
         type("http://localhost:1/updated", into: url, in: window)
         buttonNamed("Apply").performClick(nil)
         precondition(UsageClient.feedURL(in: defaults)?.path == "/updated")
+        type("", into: url, in: window)
+        window.makeFirstResponder(nil)
+        precondition(UsageClient.feedURL(in: defaults)?.path == "/updated",
+                     "Ending feed URL editing without Apply must not clear saved UsageFeedURL")
         precondition(settings.accounts().first?.name == "Codex")
         let reorder = descendants(content).compactMap { $0 as? NSButton }
             .first { $0.accessibilityLabel() == "Move Studio up" }!

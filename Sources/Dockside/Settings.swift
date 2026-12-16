@@ -326,6 +326,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         url.setAccessibilityLabel("Usage Feed URL")
         url.target = self
         url.action = #selector(applyFeed)
+        url.cell?.sendsActionOnEndEditing = false
         feedField = url
         let apply = NSButton(title: "Apply", target: self, action: #selector(applyFeed))
         let clear = NSButton(title: "Clear", target: self, action: #selector(clearFeed))
@@ -519,7 +520,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     }
 
     func windowWillClose(_ notification: Notification) { window?.makeFirstResponder(nil) }
-    func windowDidResignKey(_ notification: Notification) { window?.makeFirstResponder(nil) }
 
     @objc private func commitOrganization() {
         guard let field = organizationField else { return }
