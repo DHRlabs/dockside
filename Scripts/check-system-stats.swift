@@ -23,17 +23,15 @@ struct SystemStatsCheck {
         first.external_page_count = 6
         first.swapouts = 8
         first.swapins = 2
-        first.decompressions = 100
         var next = first
         next.swapouts = 12
         next.swapins = 3
-        next.decompressions = 108
         next.pageouts = 500
         let earlier = VMSample(stats: first, at: 100)
         let later = VMSample(stats: next, at: 102)
         let rates = later.rates(since: earlier, pageSize: pageSize)!
         assert(earlier.usedBytes(pageSize: pageSize, physicalMemory: .max) == pageSize * 20)
-        assert(rates.written == 32_768 && rates.read == 8_192 && rates.decompressed == 65_536)
+        assert(rates.written == 32_768 && rates.read == 8_192)
         assert(later.rates(since: nil, pageSize: pageSize) == nil)
         assert(earlier.rates(since: later, pageSize: pageSize) == nil)
         assert(VMSample(stats: first, at: 103).rates(since: later, pageSize: pageSize) == nil)
@@ -49,13 +47,12 @@ struct SystemStatsCheck {
 
         func gb(_ value: Double) -> UInt64 { UInt64(value * Double(1 << 30)) }
         var reading = SystemStatsReading(memoryPercent: 18.5 / 24 * 100, swapUsedBytes: 0,
-                                         physicalMemoryBytes: gb(24), memoryUsedBytes: gb(18.5),
+                                         physicalMemoryBytes: gb(24),
                                          compressedBytes: gb(6), swapWriteBytesPerSec: 0,
-                                         swapReadBytesPerSec: 0, decompressionBytesPerSec: 21_000_000,
+                                         swapReadBytesPerSec: 0,
                                          memoryPressureLevel: .normal)
         var gauge = MemoryGauge(reading: reading)
         assert(gauge.stage == .packing && gauge.stageLabel == "PACKING" && gauge.ssdCaption == "IDLE")
-        assert(gauge.headroom == gb(5.5) && gauge.appAndWired == gb(12.5))
         assert(gauge.compressedFraction == 0.25 && gauge.ssdFraction == 0)
         reading.compressedBytes = gb(24) / 5
         assert(MemoryGauge(reading: reading).stage == .roomy)
@@ -193,7 +190,7 @@ struct SystemStatsCheck {
         if let gpu = reading.gpuPercent { print("Live GPU \(gpu)%") }
         else { print("GPU counters unavailable on this hardware or session") }
         if let celsius = reading.temperatureCelsius {
-            print("Live temperature \(celsius)°C · \(reading.temperatureSensorCount ?? 0) sensors")
+            print("Live temperature \(celsius)°C")
         } else { print("SMC temperature unavailable on this hardware or session") }
     }
 }

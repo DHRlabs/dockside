@@ -3,6 +3,15 @@ import AppKit
 enum DocksideTheme: String, CaseIterable {
     case material, glass, pixel, ticks
 
+    var title: String {
+        switch self {
+        case .ticks: "Rounded Ticks"
+        case .glass: "Glass"
+        case .material: "Material"
+        case .pixel: "Pixel"
+        }
+    }
+
     var usesGlass: Bool { self != .material }
 }
 
@@ -29,6 +38,7 @@ struct DocksidePalette {
     var ghostWhite: NSColor { hairline(dark: 0.12, light: 0.10) }
     var track: NSColor { hairline(dark: 0.16, light: 0.14) }
     var buttonHighlight: NSColor { hairline(dark: 0.08, light: 0.06) }
+    var tile: NSColor { hairline(dark: 0.06, light: 0.035) }
     var fable: NSColor { pair(0x7F74F2, 0x5B4FD6) }
     /// NVIDIA green; the light value holds 3:1 against the light plate.
     var spark: NSColor { pair(0x76B900, 0x568A00) }
@@ -46,7 +56,12 @@ struct DocksidePalette {
         case .deepseek: return pair(0x6F8AFF, 0x3E55D6)
         case .openrouter: return pair(0x9AA7C7, 0x56648A)
         case .feed(let hex):
-            guard let base = feedColor(hex) else { return primary }
+            guard var base = feedColor(hex) else { return primary }
+            if let (hue, saturation, brightness) = base.hsb, saturation > 0.34, hue < 0.045 || hue > 0.94 {
+                // Keep the orange tint outside red even where a chart stroke blends into the plate.
+                base = NSColor(srgbRed: max(0.60, brightness), green: max(0.36, brightness * 0.64),
+                               blue: max(0.20, brightness * 0.31), alpha: 1)
+            }
             return dark ? base : deepened(base, contrast: 3)
         }
     }
@@ -57,8 +72,7 @@ struct DocksidePalette {
         case .claude: return pair(0xFFB89D, 0xEA8F6E)
         case .codex: return pair(0x8FFFF4, 0x129E92)
         case .gemini: return pair(0xE297FF, 0xC778EA)
-        case .grok, .deepseek, .openrouter: return lightTint(self.provider(provider))
-        case .feed(let hex): return lightTint(feedColor(hex) ?? self.provider(provider))
+        case .grok, .deepseek, .openrouter, .feed: return lightTint(self.provider(provider))
         }
     }
 

@@ -8,7 +8,7 @@
 
 On most Macs the space on either side of the Dock sits empty and forgotten. Dockside puts something useful there: a small glass bubble with your AI usage on the left, and a strip with live system stats on the right. Glance down, know where you stand, get back to work.
 
-It is a native macOS app. No menu bar icon, no Dock icon, no windows to manage.
+Dockside is a native macOS app with a Settings window and a quiet presence beside the Dock.
 
 ## What it shows
 
@@ -16,13 +16,13 @@ It is a native macOS app. No menu bar icon, no Dock icon, no windows to manage.
 
 <img src="docs/usage.png" alt="AI usage meters" width="520">
 
-The full-size weekly bar has a notch every 10%. The line and arrow mark expected pace. Usage beyond the line appears brighter. Slanted mini-blocks show five-hour usage.
+The weekly percentage is the largest number in each cell. The white tick shows how much of the weekly window has elapsed. The smaller five-hour percentage appears when the account reports that window.
 
-- **Claude** 5-hour and weekly usage, each with a pace line showing whether you are ahead or behind, and a countdown to reset. Plans with no 5-hour limit show only the weekly meter.
+- **Claude** five-hour and weekly usage, with each seat recognizable by its icon tint. The overlay shows Fable when that seat reports it.
 - **Codex** five-hour and weekly usage, plus available banked resets, from the local Codex CLI.
 - **Gemini** five-hour and weekly usage from the local Antigravity CLI.
-- The normal and compact bubbles show the Claude, Codex, and Antigravity marks. A feed account with `"maker": "Anthropic"` uses the same Claude mark. Other custom feed accounts show their names. Hover and VoiceOver give the full account names.
-- Hover for 0.3 seconds for details, such as "14% under pace".
+- The normal and compact bubbles show the Claude, Codex, and Antigravity marks. A feed account with `"maker": "Anthropic"` uses the same Claude mark. Other custom feed accounts use their configured color. Hover and VoiceOver give the full account names.
+- Hover for weekly pace projections, reset times, and a seven-day reset timeline.
 
 ### System stats
 
@@ -41,15 +41,12 @@ The full-size weekly bar has a notch every 10%. The line and arrow mark expected
 
 - Sizes itself to the Dock and follows its position.
 - Hides and shows with the Dock, including in full-screen apps.
-- Three themes: **Glass**, **Pixel**, and **Rounded Ticks**. Right-click the bubble or strip and choose **Theme**.
+- Four themes: **Rounded Ticks**, **Glass**, **Material**, and **Pixel**. Choose one in Settings or the right-click **Theme** menu.
 - A compact layout kicks in automatically when the room beside the Dock gets tight, using smooth solid vertical capsules (thin five-hour bar beside a wider weekly bar) with a bright fill cap and pace tick.
 - CPU and GPU render as centered split-orbit halo rings that warm amber at 80%, orange at 92%, and glow red at 100%; if either stays pinned at 100% for 5 seconds, a white-hot comet sweeps the ring until load drops.
-- RAM rarely reads past 85% (macOS compresses and swaps first), so the RAM arc past 85% shows swap: while
-  memory is swapped out it lights up, yellow with a little swap through orange to red once swap equals the
-  installed RAM.
-- Hover CPU, GPU, or RAM to see which app is using the most of it; the RAM card also shows swap used.
+- RAM and swap have separate gauges. The hover overlay includes a minute of CPU, GPU, RAM, and temperature history with peak values, swap, and top apps.
 - Respects light and dark appearance and Reduce Transparency.
-- Opens at login. Right-click to turn that off or quit.
+- Launch at Login is available in Settings and the right-click menu.
 
 ## Install
 
@@ -73,6 +70,15 @@ cp -R build/Dockside.app /Applications/
 
 To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Dockside-<version>.dmg`.
 
+## Using Dockside
+
+- The AI Usage bubble shows each account's weekly usage and a white tick for the share of the window that has elapsed. Accounts with a five-hour limit also show its percentage.
+- Hover the bubble for each account's weekly pace projection, local reset time, and the seven-day reset timeline. Claude Fable gets its own row when the account reports it. Codex lists any banked reset expiries.
+- Hover the System Stats strip for the past minute of CPU, GPU, RAM, and temperature, plus swap and the top apps for CPU, GPU, and memory.
+- Right-click either strip and choose **Settings…**. **General** controls which strips run, Spark, login, and Dock alignment. **Accounts & Feed** controls the feed, Claude organization, and account order. **Appearance** selects one of four themes. **Resources** controls individual stats, gauge effects, and the temperature unit.
+- Settings apply immediately. If both strips are hidden, reopen Dockside from Applications to reach Settings again. Show Desktop remains available when its provider is running and the button fits.
+- **Centered** places each strip in the free space on its side of a bottom Dock.
+
 ## Requirements and notes
 
 - **Claude meters** read the usage numbers the Claude desktop app already saves on your Mac. You need the Claude desktop app, and Homebrew `zstd` to decode them: `brew install zstd`.
@@ -85,13 +91,13 @@ To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Do
 
 ### Optional usage feed
 
-Set `UsageFeedURL` to your Agent Ladder `/api/usage` endpoint or to a legacy usage feed you host.
+In **Settings → Accounts & Feed**, enter your Agent Ladder `/api/usage` endpoint or a legacy feed URL and click **Apply**. **Clear** switches to local sources. The existing defaults key also works.
 
 ```sh
 defaults write com.dhrlabs.dockside UsageFeedURL "https://your-host/usage.json"
 ```
 
-The URL must be http or https. Dockside picks it up within 15 seconds. To turn the feed off, run `defaults delete com.dhrlabs.dockside UsageFeedURL`.
+The URL accepts HTTP or HTTPS. Command-line changes take effect within 15 seconds.
 
 Dockside reads the feed every 15 seconds. It saves decoded readings in `last-feed.json` in Dockside's macOS caches directory and restores them at launch for the same endpoint. Readings still expire at their original reset times.
 
@@ -128,7 +134,7 @@ The legacy feed uses this shape:
 - An account can include `resets`, an array of `{ "kind": "full", "title": "Full reset", "expiresAt": "2026-12-12T20:00:00Z" }` entries sorted by UTC expiry.
 - The header shows the count of unexpired resets in muted text (for example, `↻2`) when it fits in the normal bubble. The hover card lists local expiry dates in every visible stage, and VoiceOver reads the count and dates.
 
-To show more than one account, and to set the order:
+Set the feed account list with the existing defaults key. Enable, disable, and reorder those accounts and the local accounts in Settings.
 
 ```sh
 defaults write com.dhrlabs.dockside UsageFeedAccounts "Work,Codex"
@@ -146,9 +152,9 @@ Dockside uses the `spark` object from `UsageFeedURL` when `SparkStatusURL` is un
 defaults write com.dhrlabs.dockside SparkStatusURL "<Agent Ladder usage endpoint>"
 ```
 
-The Spark cell uses NVIDIA green. Dockside reads the endpoint's `spark` object every 15 seconds. The cell appears after the account meters once a reading is available. It shows the hosted model, lane activity, and the average decode speed per request in tokens per second. Hover to see every model ID, your share of the lanes on a bar with up to four segments, and any requests waiting. On short screens, the hover card shows as many complete account rows as fit alongside the full Spark details.
+The NVIDIA green Spark cell follows the account meters once a reading is available. It shows lane activity and average decode speed per request. Hover for the active model, owned and shared lanes, waiting requests, live or last tokens per second, and a rolling minute of samples. The overlay scrolls when the cards exceed the space above the Dock.
 
-Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble keeps the last model name and lanes in gray and shows `--` for speed, as does the hover card. A reading whose `checked_at` is more than three minutes old counts as offline. A partial offline reply keeps the known models and updates each lane count independently when supplied.
+Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble dims the lanes and shows `--` for speed. The hover card labels the last reported speed. A reading whose `checked_at` is more than three minutes old counts as offline. A partial offline reply keeps the known models and updates each lane count independently when supplied.
 
 Delete `SparkStatusURL` to return to the usage feed's Spark status. The cell is hidden when neither source supplies a reading.
 
@@ -165,9 +171,10 @@ bash Scripts/check-button-reconnect.sh
 bash Scripts/check-fable-hover.sh
 bash Scripts/check-spark-cell.sh
 bash Scripts/check-system-stats.sh
+bash Scripts/check-v07-overlay-settings.sh
 ```
 
-These scripts check compact-layout geometry, local usage and feed accounts, button reconnect, the hover-only Fable rows, Spark polling and rendering, and system stats and hover reads.
+These scripts check compact-layout geometry, local usage and feed accounts, button reconnect, the hover-only Fable rows, Spark polling and rendering, system stats and hover reads, and the v0.7 overlays and Settings window.
 
 ## Credits and license
 

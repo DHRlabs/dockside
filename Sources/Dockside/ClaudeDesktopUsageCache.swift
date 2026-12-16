@@ -5,12 +5,15 @@ import os
 struct ClaudeResponse: Decodable, Sendable {
     let fiveHour: ClaudeWindow?
     let sevenDay: ClaudeWindow?
+    let fable: ClaudeWindow?
     /// The same payload also carries a `limits` array with per-model weekly entries.
     let limits: [ClaudeLimit]?
 
     enum CodingKeys: String, CodingKey {
         case fiveHour = "five_hour"
         case sevenDay = "seven_day"
+        case fable
+        case overageIncluded = "seven_day_overage_included"
         case limits
     }
 
@@ -18,6 +21,8 @@ struct ClaudeResponse: Decodable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         fiveHour = try container.decodeIfPresent(ClaudeWindow.self, forKey: .fiveHour)
         sevenDay = try container.decodeIfPresent(ClaudeWindow.self, forKey: .sevenDay)
+        fable = (try? container.decodeIfPresent(ClaudeWindow.self, forKey: .fable))
+            ?? (try? container.decodeIfPresent(ClaudeWindow.self, forKey: .overageIncluded))
         // An odd limits array never keeps the five-hour and weekly numbers from decoding.
         limits = try? container.decodeIfPresent([ClaudeLimit].self, forKey: .limits)
     }

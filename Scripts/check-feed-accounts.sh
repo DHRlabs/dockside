@@ -10,16 +10,6 @@ cat >> "$temp_dir/FeedAccountsCheck.swift" <<'SWIFT'
 import AppKit
 import Network
 
-@MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    let selectedTheme: DocksideTheme = .material
-    let selectedTemperatureUnit: TemperatureUnit = .system
-
-    @objc func toggleOpenAtLogin(_ sender: NSMenuItem) {}
-    @objc func selectTheme(_ sender: NSMenuItem) {}
-    @objc func selectTemperatureUnit(_ sender: NSMenuItem) {}
-}
-
 private let sample = """
 {"accounts":[
  {"maker":"Anthropic","name":"Claude","state":"ok","at":"2026-11-17T01:01:21Z","windows":[
@@ -1091,7 +1081,9 @@ private func checkCodexPolling(in directory: URL) async throws {
     let overCap = try fakeCodex("over-cap", then: "exec /bin/cat /dev/zero")
     let capStart = clock.now
     let cappedResult = await UsageClient.fetchCodex(at: overCap.path, timeout: .seconds(6))
-    assert(unavailable(cappedResult) && clock.now - capStart < .seconds(3))
+    let capElapsed = clock.now - capStart
+    assert(unavailable(cappedResult) && capElapsed < .seconds(3),
+           "The Codex output limit should reject an unterminated stream promptly, took \(capElapsed)")
     try requireReaped(overCap.pidFile)
 
     let closed = try fakeCodex("closed-stdio", lines: [reply(weekly, "null")])

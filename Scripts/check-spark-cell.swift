@@ -2,16 +2,6 @@ import AppKit
 import Network
 import os
 
-@MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    let selectedTheme: DocksideTheme = .ticks
-    let selectedTemperatureUnit: TemperatureUnit = .system
-
-    @objc func toggleOpenAtLogin(_ sender: NSMenuItem) {}
-    @objc func selectTheme(_ sender: NSMenuItem) {}
-    @objc func selectTemperatureUnit(_ sender: NSMenuItem) {}
-}
-
 private final class FixtureDefaults: UserDefaults {
     var sparkURL: URL?
 
@@ -238,12 +228,10 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     let hostedModels = [model, secondModel]
     let two = await poll(.spark(models: hostedModels))!
     precondition(two.reachable && two.models == hostedModels && two.tps == 15.8)
-    precondition(SparkDrawing.hoverDetails(two) == ["\(model) · 1 waiting", secondModel])
 
     let offline = await poll(.spark(reachable: false, models: hostedModels))!
     precondition(!offline.reachable && offline.models == two.models && offline.tps == two.tps)
     precondition(offline.stateText(at: Date()) == "offline")
-    precondition(SparkDrawing.hoverDetails(offline) == ["No answer from the Spark"])
     check(!SparkDrawing.accessibilityText(offline, at: Date()).contains("tokens per second")
           && SparkDrawing.accessibilityText(two, at: Date()).contains("tokens per second"),
           "VoiceOver announces the speed only while Spark is reachable")
@@ -336,33 +324,6 @@ private func sameAccountPixels(_ original: NSBitmapImageRep, _ withSpark: NSBitm
     }
 }
 
-private extension HoverCardPanel {
-    var checkRows: HoverCardRowsView { cardView.checkRows }
-}
-
-private extension HoverCardView {
-    var checkRows: HoverCardRowsView { rows }
-}
-
-// Pixel row of a point offset below the top of the Spark row.
-@MainActor
-private func top(_ image: NSBitmapImageRep, row: Int) -> Int {
-    let scale = image.pixelsWide / Int(image.size.width)
-    return image.pixelsHigh - (12 + Int(HoverCardPanel.rowHeight)) * scale + row * scale
-}
-
-// Count separate marks in the Spark row, ignoring the plate between them.
-@MainActor
-private func hoverMarks(_ image: NSBitmapImageRep, from left: Int, rows: Range<Int>) -> [Range<Int>] {
-    let scale = image.pixelsWide / Int(image.size.width)
-    let top = image.pixelsHigh - (12 + Int(HoverCardPanel.rowHeight)) * scale
-    let lines = (top + rows.lowerBound * scale)..<(top + rows.upperBound * scale)
-    let background = image.colorAt(x: 10 * scale, y: lines.lowerBound)
-    return (left * scale..<(image.pixelsWide - 12 * scale)).split { x in
-        lines.allSatisfy { image.colorAt(x: x, y: $0) == background }
-    }
-}
-
 @MainActor
 private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: SparkStatus, in directory: URL) throws {
     _ = NSApplication.shared
@@ -379,7 +340,7 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
                      account: name, isWeekly: true)
     }
     let stages: [(DockStage, String, CGFloat, CGFloat)] = [
-        (.normal, "normal", 910, 138), (.compact, "compact", 355, 54), (.pinched, "pinched", 92, 12)
+        (.normal, "normal", 510, 78), (.compact, "compact", 355, 54), (.pinched, "pinched", 92, 12)
     ]
     for (dark, scheme) in [(true, "dark"), (false, "light")] {
         for (stage, name, available, addedWidth) in stages {
@@ -449,96 +410,33 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
               "Spark accent is NVIDIA green (\(scheme))")
 
         let hover = HoverCardPanel()
-        let hoverReadings = [readings[3]]
-        let size = hover.size(for: hoverReadings, spark: busy, at: now)
-        precondition(size.height > hover.size(for: hoverReadings, at: now).height, "Spark needs its own hover row")
-        let rows = HoverCardRowsView(frame: NSRect(origin: .zero, size: size))
-        rows.theme = .ticks
-        rows.now = now
-        rows.readings = hoverReadings
-        rows.spark = busy
-        try write(render(rows, dark: dark), name: "hover-\(scheme)", to: directory)
-        // Many accounts plus a Spark with two models fit a 600pt allowance, and the Spark row keeps its height.
-        let readingsForShortScreen = (0..<24).map { index in
+        let samples = (0..<5).map {
+            MinuteSamples<Double?>.Sample(at: now.addingTimeInterval(Double($0 - 4) * 12), value: Double($0 + 9))
+        }
+        hover.card.now = now
+        hover.update([readings[3]], spark: eight, sparkSamples: samples)
+        let size = hover.size(maxWidth: 800, maxHeight: 600)
+        let image = render(hover.card, dark: dark)
+        try write(image, name: "hover-\(scheme)", to: directory)
+        let info = hover.card.accessibilityValue() as? String ?? ""
+        check(info.contains(model) && info.contains("8") && info.contains("last 60 seconds"),
+              "Spark overlay exposes model, occupancy and its minute history (\(scheme))")
+        hover.update([readings[3]], spark: eight, sparkSamples: [])
+        check(render(hover.card, dark: dark).tiffRepresentation != image.tiffRepresentation,
+              "Spark poll samples appear in the actual chart (\(scheme))")
+        let crowd = (0..<24).map { index in
             UsageReading(label: "Seat \(index)", provider: .codex, duration: 7 * 86400, used: 40,
                          resetsAt: now + 5 * 86400, observedAt: now, stateIsOK: true,
                          account: "seat\(index)", isWeekly: true)
         }
-        let crowd = Array(readingsForShortScreen.prefix(14))
-        let twoModels = try! JSONDecoder().decode(SparkStatus.self, from: Data(
-            #"{"reachable":true,"models":["a-1","b-2"],"tps":9.5,"running":1,"waiting":1,"lanes_total":4,"lanes_ours":2}"#.utf8))
-        let roomy = hover.size(for: crowd, spark: twoModels, at: now)
-        let fitted = hover.size(for: crowd, spark: twoModels, at: now, maxHeight: 600)
-        check(roomy.height > 600 && fitted.height <= 600,
-              "A 600pt allowance shrinks 14 accounts plus Spark from \(roomy.height) to \(fitted.height) (\(scheme))")
-        let sparkBottom = fitted.height - 24 - 28 * 14 - HoverCardPanel.rowHeight
-        check(sparkBottom >= SparkDrawing.detailLineHeight - 0.01,
-              "The fitted card keeps room for both Spark detail lines (\(scheme))")
+        hover.update(crowd, spark: offline, sparkSamples: samples)
+        let fitted = hover.size(maxWidth: 800, maxHeight: 600)
+        check(fitted.height == 600 && hover.card.frame.height > 600 && size.height < fitted.height,
+              "Crowded overlay scrolls while keeping every account and Spark available (\(scheme))")
+        let offlineInfo = hover.card.accessibilityValue() as? String ?? ""
+        check(offlineInfo.contains("offline") && offlineInfo.contains("Seat 23"),
+              "Crowded overlay retains offline Spark and the final account (\(scheme))")
 
-        let shortScreen = DockLocation(frame: NSRect(x: 400, y: 0, width: 480, height: 60), orientation: .bottom,
-                                       screenFrame: NSRect(x: 0, y: 0, width: 1280, height: 720))
-        let anchor = shortScreen.frame.maxY
-        let heightBudget = shortScreen.hoverMaxHeight(above: anchor)
-        hover.update(readingsForShortScreen, spark: twoModels)
-        let constrained = hover.size(for: readingsForShortScreen, spark: twoModels, at: now, maxHeight: heightBudget)
-        let plate = shortScreen.hoverFrame(size: constrained, x: 100, above: anchor)
-        let fittedRows = hover.checkRows
-        fittedRows.removeFromSuperview()
-        fittedRows.frame = NSRect(origin: .zero, size: plate.size)
-        fittedRows.now = now
-        fittedRows.theme = .ticks
-        let visible = fittedRows.visibleReadingCount ?? readingsForShortScreen.count
-        check(constrained.height <= heightBudget && plate.minY >= anchor + 8
-              && plate.maxY <= shortScreen.screenFrame.maxY - 40 && (1..<24).contains(visible),
-              "24 readings and two Spark models fit above the Dock on a 720pt screen (\(scheme))")
-
-        let crowded = render(fittedRows, dark: dark)
-        let pixelScale = crowded.pixelsWide / Int(crowded.size.width)
-        let padding = Int(HoverCardPanel.padding)
-        let lineHeight = Int(SparkDrawing.detailLineHeight)
-        let renderedModelLines = (0..<2).filter { line in
-            // Only check the interior of each model's text band, where the other line cannot draw.
-            let bottom = (padding + line * lineHeight) * pixelScale
-            return (5 * pixelScale..<13 * pixelScale).contains { offset in
-                let y = crowded.pixelsHigh - 1 - bottom - offset
-                let background = crowded.colorAt(x: crowded.pixelsWide / 2, y: y)
-                return (padding * pixelScale..<80 * pixelScale).contains { x in
-                    crowded.colorAt(x: x, y: y) != background
-                }
-            }
-        }
-        check(renderedModelLines.count == 2, "Both Spark model lines render on a 720pt screen (\(scheme))")
-        if renderedModelLines.count != 2 { try write(crowded, name: "hover-720-\(scheme)", to: directory) }
-
-        rows.spark = eight
-        let wide = render(rows, dark: dark)
-        let bar = hoverMarks(wide, from: 12, rows: 21..<22)
-        let tick = hoverMarks(wide, from: 12, rows: 25..<26)
-        check(bar.count == 5 && tick == [bar[1]]
-              && bar[1].lowerBound - bar[0].upperBound == bar[2].lowerBound - bar[1].upperBound,
-              "Eight lanes draw four segments with the two-lane tick centered in the first gap (\(scheme))")
-        let segments = [bar[0], bar[2], bar[3], bar[4]]
-        let fills = segments.map { wide.colorAt(x: ($0.lowerBound + $0.upperBound) / 2, y: top(wide, row: 21)) }
-        check(fills[0] == fills[1] && fills[2] == fills[3] && fills[0] != fills[2],
-              "Four busy of eight lanes light two of four segments (\(scheme))")
-        try write(wide, name: "hover-eight-\(scheme)", to: directory)
-
-        let scale = wide.pixelsWide / Int(wide.size.width)
-        let leftEdge = 12 * scale
-        let rightEdge = wide.pixelsWide - 12 * scale
-        rows.spark = sparkStatus(reachable: true, tps: 15.8, running: 4, lanesTotal: 8, lanesOurs: 0)
-        let noShare = hoverMarks(render(rows, dark: dark), from: 12, rows: 25..<26)
-        check(noShare.count == 1 && noShare[0].lowerBound == leftEdge && noShare[0].count == 2 * scale,
-              "A share of zero keeps the tick inside the left edge (\(scheme))")
-        rows.spark = sparkStatus(reachable: true, tps: 15.8, running: 4, lanesTotal: 8, lanesOurs: 8)
-        let fullShare = hoverMarks(render(rows, dark: dark), from: 12, rows: 25..<26)
-        check(fullShare.count == 1 && fullShare[0].upperBound == rightEdge && fullShare[0].count == 2 * scale,
-              "A full share keeps the tick inside the right edge (\(scheme))")
-        rows.spark = offline
-        let unavailable = render(rows, dark: dark)
-        let dashes = hoverMarks(unavailable, from: Int(size.width) - 84, rows: 1..<15)
-        check(dashes.count == 2 && dashes[0].count == dashes[1].count, "Offline hover speed shows -- (\(scheme))")
-        try write(unavailable, name: "hover-offline-\(scheme)", to: directory)
     }
 }
 
