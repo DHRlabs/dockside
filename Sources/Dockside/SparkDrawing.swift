@@ -23,6 +23,41 @@ enum SparkDrawing {
                         shareGap: 2 * s, palette: palette)
     }
 
+    /// The Spark cell at the approved geometry (points at a 50-point Dock): bolt top left, "tok/s" top right,
+    /// the speed in the middle, and the lane row on the same baseline as every account's weekly bar.
+    static func normal(_ status: SparkStatus, in cell: NSRect, scale s: CGFloat, theme: DocksideTheme,
+                       palette: DocksidePalette, icon: NSImage?) {
+        let top = cell.maxY
+        drawTinted(icon, in: NSRect(x: cell.minX, y: top - 17 * s, width: 12 * s, height: 12 * s),
+                   color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
+        drawText(status.reachable ? "tok/s" : "offline",
+                 in: NSRect(x: cell.minX, y: top - 17.5 * s, width: cell.width, height: 12 * s),
+                 font: .systemFont(ofSize: 9 * s, weight: .medium), color: palette.secondary, alignment: .right)
+        drawBigNumber(status.reachable ? status.speedText ?? "--" : "--", unit: nil, centerX: cell.midX,
+                      baseline: top - 32.2 * s, width: cell.width, scale: s,
+                      color: speedColor(status, palette: palette), unitColor: palette.secondary,
+                      digitSize: 19, unitSize: 10)
+        drawLaneRow(status, in: NSRect(x: cell.minX, y: top - 44.5 * s, width: cell.width, height: 4.5 * s),
+                    gap: 2 * s, shareGap: 2 * s, rounded: theme == .glass || theme == .ticks, palette: palette)
+    }
+
+    /// One block per lane: running lanes lit, idle lanes ghosted, and the lanes beyond the ones we own set
+    /// apart by a wider gap. An unreachable Spark draws dashed outlines.
+    static func drawLaneRow(_ status: SparkStatus, in bar: NSRect, gap: CGFloat, shareGap: CGFloat, rounded: Bool,
+                            palette: DocksidePalette, running: Int? = nil) {
+        let total = min(status.lanesTotal, 12)
+        let owned = min(status.lanesOurs, total)
+        let share = (1..<total).contains(owned) ? shareGap : 0
+        let width = (bar.width - gap * CGFloat(total - 1) - share) / CGFloat(total)
+        let radius = rounded ? min(width, bar.height) * 0.3 : 0
+        let lit = min(running ?? status.running, total)
+        for lane in 0..<total {
+            let rect = NSRect(x: bar.minX + CGFloat(lane) * (width + gap) + (lane >= owned ? share : 0),
+                              y: bar.minY, width: width, height: bar.height)
+            drawLane(rect, radius: radius, status: status, lit: lane < lit, palette: palette)
+        }
+    }
+
     static func pinched(_ status: SparkStatus, center: NSPoint, height: CGFloat, palette: DocksidePalette) {
         let count = min(4, status.lanesTotal)
         let step = min(7, height / CGFloat(count))
@@ -59,7 +94,7 @@ enum SparkDrawing {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    private static func speedColor(_ status: SparkStatus, palette: DocksidePalette) -> NSColor {
+    static func speedColor(_ status: SparkStatus, palette: DocksidePalette) -> NSColor {
         status.reachable && status.running > 0 && status.tps != nil ? palette.primary : palette.secondary
     }
 
@@ -83,7 +118,7 @@ enum SparkDrawing {
         return Int((busy * CGFloat(count)).rounded(.up))
     }
 
-    private static func drawLane(_ rect: NSRect, radius: CGFloat, status: SparkStatus, lit: Bool,
+    static func drawLane(_ rect: NSRect, radius: CGFloat, status: SparkStatus, lit: Bool,
                                  palette: DocksidePalette) {
         let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
         if status.reachable {

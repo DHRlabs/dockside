@@ -72,8 +72,8 @@ To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Do
 
 ## Using Dockside
 
-- The AI Usage bubble shows each account's weekly usage and a white tick for the share of the window that has elapsed. Accounts with a five-hour limit also show its percentage.
-- Hover the bubble for each account's weekly pace projection, local reset time, and the seven-day reset timeline. Claude Fable gets its own row when the account reports it. Codex lists any banked reset expiries.
+- Each AI Usage bubble cell shows the account icon, a large weekly percent with a small `%`, one weekly bar with a white tick for the share of the window that has elapsed, and a small pie in the corner for the five-hour window when the account has one. Spark's cell uses the same layout with its speed and lane blocks on the weekly bar's baseline.
+- Hover the bubble for a card per account: a trajectory chart of the week so far against even pace with a dotted projection to the reset, a five-hour row, a Fable row when the account reports it, banked reset expiries, and the local reset time. Spark's card charts the last 15 minutes of speed. A Weekly Resets timeline sits below the cards. Dockside keeps up to 200 saved usage points per account for the current week in `usage-history.json` beside `last-feed.json`, and clears them when the week resets.
 - Hover the System Stats strip for the past minute of CPU, GPU, RAM, and temperature, plus swap and the top apps for CPU, GPU, and memory.
 - Right-click either strip and choose **Settings…**. **General** controls which strips run, Spark, login, and Dock alignment. **Accounts & Feed** controls the feed, Claude organization, and account order. **Appearance** selects one of four themes. **Resources** controls individual stats, gauge effects, and the temperature unit.
 - Settings apply immediately. If both strips are hidden, reopen Dockside from Applications to reach Settings again. Show Desktop remains available when its provider is running and the button fits.

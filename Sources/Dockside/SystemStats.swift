@@ -31,11 +31,11 @@ struct MinuteSamples<Value> {
         count = min(count + 1, storage.count)
     }
 
-    func samples(at now: Date) -> [Sample] {
+    func samples(at now: Date, window: TimeInterval = 60) -> [Sample] {
         let start = (next + storage.count - count) % storage.count
         return (0..<count).compactMap { offset in
             guard let sample = storage[(start + offset) % storage.count],
-                  (0...60).contains(now.timeIntervalSince(sample.at)) else { return nil }
+                  (0...window).contains(now.timeIntervalSince(sample.at)) else { return nil }
             return sample
         }
     }

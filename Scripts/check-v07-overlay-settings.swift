@@ -88,11 +88,29 @@ private enum OverlaySettingsCheck {
         }
     }
 
+    /// A week of saved points per weekly and Fable reading, so the trajectory charts draw real curves.
+    private static func seedHistory(_ history: UsageHistory, _ readings: [UsageReading], at now: Date) {
+        for reading in readings where reading.isCurrent(at: now) && !reading.isFiveHour {
+            guard let used = reading.used, let reset = reading.resetsAt, let duration = reading.duration else { continue }
+            let key = (reading.account ?? reading.label) + (reading.hoverOnly ? "#fable" : "")
+            let start = reset.addingTimeInterval(-duration)
+            let steps = 30
+            for step in 0..<steps {
+                let fraction = Double(step) / Double(steps)
+                let wobble = 1 + 0.12 * sin(Double(step) * 1.7)
+                let value = min(used, used * pow(fraction, 1.3) * wobble)
+                let at = start.addingTimeInterval((now.timeIntervalSince(start) - 3600) * fraction)
+                history.record(key: key, used: value, resetsAt: reset, duration: duration, at: at)
+            }
+        }
+    }
+
     private static func verifyUsage() throws {
         let now = Date()
         let readings = usage(at: now)
-        let panel = BubblePanel()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
         defer { panel.stop() }
+        seedHistory(panel.usageHistory, readings, at: now)
         panel.update(readings)
         for (index, offset) in [-45.0, -30, -15, -1].enumerated() {
             panel.updateSpark(try spark(speed: 12 + index * 2, at: now + offset))
@@ -112,8 +130,14 @@ private enum OverlaySettingsCheck {
         precondition(size.width >= 600 && size.height < 700)
         let words = card.accessibilityValue() as? String ?? ""
         precondition(words.contains("Weekly reset timeline") && words.contains("ahead") && words.contains("under"))
+        precondition(size.width == 644, "Three columns of 200-point tiles make the overlay 644 points wide: \(size.width)")
+        let labels = card.timelineLabels(from: now)
+        let daySeven = (now + 7 * 86400).formatted(.dateTime.weekday(.abbreviated))
+        precondition(labels.count == 8 && labels.first == "now" && labels.last == daySeven
+                     && !labels.contains { $0.contains("+") }, "Timeline labels must be real weekdays: \(labels)")
         precondition(words.components(separatedBy: "Fable 18%").count == 4)
         precondition(words.contains("Full reset · expires") && words.contains("Sample Model") && words.contains("Resets "))
+        precondition(words.contains("last 15 minutes"), words)
         let bubbleWords = bubble.accessibilityValue() as? String ?? ""
         precondition(bubbleWords.contains("5h") && bubbleWords.contains("1 banked reset") && !bubbleWords.contains("Fable"))
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -124,11 +148,11 @@ private enum OverlaySettingsCheck {
                 bubble.layoutSubtreeIfNeeded()
                 let bubbleImage = render(bubble)
                 let aiImage = render(card)
-                if theme == .material {
-                    let mode = appearance == .aqua ? "light" : "dark"
-                    try save(bubbleImage, name: "bubble-" + mode)
-                    try save(aiImage, name: "ai-overlay-" + mode)
-                }
+                let mode = appearance == .aqua ? "light" : "dark"
+                // Glass backdrops have no desktop to blur off screen, so the saved bubble is the meters on the plate.
+                let meters = descendants(bubble).first { $0 is UsageMetersView } ?? bubble
+                try save(render(meters), name: "bubble-\(theme.rawValue)-\(mode)")
+                if theme == .ticks { try save(aiImage, name: "usage-overlay-" + mode) }
                 let palette = DocksidePalette(dark: appearance == .darkAqua)
                 precondition(hasColor(palette.provider(.claude), in: bubbleImage), "Claude weekly bar, \(theme)")
                 precondition(hasColor(.white, in: bubbleImage, tolerance: 0.015), "White pace tick, \(theme)")
@@ -141,7 +165,7 @@ private enum OverlaySettingsCheck {
     }
 
     private static func verifySparkClockAndPartialRedraw() throws {
-        let panel = BubblePanel()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
         defer { panel.stop() }
         let now = Date()
         let card = panel.usageOverlay.card
@@ -161,16 +185,18 @@ private enum OverlaySettingsCheck {
         precondition(panel.speedSamples(at: now + 1).count == 4, "A cached Spark reading must not repeat")
 
         card.frame.size = card.fit(maxWidth: 330)
-        let dirty = NSRect(x: 0, y: 0, width: 330, height: 89)
-        let statusBand = NSRect(x: 12, y: 92, width: 306, height: 20)
+        let dirty = NSRect(x: 0, y: 0, width: card.bounds.width, height: 36)
+        let statusBand = NSRect(x: 24, y: 190, width: 440, height: 18)
+        let emptyBand = NSRect(x: 14, y: 44, width: 300, height: 18)
         let fullSpark = render(card, background: false)
         precondition(regionPixels(fullSpark, statusBand).contains { $0 != 0 }, "Spark card must paint on a full redraw")
         let partialSpark = render(card, background: false, draw: { card.draw(dirty) })
         precondition(regionPixels(partialSpark, statusBand).allSatisfy { $0 == 0 },
                      "A partial redraw outside the Spark card must leave the status band alone")
         panel.updateSpark(nil)
-        let empty = render(card, background: false, draw: { card.draw(dirty) })
-        precondition(regionPixels(empty, statusBand).contains { $0 != 0 }, "The empty state must still paint its message")
+        card.frame.size = card.fit(maxWidth: 330)
+        let empty = render(card, background: false, draw: { card.draw(NSRect(x: 0, y: 0, width: card.bounds.width, height: 36)) })
+        precondition(regionPixels(empty, emptyBand).contains { $0 != 0 }, "The empty state must still paint its message")
     }
 
     private static func verifyUsageDrawing() {
@@ -183,13 +209,13 @@ private enum OverlaySettingsCheck {
         }
         let week = reading(168, used: 19, remaining: 84)
         let fiveHour = reading(5, used: 62, remaining: 3)
-        let panel = BubblePanel()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
         defer { panel.stop() }
         let card = panel.usageOverlay.card
         card.now = now
         panel.update([week, fiveHour])
         card.frame.size = card.fit(maxWidth: 1000)
-        precondition(card.bounds.width == 330)
+        precondition(card.bounds.width == 476, "\(card.bounds.width)")
         let spoken = card.accessibilityValue() as? String ?? ""
         precondition(spoken.contains("31% under") && !spoken.contains("-31% under"), spoken)
 
@@ -205,28 +231,10 @@ private enum OverlaySettingsCheck {
             }
         }
 
-        card.appearance = NSAppearance(named: .aqua)
-        let palette = card.docksidePalette
-        let transparent = render(card, background: false, draw: { card.draw(card.bounds) })
-        let timelineLabels = NSRect(x: 252, y: 69, width: 65, height: 13)
-        let daySix = (now + 6 * 86400).formatted(.dateTime.weekday(.abbreviated))
-        let daySixX = CGFloat(22) + 286 * (CGFloat(6) / 7) - 19
-        let expectedLabels = render(card, background: false, draw: {
-            drawOverlayTile(NSRect(x: 12, y: 35, width: 306, height: 48), palette: palette)
-            let font = NSFont.systemFont(ofSize: 10)
-            drawText(daySix, in: NSRect(x: daySixX, y: 69, width: 38, height: 13),
-                     font: font, color: palette.secondary, alignment: .center)
-            drawText("+7d", in: NSRect(x: 274, y: 69, width: 38, height: 13),
-                     font: font, color: palette.secondary, alignment: .right)
-        })
-        let labels = regionPixels(transparent, timelineLabels)
-        precondition(labels == regionPixels(expectedLabels, timelineLabels),
-                     "The 330-point timeline must draw day six and the compact day-seven label")
-
         let reset = BankedReset(kind: "full", title: "Full reset", expiresAt: now + 86400)
         panel.update([reading(5, used: 62, remaining: 3, resets: [reset])])
         card.frame.size = card.fit(maxWidth: 1000)
-        let bankedNote = NSRect(x: 60, y: 121, width: 108, height: 14)
+        let bankedNote = NSRect(x: 14, y: 36, width: 448, height: 100)
         let banked = regionPixels(render(card), bankedNote)
         precondition((card.accessibilityValue() as? String)?.contains(reset.expiryLine) == true)
         panel.update([fiveHour])
@@ -238,12 +246,12 @@ private enum OverlaySettingsCheck {
                                 resetsAt: now + 86400, observedAt: now, stateIsOK: true, isWeekly: true)
         panel.update([full])
         panel.place(leftOf: dock)
-        for (theme, expectedCount) in [(DocksideTheme.ticks, 10), (.pixel, 12)] {
+        for theme in [DocksideTheme.ticks, .pixel] {
             panel.setTheme(theme)
             let scale = 12
             let image = render(bubble, scale: scale)
             let color = bubble.docksidePalette.provider(red)
-            let y = Int((bubble.bounds.height - 18.5) * CGFloat(scale))
+            let y = Int(42.25 * CGFloat(scale))
             var widths: [Int] = []
             var width = 0
             for x in 0..<image.pixelsWide {
@@ -254,8 +262,11 @@ private enum OverlaySettingsCheck {
                     width = 0
                 }
             }
-            precondition(widths.count == expectedCount && widths.max()! - widths.min()! <= 3,
-                         "\(theme) segment widths must match: \(widths)")
+            precondition(widths.count == 10 && widths.max()! - widths.min()! <= 3,
+                         "\(theme) must draw ten matching segments: \(widths)")
+            let corner = image.colorAt(x: Int(13.6 * CGFloat(scale)), y: Int(40.6 * CGFloat(scale)))
+            precondition((theme == .ticks) == (corner.map { matches(color, $0, tolerance: 0.12) } ?? false)
+                         || theme == .pixel, "Rounded ticks must be soft rectangles, never round bubbles")
         }
     }
 
@@ -286,7 +297,7 @@ private enum OverlaySettingsCheck {
         defaults.set(TemperatureUnit.celsius.rawValue, forKey: TemperatureUnit.preferenceKey)
         let settings = DocksideSettings(defaults: defaults)
         let strip = DockStripPanel()
-        let usagePanel = BubblePanel()
+        let usagePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
         usagePanel.place(leftOf: dock)
         let stats = SystemStatsView(frame: NSRect(x: 0, y: 0, width: 372, height: 50))
         let surface = NSPanel(contentRect: NSRect(x: 120, y: 8, width: 372, height: 50),

@@ -28,7 +28,9 @@ final class HoverCardPanel: NSPanel {
         isReleasedWhenClosed = false
     }
 
-    func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample]) {
+    func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample],
+                history: UsageHistory? = nil) {
+        card.history = history
         card.update(readings, spark: spark, sparkSamples: sparkSamples)
     }
 
@@ -42,6 +44,7 @@ final class HoverCardPanel: NSPanel {
     func setTheme(_ theme: DocksideTheme) {
         hasShadow = theme == .material
         backdrop.setTheme(theme)
+        card.theme = theme
         card.needsDisplay = true
     }
 
@@ -71,19 +74,24 @@ private final class OverlayScrollView: NSScrollView {
     override func mouseExited(with event: NSEvent) { onHover?(false) }
 }
 
+
 @MainActor
 final class UsageOverlayView: NSView {
     private typealias Group = BubblePanel.UsageGroup
-    private static let padding: CGFloat = 12
+    private static let padding: CGFloat = 14
     private static let gap: CGFloat = 8
+    private static let inset: CGFloat = 10
+    private static let chartHeight: CGFloat = 80
+    private static let timelineHeight: CGFloat = 56
+    private static let sparkTileHeight: CGFloat = 177
     private static let week: TimeInterval = 7 * 86400
-    private static let small = NSFont.systemFont(ofSize: 10)
-    private static let medium = NSFont.systemFont(ofSize: 12, weight: .semibold)
-    private static let number = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .bold)
+    private static let sparkWindow: TimeInterval = 900
 
     private var groups: [Group] = []
     private var spark: SparkStatus?
     private var sparkSamples: [MinuteSamples<Double?>.Sample] = []
+    var history: UsageHistory?
+    var theme: DocksideTheme = .material
     var now: Date?
     override var isFlipped: Bool { true }
 
@@ -102,7 +110,7 @@ final class UsageOverlayView: NSView {
         let sparkText = spark.map { status in
             let speed = status.speedText.map { "\($0) tokens per second \(isLive(status, at: now) ? "live" : "last")" }
             let model = SparkDrawing.accessibilityText(status, at: now, includesSpeed: false)
-            return ([model, "\(status.lanesTotal) lanes", speed, "last 60 seconds"].compactMap { $0 }).joined(separator: ", ")
+            return ([model, "\(status.lanesTotal) lanes", speed, "last 15 minutes"].compactMap { $0 }).joined(separator: ", ")
         }
         setAccessibilityElement(true)
         setAccessibilityLabel("AI Usage")
@@ -110,44 +118,49 @@ final class UsageOverlayView: NSView {
         needsDisplay = true
     }
 
+    // MARK: Layout
+
     private func columns(for width: CGFloat) -> Int {
-        max(1, min(groups.count + (spark == nil ? 0 : 1), 3, Int((width - 16) / 196)))
+        max(1, min(groups.count + (spark == nil ? 0 : 1), 3, Int((width - 2 * Self.padding + Self.gap) / (200 + Self.gap))))
     }
 
     func fit(maxWidth: CGFloat) -> NSSize {
         let count = min(3, max(1, groups.count + (spark == nil ? 0 : 1)))
-        let width = min(maxWidth, max(330, CGFloat(count) * 200 + 16))
+        let width = min(maxWidth, max(476, CGFloat(count) * 200 + CGFloat(count - 1) * Self.gap + 2 * Self.padding))
         return NSSize(width: width, height: layout(width: width, at: now ?? Date()).height)
     }
 
-    private func layout(width: CGFloat, at now: Date) -> (height: CGFloat, timeline: CGFloat, cards: [NSRect]) {
+    private struct Layout {
+        var height: CGFloat
+        var tiles: [NSRect]
+        var timeline: NSRect?
+    }
+
+    private func tileHeight(_ group: Group) -> CGFloat {
+        // header 20, subtitle 16, chart 80, one 15-point row each for 5h and Fable (or its note), footer 14.
+        9 + 20 + 16 + Self.chartHeight + CGFloat(15 * ((group.fiveHour == nil ? 0 : 1) + 1)) + 14 + 8
+    }
+
+    private func layout(width: CGFloat, at now: Date) -> Layout {
         let columns = columns(for: width)
-        let pad = Self.padding
-        let gap = Self.gap
+        let pad = Self.padding, gap = Self.gap
         let cardWidth = (width - 2 * pad - CGFloat(columns - 1) * gap) / CGFloat(columns)
-        let markers = resetMarkers(at: now, width: width)
-        let timeline: CGFloat = 48 + CGFloat((markers.map(\.tier).max() ?? 0) * 9)
-        var y = 35 + timeline + gap
-        var cards: [NSRect] = []
-        var heights = groups.map { group -> CGFloat in
-            let resets = group.lead?.availableResets(at: now).count ?? 0
-            var height: CGFloat = 118
-            if group.fiveHour != nil { height += 18 }
-            if group.fable != nil { height += 18 }
-            return height + CGFloat(resets * 15)
-        }
-        if let spark { heights.append(164 + CGFloat(min(4, max(0, spark.models.count - 1)) * 14)) }
+        var heights = groups.map(tileHeight)
+        if spark != nil { heights.append(Self.sparkTileHeight) }
+        var y: CGFloat = 36
+        var tiles: [NSRect] = []
         for start in stride(from: 0, to: heights.count, by: columns) {
             let row = heights[start..<min(start + columns, heights.count)]
             let height = row.max() ?? 0
             for (column, _) in row.enumerated() {
-                cards.append(NSRect(x: pad + CGFloat(column) * (cardWidth + gap), y: y,
-                                    width: cardWidth, height: height))
+                tiles.append(NSRect(x: pad + CGFloat(column) * (cardWidth + gap), y: y, width: cardWidth, height: height))
             }
             y += height + gap
         }
-        if heights.isEmpty { y += 26 }
-        return (y + 4, timeline, cards)
+        if heights.isEmpty { return Layout(height: 36 + 26 + 12, tiles: [], timeline: nil) }
+        guard !resetBadges(now: now).isEmpty else { return Layout(height: y - gap + 12, tiles: tiles, timeline: nil) }
+        let timeline = NSRect(x: pad, y: y, width: width - 2 * pad, height: Self.timelineHeight)
+        return Layout(height: timeline.maxY + 12, tiles: tiles, timeline: timeline)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -155,234 +168,460 @@ final class UsageOverlayView: NSView {
         needsDisplay = true
     }
 
+    // MARK: Drawing
+
     override func draw(_ dirtyRect: NSRect) {
         let now = self.now ?? Date()
         let palette = docksidePalette
         let layout = layout(width: bounds.width, at: now)
-        let pad = Self.padding
-        drawText("AI Usage", in: NSRect(x: pad, y: 10, width: 90, height: 21),
-                 font: .systemFont(ofSize: 16, weight: .bold), color: palette.primary)
-        drawText("Even pace · Projection", in: NSRect(x: 104, y: 14, width: bounds.width - 104 - pad, height: 15),
-                 font: Self.small, color: palette.secondary, alignment: .right)
-        drawTimeline(in: NSRect(x: pad, y: 35, width: bounds.width - 2 * pad, height: layout.timeline),
-                     now: now, palette: palette)
-        for (group, rect) in zip(groups, layout.cards) where needsToDraw(rect) {
+        drawHeader(palette: palette)
+        for (group, rect) in zip(groups, layout.tiles) where needsToDraw(rect) {
             drawAccount(group, in: rect, now: now, palette: palette)
         }
-        if let spark, let rect = layout.cards.last {
+        if let spark, layout.tiles.count > groups.count, let rect = layout.tiles.last {
             if dirtyRect.intersects(rect) { drawSpark(spark, in: rect, now: now, palette: palette) }
         } else if groups.isEmpty {
-            drawText("Waiting for usage readings", in: NSRect(x: pad, y: 90, width: bounds.width - 2 * pad, height: 18),
-                     font: Self.medium, color: palette.secondary)
+            drawText("Waiting for usage readings",
+                     in: NSRect(x: Self.padding, y: 44, width: bounds.width - 2 * Self.padding, height: 18),
+                     font: .systemFont(ofSize: 12, weight: .semibold), color: palette.secondary)
         }
+        if let timeline = layout.timeline, needsToDraw(timeline) {
+            drawTimeline(in: timeline, now: now, palette: palette)
+        }
+    }
+
+    private func line(_ text: String, x: CGFloat, centerY: CGFloat, width: CGFloat, font: NSFont, color: NSColor,
+                      alignment: NSTextAlignment = .left) {
+        let height = ceil(font.ascender - font.descender)
+        drawText(text, in: NSRect(x: x, y: centerY - height / 2, width: width, height: height), font: font,
+                 color: color, alignment: alignment)
+    }
+
+    private func stroke(_ path: NSBezierPath, color: NSColor, width: CGFloat, dash: [CGFloat] = []) {
+        path.lineWidth = width
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+        if !dash.isEmpty { path.setLineDash(dash, count: dash.count, phase: 0) }
+        color.setStroke()
+        path.stroke()
+    }
+
+    private func segment(_ from: NSPoint, _ to: NSPoint) -> NSBezierPath {
+        let path = NSBezierPath()
+        path.move(to: from)
+        path.line(to: to)
+        return path
+    }
+
+    private func drawHeader(palette: DocksidePalette) {
+        let pad = Self.padding, centerY: CGFloat = 20
+        let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        let titleWidth = ceil(textSize("AI Usage", font: titleFont).width)
+        line("AI Usage", x: pad, centerY: centerY, width: titleWidth + 2, font: titleFont, color: palette.primary)
+        let small = NSFont.systemFont(ofSize: 10.5)
+        line("week so far vs even pace", x: pad + titleWidth + 8, centerY: centerY, width: 150, font: small,
+             color: palette.secondary)
+        let keys: [(String, NSColor, [CGFloat])] = [("usage", palette.primary, []),
+                                                    ("even pace", palette.secondary, [3, 3]),
+                                                    ("projected", palette.primary, [0.1, 3.4]),
+                                                    ("Fable", palette.fable, [])]
+        let widths = keys.map { 16 + 4 + ceil(textSize($0.0, font: small).width) }
+        var x = bounds.width - pad - widths.reduce(0, +) - 12 * CGFloat(keys.count - 1)
+        for (key, width) in zip(keys, widths) {
+            stroke(segment(NSPoint(x: x + 1, y: centerY), NSPoint(x: x + 15, y: centerY)),
+                   color: key.1, width: 1.8, dash: key.2)
+            line(key.0, x: x + 20, centerY: centerY, width: width - 20 + 2, font: small, color: palette.tertiary)
+            x += width + 12
+        }
+    }
+
+    private func bigNumber(_ digits: String, unit: String?, palette: DocksidePalette, color: NSColor? = nil)
+        -> (text: NSAttributedString, font: NSFont) {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .bold)
+        let text = NSMutableAttributedString()
+        for (index, character) in digits.enumerated() {
+            let last = index == digits.count - 1 && unit != nil
+            text.append(NSAttributedString(string: String(character), attributes: [
+                .font: font, .foregroundColor: color ?? palette.primary, .kern: last ? 1.5 : -0.3]))
+        }
+        if let unit {
+            text.append(NSAttributedString(string: unit, attributes: [
+                .font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: palette.secondary]))
+        }
+        return (text, font)
+    }
+
+    /// The tile's top row: icon, name, optional banked chip, and the big number on the right.
+    private func drawTileHeader(icon: (Group?, NSImage?), name: String, banked: Int, digits: String, unit: String?,
+                                in rect: NSRect, top: CGFloat, palette: DocksidePalette, dim: Bool = false) {
+        let x = rect.minX + Self.inset, right = rect.maxX - Self.inset
+        let centerY = top + 10
+        let big = bigNumber(digits, unit: unit, palette: palette, color: dim ? palette.secondary : nil)
+        let bigSize = big.text.size()
+        big.text.draw(at: NSPoint(x: right - bigSize.width, y: centerY + big.font.capHeight / 2 - big.font.ascender))
+        var cursor = x
+        let box = NSRect(x: x, y: top + 3, width: 14, height: 14)
+        if let group = icon.0, group.icon != nil {
+            cursor += BubblePanel.drawGroupIcon(group, in: box, palette: palette, centered: false)
+        } else if let image = icon.1 {
+            SparkDrawing.drawTinted(image, in: box, color: palette.legible(palette.spark))
+            cursor += 14
+        } else {
+            let color = icon.0?.markerColor(palette) ?? palette.secondary
+            color.withAlphaComponent(0.22).setFill()
+            NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+            line(String(name.prefix(1)).uppercased(), x: box.minX, centerY: box.midY, width: 14,
+                 font: .systemFont(ofSize: 8.5, weight: .bold), color: color, alignment: .center)
+            cursor += 14
+        }
+        cursor += 6
+        let chipFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        let chipText = "↻ \(banked)"
+        let chipWidth = banked > 0 ? ceil(textSize(chipText, font: chipFont).width) + 12 : 0
+        let nameFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        let available = right - bigSize.width - 8 - cursor - (banked > 0 ? chipWidth + 6 : 0)
+        let nameWidth = min(ceil(textSize(name, font: nameFont).width), max(0, available))
+        line(name, x: cursor, centerY: centerY, width: nameWidth + 1, font: nameFont, color: palette.primary)
+        if banked > 0 {
+            let chip = NSRect(x: cursor + nameWidth + 6, y: centerY - 8, width: chipWidth, height: 16)
+            palette.ghostWhite.setFill()
+            NSBezierPath(roundedRect: chip, xRadius: 5, yRadius: 5).fill()
+            line(chipText, x: chip.minX, centerY: chip.midY, width: chipWidth, font: chipFont,
+                 color: palette.secondary, alignment: .center)
+        }
+    }
+
+    private func drawTile(_ rect: NSRect, palette: DocksidePalette) {
+        palette.tile.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
+    }
+
+    private func drawSubtitle(bold: String, rest: String, in rect: NSRect, top: CGFloat, palette: DocksidePalette) {
+        let font = NSFont.systemFont(ofSize: 10.5)
+        let text = NSMutableAttributedString(string: bold, attributes: [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold), .foregroundColor: palette.primary])
+        text.append(NSAttributedString(string: rest, attributes: [.font: font, .foregroundColor: palette.secondary]))
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
+        let height = ceil(font.ascender - font.descender)
+        text.draw(in: NSRect(x: rect.minX + Self.inset, y: top + 36 - 8 + (16 - height) / 2 - 0.5,
+                             width: rect.width - 2 * Self.inset, height: height))
     }
 
     private func drawAccount(_ group: Group, in rect: NSRect, now: Date, palette: DocksidePalette) {
-        drawOverlayTile(rect, palette: palette)
-        let x = rect.minX + 9
-        let width = rect.width - 18
-        let top = rect.minY + 8
-        drawMark(group, in: NSRect(x: x, y: top + 3, width: 13, height: 13), palette: palette)
-        drawText(group.name, in: NSRect(x: x + 19, y: top + 1, width: width - 70, height: 17),
-                 font: Self.medium, color: palette.primary)
+        drawTile(rect, palette: palette)
+        let top = rect.minY + 9
+        let x = rect.minX + Self.inset
+        let width = rect.width - 2 * Self.inset
         let weekly = group.weekly
-        drawText(weekly?.percentageText(at: now) ?? "--",
-                 in: NSRect(x: x + width - 49, y: top - 2, width: 49, height: 22),
-                 font: Self.number, color: palette.primary, alignment: .right)
-        let resetCount = group.lead?.availableResets(at: now).count ?? 0
-        let note = ["Weekly", weekly.flatMap { paceText($0, at: now) },
-                    resetCount > 0 ? "↻\(resetCount) banked" : nil].compactMap { $0 }.joined(separator: " · ")
-        drawText(note, in: NSRect(x: x, y: top + 22, width: width, height: 14),
-                 font: Self.small, color: palette.secondary)
-        let chart = NSRect(x: x + 2, y: top + 41, width: width - 4, height: 45)
-        drawProjection(weekly, in: chart, at: now, color: palette.provider(group.barProvider), palette: palette)
-        let reset = weekly.flatMap { resetText($0, at: now) } ?? "Weekly reset unavailable"
-        drawText(reset, in: NSRect(x: x, y: top + 91, width: width, height: 14),
-                 font: Self.small, color: palette.secondary)
-
-        var y = top + 109
-        for (label, reading, color) in [("5h", group.fiveHour, palette.fiveHour(group.barProvider)),
-                                         ("Fable", group.fable, palette.fable)] {
-            guard let reading else { continue }
-            let percent = reading.percentageText(at: now)
-            drawText(label, in: NSRect(x: x, y: y, width: 31, height: 14), font: Self.small, color: palette.secondary)
-            let bar = NSRect(x: x + 34, y: y + 5, width: max(8, width - 111), height: 5)
-            CockpitDraw.fillBar(bar, fraction: reading.share(at: now) ?? 0, radius: 2.5,
-                                lit: color, ghost: palette.ghost(color))
-            drawText(percent, in: NSRect(x: bar.maxX + 4, y: y, width: 33, height: 14),
-                     font: .monospacedDigitSystemFont(ofSize: 10, weight: .semibold),
-                     color: palette.primary, alignment: .right)
-            drawText(reading.compactReset(at: now) ?? "", in: NSRect(x: x + width - 34, y: y, width: 34, height: 14),
-                     font: Self.small, color: palette.secondary, alignment: .right)
-            y += 18
-        }
-        for reset in group.lead?.availableResets(at: now) ?? [] {
-            drawText(reset.expiryLine, in: NSRect(x: x, y: y, width: width, height: 14),
-                     font: Self.small, color: palette.secondary)
-            y += 15
-        }
-    }
-
-    private func drawProjection(_ reading: UsageReading?, in rect: NSRect, at now: Date,
-                                color: NSColor, palette: DocksidePalette) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        func point(_ x: Double, _ y: Double) -> CGPoint {
-            CGPoint(x: rect.minX + x * rect.width, y: rect.maxY - y * rect.height)
-        }
-        ctx.saveGState()
-        ctx.setLineWidth(0.65)
-        ctx.setStrokeColor(palette.border.cgColor)
-        for level in [0.0, 0.5, 1.0] {
-            ctx.move(to: point(0, level))
-            ctx.addLine(to: point(1, level))
-        }
-        ctx.strokePath()
-        ctx.setStrokeColor(palette.secondary.withAlphaComponent(0.65).cgColor)
-        ctx.setLineDash(phase: 0, lengths: [3, 3])
-        ctx.move(to: point(0, 0))
-        ctx.addLine(to: point(1, 1))
-        ctx.strokePath()
-        if let reading, let elapsed = reading.pace(at: now), let used = reading.share(at: now) {
-            let current = point(elapsed, used)
-            ctx.setFillColor(color.withAlphaComponent(0.18).cgColor)
-            ctx.move(to: point(0, 0))
-            ctx.addLine(to: current)
-            ctx.addLine(to: point(elapsed, 0))
-            ctx.closePath()
-            ctx.fillPath()
-
-            ctx.setStrokeColor(color.cgColor)
-            ctx.setLineDash(phase: 0, lengths: [])
-            ctx.setLineWidth(1.5)
-            ctx.move(to: point(0, 0))
-            ctx.addLine(to: current)
-            ctx.strokePath()
-            if elapsed > 0, elapsed < 1 {
-                let resetProjection = used / elapsed
-                let endX = resetProjection > 1 ? 1 / resetProjection : 1
-                let endpoint = point(endX, min(1, resetProjection))
-                ctx.setLineDash(phase: 0, lengths: [0.5, 3])
-                ctx.setLineCap(.round)
-                ctx.move(to: current)
-                ctx.addLine(to: endpoint)
-                ctx.strokePath()
-            }
-            ctx.setFillColor(color.cgColor)
-            ctx.fillEllipse(in: CGRect(x: current.x - 2.8, y: current.y - 2.8, width: 5.6, height: 5.6))
-        }
-        ctx.restoreGState()
-    }
-
-    private func resetMarkers(at now: Date, width: CGFloat) -> [(x: CGFloat, tier: Int, group: Group)] {
-        let candidates = groups.compactMap { group -> (CGFloat, Group)? in
-            guard let reading = group.weekly, reading.isWeekly, reading.isCurrent(at: now),
-                  let reset = reading.resetsAt else { return nil }
-            let fraction = reset.timeIntervalSince(now) / Self.week
-            guard (0...1).contains(fraction) else { return nil }
-            return (22 + (width - 44) * fraction, group)
-        }.sorted { $0.0 < $1.0 }
-        var lastX: [CGFloat] = []
-        return candidates.map { x, group in
-            let tier = lastX.firstIndex { x - $0 >= 11 } ?? lastX.count
-            if tier == lastX.count { lastX.append(x) } else { lastX[tier] = x }
-            return (x, tier, group)
-        }
-    }
-
-    private func drawTimeline(in rect: NSRect, now: Date, palette: DocksidePalette) {
-        drawOverlayTile(rect, palette: palette)
-        drawText("Weekly resets", in: NSRect(x: rect.minX + 9, y: rect.minY + 4, width: rect.width - 18, height: 15),
-                 font: Self.medium, color: palette.primary)
-        let baseY = rect.maxY - 17
-        let origin = rect.minX + 10
-        let width = rect.width - 20
-        CockpitDraw.roundTick(from: NSPoint(x: origin, y: baseY), to: NSPoint(x: origin + width, y: baseY),
-                              width: 1, color: palette.border)
-        for day in 0...7 {
-            let x = origin + CGFloat(day) / 7 * width
-            CockpitDraw.roundTick(from: NSPoint(x: x, y: baseY - 2), to: NSPoint(x: x, y: baseY + 2),
-                                  width: 0.8, color: palette.secondary)
-            let date = now.addingTimeInterval(Double(day) * 86400)
-            let label = day == 0 ? "Now" : day == 7 ? "+7d" : date.formatted(.dateTime.weekday(.abbreviated))
-            let labelWidth = min(38, width / 7)
-            let left = day == 0 ? x - 4 : day == 7 ? x + 4 - labelWidth : x - labelWidth / 2
-            drawText(label, in: NSRect(x: left, y: baseY + 3, width: labelWidth, height: 13),
-                     font: Self.small, color: palette.secondary,
-                     alignment: day == 0 ? .left : day == 7 ? .right : .center)
-        }
-        for marker in resetMarkers(at: now, width: bounds.width) {
-            let y = baseY - 8 - CGFloat(marker.tier * 9)
-            let color = marker.group.markerColor(palette)
-            CockpitDraw.roundTick(from: NSPoint(x: marker.x, y: y), to: NSPoint(x: marker.x, y: baseY),
-                                  width: 0.6, color: color.withAlphaComponent(0.45))
-            let mark = NSRect(x: marker.x - 3.5, y: y - 3.5, width: 7, height: 7)
-            palette.plate.setFill()
-            NSBezierPath(ovalIn: mark.insetBy(dx: -1, dy: -1)).fill()
-            drawMark(marker.group, in: mark, palette: palette)
-        }
-    }
-
-    private func drawMark(_ group: Group, in rect: NSRect, palette: DocksidePalette) {
-        if let icon = group.icon, let image = BubblePanel.AccountIcon.images[icon] {
-            if let tint = group.iconTint(palette) {
-                SparkDrawing.drawTinted(image, in: rect, color: tint)
-            } else {
-                image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-            }
+        let share = weekly?.share(at: now)
+        let digits = share == nil ? "--" : String(format: "%.0f", locale: .current, weekly?.used ?? 0)
+        drawTileHeader(icon: (group, nil), name: group.name, banked: group.lead?.availableResets(at: now).count ?? 0,
+                       digits: digits, unit: share == nil ? nil : "%", in: rect, top: top, palette: palette,
+                       dim: share == nil)
+        let verdict = weekly?.verdictLine(at: now)
+        let landing = weekly.flatMap { landingText($0, at: now) }
+        if verdict == nil && landing == nil {
+            drawSubtitle(bold: "No weekly window", rest: "", in: rect, top: top, palette: palette)
         } else {
-            group.markerColor(palette).setFill()
-            NSBezierPath(ovalIn: rect).fill()
+            drawSubtitle(bold: verdict ?? "", rest: landing.map { (verdict == nil ? "" : " → ") + $0 } ?? "",
+                         in: rect, top: top, palette: palette)
         }
+        let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
+        drawTrajectory(group, in: chart, now: now, palette: palette)
+
+        var rowTop = chart.maxY
+        if let fiveHour = group.fiveHour {
+            drawBulletRow("5h", reading: fiveHour, color: palette.fiveHour(group.barProvider), x: x, width: width,
+                          top: rowTop, extra: fiveHour.resetLine(at: now) ?? "", now: now, palette: palette)
+            rowTop += 15
+        }
+        if let fable = group.fable {
+            var extra = ""
+            if let used = fable.used, let pace = weekly?.pace(at: now) ?? fable.pace(at: now), fable.isCurrent(at: now) {
+                let delta = Int((abs(used - pace * 100)).rounded())
+                extra = (delta == 0 ? "·" : used >= pace * 100 ? "▲\(delta)" : "▼\(delta)") + " pace"
+            }
+            drawBulletRow("Fable", reading: fable, color: palette.fable, x: x, width: width, top: rowTop,
+                          extra: extra, now: now, palette: palette)
+        } else {
+            let resets = group.lead?.availableResets(at: now) ?? []
+            let note = resets.first.map { "↻ \($0.title) expires " + resets.map(\.expiryDateText).joined(separator: ", ") }
+                ?? "No Fable window"
+            line(note, x: x, centerY: rowTop + 7.5, width: width, font: .systemFont(ofSize: 10.5), color: palette.secondary)
+        }
+        rowTop += 15
+        let reset = weekly.flatMap { resetFooter($0, at: now) } ?? "Weekly reset unavailable"
+        line(reset, x: x, centerY: rowTop + 8, width: width, font: .systemFont(ofSize: 10), color: palette.tertiary)
     }
+
+    /// "5h" or "Fable" row: label, 59-point bullet bar with its pace needle, bold percent, muted note.
+    private func drawBulletRow(_ label: String, reading: UsageReading, color: NSColor, x: CGFloat, width: CGFloat,
+                               top: CGFloat, extra: String, now: Date, palette: DocksidePalette) {
+        let centerY = top + 7.5
+        let small = NSFont.systemFont(ofSize: 10.5)
+        line(label, x: x, centerY: centerY, width: 30, font: small, color: palette.secondary)
+        let barWidth = width - 30 - 46 - 30 - 15
+        let bar = NSRect(x: x + 35, y: centerY - 2.5, width: barWidth, height: 5)
+        drawBullet(reading, in: bar, color: color, now: now, palette: palette)
+        line(reading.percentageText(at: now), x: bar.maxX + 5, centerY: centerY, width: 30,
+             font: .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold), color: palette.primary, alignment: .right)
+        line(extra, x: x + width - 46, centerY: centerY, width: 46,
+             font: .monospacedDigitSystemFont(ofSize: 10, weight: .regular), color: palette.tertiary, alignment: .right)
+    }
+
+    private func drawBullet(_ reading: UsageReading, in bar: NSRect, color: NSColor, now: Date, palette: DocksidePalette) {
+        let path: NSBezierPath
+        switch theme {
+        case .material: path = CockpitDraw.barPath(bar, segments: 1, gap: 0, rounded: false)
+        case .glass: path = CockpitDraw.barPath(bar, segments: 1, gap: 0, rounded: true)
+        case .ticks: path = CockpitDraw.barPath(bar, segments: 10, gap: 1.2, rounded: true)
+        case .pixel: path = CockpitDraw.barPath(bar, segments: 10, gap: 1.7, rounded: false)
+        }
+        let pace = reading.pace(at: now)
+        CockpitDraw.fillUsageBar(bar, clip: path, share: reading.share(at: now) ?? 0, pace: pace, lit: color,
+                                 ghost: palette.ghost(color), zone: palette.paceZone(color))
+        guard let pace else { return }
+        CockpitDraw.paceNeedle(x: bar.minX + min(bar.width - 1, max(1, bar.width * pace)), centerY: bar.midY,
+                               height: 11, width: 2, palette: palette)
+    }
+
+    // MARK: Trajectory chart
+
+    private func drawTrajectory(_ group: Group, in rect: NSRect, now: Date, palette: DocksidePalette) {
+        let width = rect.width, plotTop: CGFloat = 5, plotHeight: CGFloat = 60
+        func x(_ t: Double) -> CGFloat { rect.minX + CGFloat(t) * width }
+        func y(_ v: Double) -> CGFloat { rect.minY + plotTop + plotHeight - CGFloat(v) * plotHeight }
+        stroke(segment(NSPoint(x: rect.minX, y: y(1)), NSPoint(x: rect.maxX, y: y(1))), color: palette.border, width: 0.75)
+        stroke(segment(NSPoint(x: rect.minX, y: y(0.5)), NSPoint(x: rect.maxX, y: y(0.5))), color: palette.border,
+               width: 0.75, dash: [1, 3])
+        stroke(segment(NSPoint(x: rect.minX, y: y(0)), NSPoint(x: rect.maxX, y: y(0))), color: palette.border, width: 0.75)
+        guard let weekly = group.weekly, let reset = weekly.resetsAt, let duration = weekly.duration,
+              let elapsed = weekly.pace(at: now), let used = weekly.share(at: now) else { return }
+        let color = palette.provider(group.barProvider)
+        let start = reset.addingTimeInterval(-duration)
+        let letters = Array("SMTWTFS")
+        for index in 0..<7 {
+            let day = start.addingTimeInterval(Double(index) * 86400)
+            let weekday = Calendar.current.component(.weekday, from: day) - 1
+            line(String(letters[weekday]), x: x((Double(index) + 0.5) / 7) - 8, centerY: rect.minY + 72.5, width: 16,
+                 font: .systemFont(ofSize: 8, weight: .medium), color: palette.tertiary, alignment: .center)
+            if index > 0 {
+                stroke(segment(NSPoint(x: x(Double(index) / 7), y: y(0)), NSPoint(x: x(Double(index) / 7), y: y(0) + 3)),
+                       color: palette.border, width: 1)
+            }
+        }
+        stroke(segment(NSPoint(x: x(0), y: y(0)), NSPoint(x: x(1), y: y(1))),
+               color: palette.secondary.withAlphaComponent(0.8), width: 1, dash: [3, 3])
+        stroke(segment(NSPoint(x: x(elapsed), y: rect.minY + plotTop), NSPoint(x: x(elapsed), y: rect.minY + plotTop + plotHeight)),
+               color: palette.border, width: 0.75)
+
+        func series(_ key: String, _ reading: UsageReading, endShare: Double) -> [(Double, Double)] {
+            let saved = reading.resetsAt.flatMap { date in
+                history?.points(key: key, resetsAt: date, duration: reading.duration ?? duration)
+            } ?? []
+            return [(0, 0)] + saved.filter { $0.x > 0 && $0.x < elapsed - 0.002 }.map { ($0.x, $0.y) } + [(elapsed, endShare)]
+        }
+        func path(_ points: [(Double, Double)]) -> NSBezierPath {
+            let path = NSBezierPath()
+            for (index, point) in points.enumerated() {
+                let target = NSPoint(x: x(point.0), y: y(point.1))
+                if index == 0 { path.move(to: target) } else { path.line(to: target) }
+            }
+            return path
+        }
+        let usage = series(group.key, weekly, endShare: used)
+        let area = path(usage)
+        area.line(to: NSPoint(x: x(elapsed), y: y(0)))
+        area.line(to: NSPoint(x: x(0), y: y(0)))
+        area.close()
+        color.withAlphaComponent(0.16).setFill()
+        area.fill()
+
+        var end: (Double, Double)?
+        if elapsed >= 0.02, used > 0 {
+            let projected = used / elapsed
+            end = projected >= 1 ? (elapsed / used, 1) : (1, projected)
+            if let end, end.0 > elapsed + 0.005 {
+                stroke(segment(NSPoint(x: x(elapsed), y: y(used)), NSPoint(x: x(end.0), y: y(end.1))),
+                       color: color, width: 1.7, dash: [0.5, 3.4])
+            }
+        }
+        if let fable = group.fable, let fableShare = fable.share(at: now) {
+            stroke(path(series(group.key + "#fable", fable, endShare: fableShare)), color: palette.fable, width: 1.5)
+            palette.fable.setFill()
+            NSBezierPath(ovalIn: NSRect(x: x(elapsed) - 2.3, y: y(fableShare) - 2.3, width: 4.6, height: 4.6)).fill()
+        }
+        stroke(path(usage), color: color, width: 2)
+        if let end, end.0 > elapsed + 0.005 {
+            let ring = NSBezierPath(ovalIn: NSRect(x: x(end.0) - 2.6, y: y(end.1) - 2.6, width: 5.2, height: 5.2))
+            palette.plate.setFill()
+            ring.fill()
+            stroke(ring, color: color, width: 1.4)
+        }
+        let dot = NSBezierPath(ovalIn: NSRect(x: x(elapsed) - 3, y: y(used) - 3, width: 6, height: 6))
+        color.setFill()
+        dot.fill()
+        stroke(dot, color: palette.primary, width: 1)
+    }
+
+    // MARK: Spark
 
     private func drawSpark(_ status: SparkStatus, in rect: NSRect, now: Date, palette: DocksidePalette) {
-        drawOverlayTile(rect, palette: palette)
-        let x = rect.minX + 9
-        let width = rect.width - 18
-        let titleY = rect.minY + 9
-        let color = palette.spark
-        SparkDrawing.drawTinted(BubblePanel.AccountIcon.images[.spark],
-                                in: NSRect(x: x, y: titleY + 1, width: 13, height: 13), color: color)
-        drawText("Spark", in: NSRect(x: x + 19, y: titleY, width: width - 19, height: 16),
-                 font: Self.medium, color: palette.primary)
-        drawText(status.models.first ?? "Model unavailable",
-                 in: NSRect(x: x, y: titleY + 19, width: width, height: 14), font: Self.small, color: palette.secondary)
-        let extraModels = status.models.dropFirst().prefix(4)
-        for (index, model) in extraModels.enumerated() {
-            drawText(model, in: NSRect(x: x, y: titleY + 33 + CGFloat(index * 14), width: width, height: 14),
-                     font: Self.small, color: palette.secondary)
-        }
-        let y = titleY + CGFloat(extraModels.count * 14)
+        drawTile(rect, palette: palette)
+        let top = rect.minY + 9
+        let x = rect.minX + Self.inset
+        let width = rect.width - 2 * Self.inset
         let live = isLive(status, at: now)
-        let speed = status.speedText.map { "\($0) tok/s · \(live ? "live" : "last")" } ?? "tok/s unavailable"
-        drawText(speed, in: NSRect(x: x, y: y + 36, width: width, height: 16),
-                 font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), color: palette.legible(color))
-        let range = 0...max(1, sparkSamples.compactMap(\.value).max() ?? 0)
-        drawMinuteChart(sparkSamples, now: now, range: range, in: NSRect(x: x, y: y + 57, width: width, height: 30),
-                        color: color, palette: palette, flipped: true)
-        drawText("Last 60 seconds", in: NSRect(x: x, y: y + 89, width: width, height: 14),
-                 font: Self.small, color: palette.secondary)
-        let displayed = min(status.lanesTotal, 16)
-        let owned = min(status.lanesOurs, displayed)
-        let laneWidth = (width - CGFloat(displayed - 1) * 2) / CGFloat(displayed)
-        for lane in 0..<displayed {
-            let available = status.reachable && !status.isStale(at: now)
-            let fill = lane < status.running && available ? color : lane < owned ? palette.ghost(color) : palette.track
-            let frame = NSRect(x: x + CGFloat(lane) * (laneWidth + 2), y: y + 109, width: laneWidth, height: 9)
-            fill.setFill()
-            NSBezierPath(roundedRect: frame, xRadius: 2, yRadius: 2).fill()
-        }
-        let lanes = "\(status.stateText(at: now)) · \(status.waiting) waiting"
-        drawText(lanes, in: NSRect(x: x, y: y + 123, width: width, height: 14),
-                 font: Self.small, color: palette.secondary)
+        drawTileHeader(icon: (nil, BubblePanel.AccountIcon.images[.spark]), name: "Spark", banked: 0,
+                       digits: status.reachable ? status.speedText ?? "--" : "--",
+                       unit: status.reachable && status.speedText != nil ? "tok/s" : nil, in: rect, top: top,
+                       palette: palette, dim: !live)
+        let model = status.models.first ?? "Model unavailable"
+        drawSubtitle(bold: model, rest: " · \(status.stateText(at: now)) · \(status.waiting) waiting", in: rect,
+                     top: top, palette: palette)
+
+        let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
+        let plot = NSRect(x: chart.minX, y: chart.minY + 5, width: width, height: 60)
+        let peak = max(10, (sparkSamples.compactMap(\.value).max() ?? 0) * 1.15)
+        drawMinuteChart(sparkSamples, now: now, range: 0...peak, in: plot, color: palette.spark, palette: palette,
+                        flipped: true, window: Self.sparkWindow, levels: [0, 1])
+        let label = NSFont.systemFont(ofSize: 8, weight: .medium)
+        line("−15 min", x: chart.minX, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary)
+        line("tok/s", x: chart.midX - 25, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary,
+             alignment: .center)
+        line("now", x: chart.maxX - 30, centerY: chart.minY + 72.5, width: 30, font: label, color: palette.tertiary,
+             alignment: .right)
+
+        let small = NSFont.systemFont(ofSize: 10.5)
+        var rowTop = chart.maxY
+        line("Lanes", x: x, centerY: rowTop + 7.5, width: 30, font: small, color: palette.secondary)
+        let available = status.reachable && !status.isStale(at: now)
+        SparkDrawing.drawLaneRow(status, in: NSRect(x: x + 35, y: rowTop + 3.5, width: width - 35, height: 8), gap: 3,
+                                 shareGap: 4, rounded: theme == .glass || theme == .ticks, palette: palette,
+                                 running: available ? status.running : 0)
+        rowTop += 15
         let ours = min(status.lanesOurs, status.lanesTotal)
-        drawText("\(ours) owned · \(status.lanesTotal - ours) shared",
-                 in: NSRect(x: x, y: y + 138, width: width, height: 14), font: Self.small, color: palette.secondary)
+        line("\(ours) ours · \(status.lanesTotal - ours) shared", x: x, centerY: rowTop + 7.5, width: width - 50,
+             font: small, color: palette.secondary)
+        let word = live ? "live" : "last"
+        let wordWidth = ceil(textSize(word, font: small).width)
+        line(word, x: x + width - wordWidth, centerY: rowTop + 7.5, width: wordWidth + 2, font: small, color: palette.secondary)
+        (live ? palette.spark : palette.secondary.withAlphaComponent(0.5)).setFill()
+        NSBezierPath(ovalIn: NSRect(x: x + width - wordWidth - 10, y: rowTop + 4.5, width: 6, height: 6)).fill()
+        rowTop += 15
+        line(checkedText(status, at: now), x: x, centerY: rowTop + 8, width: width, font: .systemFont(ofSize: 10),
+             color: palette.tertiary)
     }
+
+    private func checkedText(_ status: SparkStatus, at now: Date) -> String {
+        guard let checked = status.checkedAt else { return "Not checked yet" }
+        let seconds = max(0, Int(now.timeIntervalSince(checked)))
+        return seconds < 60 ? "Checked \(seconds) s ago" : "Checked \(seconds / 60) min ago"
+    }
+
+    // MARK: Weekly resets timeline
+
+    private func resetBadges(now: Date) -> [(group: Group, hours: Double)] {
+        groups.compactMap { group in
+            guard let reading = group.weekly, reading.isWeekly || reading.duration == Self.week, reading.isCurrent(at: now),
+                  let reset = reading.resetsAt else { return nil }
+            let hours = reset.timeIntervalSince(now) / 3600
+            return (0...168).contains(hours) ? (group, hours) : nil
+        }.sorted { $0.hours < $1.hours }
+    }
+
+    /// "now", then the real weekday of each of the next seven days.
+    func timelineLabels(from now: Date) -> [String] {
+        (0...7).map { $0 == 0 ? "now" : now.addingTimeInterval(Double($0) * 86400).formatted(.dateTime.weekday(.abbreviated)) }
+    }
+
+    private func drawTimeline(in strip: NSRect, now: Date, palette: DocksidePalette) {
+        stroke(segment(NSPoint(x: strip.minX, y: strip.minY + 0.25), NSPoint(x: strip.maxX, y: strip.minY + 0.25)),
+               color: palette.border, width: 0.5)
+        let caption = NSAttributedString(string: "WEEKLY RESETS", attributes: [
+            .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold), .foregroundColor: palette.tertiary, .kern: 0.6])
+        caption.draw(at: NSPoint(x: strip.maxX - caption.size().width + 0.6, y: strip.minY + 5))
+
+        let x0 = strip.minX + 12, x1 = strip.maxX - 12, axisY = strip.minY + 37
+        func x(_ hours: Double) -> CGFloat { x0 + (x1 - x0) * CGFloat(hours / 168) }
+        stroke(segment(NSPoint(x: x0, y: axisY), NSPoint(x: x1, y: axisY)), color: palette.border, width: 1)
+        let font = NSFont.systemFont(ofSize: 8.5, weight: .medium)
+        let labels = timelineLabels(from: now)
+        for day in 0...7 {
+            let tick = x(Double(day * 24))
+            stroke(segment(NSPoint(x: tick, y: axisY - 3), NSPoint(x: tick, y: axisY + 3)), color: palette.border, width: 1)
+            let label = labels[day]
+            switch day {
+            case 0: line(label, x: tick, centerY: strip.minY + 47.5, width: 40, font: font, color: palette.tertiary)
+            case 7: line(label, x: tick - 40, centerY: strip.minY + 47.5, width: 40, font: font, color: palette.tertiary,
+                         alignment: .right)
+            default: line(label, x: tick - 20, centerY: strip.minY + 47.5, width: 40, font: font, color: palette.tertiary,
+                          alignment: .center)
+            }
+        }
+
+        let badges = resetBadges(now: now)
+        let spacing: CGFloat = 22
+        var positions = badges.map { x($0.hours) }
+        for index in positions.indices.dropFirst() { positions[index] = max(positions[index], positions[index - 1] + spacing) }
+        if let last = positions.indices.last {
+            positions[last] = min(positions[last], strip.maxX - 10)
+            for index in positions.indices.reversed().dropFirst() { positions[index] = min(positions[index], positions[index + 1] - spacing) }
+        }
+        for (badge, position) in zip(badges, positions) {
+            stroke(segment(NSPoint(x: x(badge.hours), y: axisY), NSPoint(x: position, y: strip.minY + 29)),
+                   color: palette.secondary, width: 1)
+        }
+        for (badge, position) in zip(badges, positions) {
+            let center = NSPoint(x: position, y: strip.minY + 19)
+            let circle = NSBezierPath(ovalIn: NSRect(x: center.x - 10, y: center.y - 10, width: 20, height: 20))
+            palette.tileSolid.setFill()
+            circle.fill()
+            stroke(NSBezierPath(ovalIn: NSRect(x: center.x - 10.375, y: center.y - 10.375, width: 20.75, height: 20.75)),
+                   color: palette.border, width: 0.75)
+            let box = NSRect(x: center.x - 5.5, y: center.y - 5.5, width: 11, height: 11)
+            if badge.group.icon != nil {
+                BubblePanel.drawGroupIcon(badge.group, in: box, palette: palette, centered: true)
+            } else {
+                badge.group.markerColor(palette).setFill()
+                NSBezierPath(ovalIn: box.insetBy(dx: 1, dy: 1)).fill()
+            }
+        }
+    }
+
+    // MARK: Text
 
     private func isLive(_ status: SparkStatus, at now: Date) -> Bool {
         status.reachable && status.running > 0 && !status.isStale(at: now)
             && (status.tpsAt ?? status.checkedAt).map { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) } != false
+    }
+
+    private static let dayHour = formatter("EEEj")
+    private static let dayTime = formatter("EEEjmm")
+
+    private static func formatter(_ template: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate(template)
+        return formatter
+    }
+
+    /// "full Fri 8 PM" when use at its current pace reaches 100% before the reset, else "lands 62%".
+    private func landingText(_ reading: UsageReading, at now: Date) -> String? {
+        guard let used = reading.share(at: now), let elapsed = reading.pace(at: now), elapsed >= 0.02,
+              let reset = reading.resetsAt, let duration = reading.duration else { return nil }
+        let projected = used / elapsed
+        guard projected > 1 else { return "lands \(Int((projected * 100).rounded()))%" }
+        let full = reset.addingTimeInterval(-duration).addingTimeInterval(duration * elapsed / used)
+        return "full " + Self.dayHour.string(from: full)
+    }
+
+    private func resetFooter(_ reading: UsageReading, at now: Date) -> String? {
+        guard reading.isCurrent(at: now), let date = reading.resetsAt else { return nil }
+        let at = Calendar.current.isDate(date, inSameDayAs: now)
+            ? date.formatted(.dateTime.hour().minute()) : Self.dayTime.string(from: date)
+        return "Week resets \(at)" + (reading.resetLine(at: now).map { " · \($0)" } ?? "")
     }
 
     private func resetText(_ reading: UsageReading, at now: Date) -> String? {

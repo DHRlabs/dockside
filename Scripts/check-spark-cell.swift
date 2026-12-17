@@ -378,7 +378,10 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         }
 
         // At the shortest Dock the compact bolt sits wholly above the speed readout.
-        let shortDock = DockLocation(frame: NSRect(x: 367, y: 4, width: 400, height: 32), orientation: .bottom,
+        // Just under the width the normal cells need at 32 points, so the Dock selects the compact stage.
+        let normalNeed = BubblePanel.normalLayout(height: 32, count: BubblePanel.groups(readings).count + 1).width
+        let shortDock = DockLocation(frame: NSRect(x: normalNeed.rounded(.down) + 11, y: 4, width: 400, height: 32),
+                                     orientation: .bottom,
                                      screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900), backingScale: 2)
         let shortPlacement = BubblePanel.placement(at: shortDock, previous: nil, readings: readings, hasSpark: true)
         let shortMeters = UsageMetersView(frame: NSRect(origin: .zero, size: shortPlacement.frame.size))
@@ -403,7 +406,7 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
             if inked && !inRun { runs += 1 }
             inRun = inked
         }
-        check(shortPlacement.stage == .compact, "A 32pt Dock at 355pt selects the compact stage, got \(shortPlacement.stage)")
+        check(shortPlacement.stage == .compact, "A 32pt Dock just under the normal width selects the compact stage, got \(shortPlacement.stage)")
         check(runs == 4, "32pt compact Spark keeps bolt, speed, unit and lanes apart (\(scheme)), found \(runs) rows of ink")
         let sparkGreen = DocksidePalette(dark: dark).spark.usingColorSpace(.sRGB)!
         check(sparkGreen.greenComponent > sparkGreen.redComponent && sparkGreen.greenComponent > sparkGreen.blueComponent,
@@ -419,7 +422,7 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         let image = render(hover.card, dark: dark)
         try write(image, name: "hover-\(scheme)", to: directory)
         let info = hover.card.accessibilityValue() as? String ?? ""
-        check(info.contains(model) && info.contains("8") && info.contains("last 60 seconds"),
+        check(info.contains(model) && info.contains("8") && info.contains("last 15 minutes"),
               "Spark overlay exposes model, occupancy and its minute history (\(scheme))")
         hover.update([readings[3]], spark: eight, sparkSamples: [])
         check(render(hover.card, dark: dark).tiffRepresentation != image.tiffRepresentation,

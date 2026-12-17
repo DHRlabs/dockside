@@ -39,6 +39,8 @@ struct DocksidePalette {
     var track: NSColor { hairline(dark: 0.16, light: 0.14) }
     var buttonHighlight: NSColor { hairline(dark: 0.08, light: 0.06) }
     var tile: NSColor { hairline(dark: 0.06, light: 0.035) }
+    /// The tile color flattened onto the plate, for badges that must hide what is behind them.
+    var tileSolid: NSColor { Self.mix(plate, dark ? .white : .black, Double(tile.alphaComponent)) }
     var fable: NSColor { pair(0x7F74F2, 0x5B4FD6) }
     /// NVIDIA green; the light value holds 3:1 against the light plate.
     var spark: NSColor { pair(0x76B900, 0x568A00) }
@@ -123,6 +125,8 @@ struct DocksidePalette {
 
     /// An unlit instrument keeps its own gauge color at low alpha.
     func ghost(_ color: NSColor) -> NSColor { color.withAlphaComponent(dark ? 0.22 : 0.25) }
+    /// The zone a bullet bar shades up to the even-pace mark.
+    func paceZone(_ color: NSColor) -> NSColor { color.withAlphaComponent(dark ? 0.36 : 0.28) }
 
     func memory(_ stage: MemoryTankStage?) -> NSColor {
         switch stage {

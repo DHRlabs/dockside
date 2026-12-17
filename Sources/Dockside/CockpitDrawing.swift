@@ -37,4 +37,79 @@ enum CockpitDraw {
         color.setFill()
         NSRect(x: x - 0.375, y: 10 * s, width: 0.75, height: max(0, height - 20 * s)).fill()
     }
+
+    /// The bar's silhouette: one continuous bar (a pill when `rounded`) or `segments` blocks, whose corners
+    /// are a subtle 30 percent of the smaller side, never a full circle.
+    static func barPath(_ rect: NSRect, segments: Int, gap: CGFloat, rounded: Bool) -> NSBezierPath {
+        let path = NSBezierPath()
+        guard segments > 1 else {
+            let radius = rounded ? rect.height / 2 : 0
+            path.append(NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius))
+            return path
+        }
+        let width = (rect.width - gap * CGFloat(segments - 1)) / CGFloat(segments)
+        let radius = rounded ? min(width, rect.height) * 0.3 : 0
+        for index in 0..<segments {
+            let block = NSRect(x: rect.minX + CGFloat(index) * (width + gap), y: rect.minY,
+                               width: width, height: rect.height)
+            path.append(NSBezierPath(roundedRect: block, xRadius: radius, yRadius: radius))
+        }
+        return path
+    }
+
+    /// A crisp white pace needle with rounded caps and a soft dark halo so it reads on light and glass plates.
+    static func paceNeedle(x: CGFloat, centerY: CGFloat, height: CGFloat, width: CGFloat, palette: DocksidePalette) {
+        let needle = NSRect(x: x - width / 2, y: centerY - height / 2, width: width, height: height)
+        let halo = needle.insetBy(dx: -width * 0.35, dy: -width * 0.35)
+        NSColor.black.withAlphaComponent(palette.dark ? 0.5 : 0.35).setFill()
+        NSBezierPath(roundedRect: halo, xRadius: halo.width / 2, yRadius: halo.width / 2).fill()
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: needle, xRadius: width / 2, yRadius: width / 2).fill()
+    }
+
+    /// Ghost track, lit fill, and a brighter stretch where use runs past the even-pace mark, clipped to `clip`.
+    static func fillUsageBar(_ rect: NSRect, clip: NSBezierPath, share: Double, pace: Double?,
+                             lit: NSColor, ghost: NSColor, zone: NSColor? = nil) {
+        NSGraphicsContext.saveGraphicsState()
+        clip.addClip()
+        ghost.setFill()
+        rect.fill()
+        if let zone, let pace {
+            zone.setFill()
+            NSRect(x: rect.minX, y: rect.minY, width: rect.width * pace, height: rect.height).fill()
+        }
+        lit.setFill()
+        NSRect(x: rect.minX, y: rect.minY, width: rect.width * share, height: rect.height).fill()
+        if let pace, share > pace {
+            DocksidePalette.mix(lit, .white, 0.3).setFill()
+            NSRect(x: rect.minX + rect.width * pace, y: rect.minY,
+                   width: rect.width * (share - pace), height: rect.height).fill()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// A bold tabular number with a small muted unit on the same baseline, centered on `centerX`.
+/// Shrinks to fit `width` instead of letting the unit grow.
+func drawBigNumber(_ digits: String, unit: String?, centerX: CGFloat, baseline: CGFloat, width: CGFloat,
+                   scale s: CGFloat, color: NSColor, unitColor: NSColor, digitSize: CGFloat, unitSize: CGFloat,
+                   digitWeight: NSFont.Weight = .bold, kern: CGFloat = -0.4) {
+    var fit: CGFloat = 1
+    while true {
+        let digitFont = NSFont.monospacedDigitSystemFont(ofSize: digitSize * s * fit, weight: digitWeight)
+        let unitFont = NSFont.systemFont(ofSize: unitSize * s * fit, weight: .semibold)
+        let text = NSMutableAttributedString(string: digits, attributes: [
+            .font: digitFont, .foregroundColor: color, .kern: kern * s * fit])
+        if let unit {
+            text.append(NSAttributedString(string: unit, attributes: [.font: unitFont, .foregroundColor: unitColor,
+                                                                      .kern: 0]))
+        }
+        let size = text.size()
+        if size.width > width, fit > 0.5 {
+            fit -= 0.05
+            continue
+        }
+        text.draw(at: NSPoint(x: centerX - size.width / 2, y: baseline + digitFont.descender))
+        return
+    }
 }

@@ -99,20 +99,21 @@ struct CompactLayoutCheck {
         assert(keyed.map(\.name) == ["Work", "Work 5h"])
         assert(keyed.allSatisfy { $0.weekly != nil && $0.fiveHour == nil })
 
-        // Normal geometry, from the spec at 48, 50 and 58 points.
-        for (height, column, inset, gap, total): (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) in
-            [(48, 68, 12, 9, 323), (50, 69, 13, 9, 329), (58, 76, 15, 10, 364)] {
+        // Normal geometry: a 62-point column, 13-point inset and 16-point gap at a 50-point Dock, scaled by height / 50.
+        for height: CGFloat in [48, 50, 58] {
             let layout = BubblePanel.normalLayout(height: height, count: 4)
-            assert(layout.columnWidth == column && layout.inset == inset && layout.gap == gap && layout.width == total,
-                   "\(height)pt: \(layout)")
             let s = min(1.16, height / 50)
-            let space = layout.columnWidth - 16 * s
-            let percentFont = fittedMeterFont("100%", width: space, size: 20 * s, weight: .bold)
-            assert(ceil(textSize("100%", font: percentFont).width) <= space,
-                   "\(height)pt percent column must fit a bold 100%")
+            assert(abs(layout.columnWidth - 62 * s) <= 0.25 && abs(layout.inset - 13 * s) <= 0.25
+                   && abs(layout.gap - 16 * s) <= 0.25 && abs(layout.width - (2 * 13 + 4 * 62 + 3 * 16) * s) <= 2,
+                   "\(height)pt: \(layout)")
+            let big = NSAttributedString(string: "100", attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 19 * s, weight: .bold)])
+            let unit = NSAttributedString(string: "%", attributes: [.font: NSFont.systemFont(ofSize: 10 * s, weight: .semibold)])
+            assert(big.size().width + unit.size().width <= layout.columnWidth,
+                   "\(height)pt column must fit a bold 100 with its small percent sign")
         }
         let normal = BubblePanel.normalMinimum(height: 58, count: groups.count)
-        assert(normal == 364)
+        assert(abs(normal - (2 * 13 + CGFloat(groups.count) * 62 + CGFloat(groups.count - 1) * 16) * 1.16) <= 2)
 
         let compact = BubblePanel.compactMeterLayout(available: 194, count: 4)!
         assert(BubblePanel.compactMinimum(count: 4) == 194)
@@ -181,8 +182,8 @@ struct CompactLayoutCheck {
                                  label: "Show Desktop", tooltip: "", enabled: true, toggled: false,
                                  symbol: nil, registrationOrder: 0)
         _ = NSApplication.shared
-        // At 2x, 50.26pt becomes 50.5pt and needs 329pt for the full normal layout.
-        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(328, .compact, 224), (329, .normal, 329)] {
+        // At 2x, 50.26pt becomes 50.5pt and needs 324pt for the full normal layout.
+        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(323, .compact, 224), (324, .normal, 324)] {
             let dock = DockLocation(frame: NSRect(x: available + 12, y: 4, width: 400, height: 50.26),
                                     orientation: .bottom, screenFrame: NSRect(x: 0, y: 0, width: 1200, height: 800),
                                     backingScale: 2)
@@ -372,7 +373,7 @@ struct CompactLayoutCheck {
         let groups = BubblePanel.groups(readings)
         assert(groups.map(\.icon) == [.claude, .claude, .claude, .codex, .antigravity, nil])
         assert(groups[1].provider == .feed(colorHex: "#267A54"))
-        let panel = BubblePanel()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
         panel.update(readings)
         let bubble = panel.checkBubble
         let view = bubble.checkMeters
@@ -396,7 +397,7 @@ struct CompactLayoutCheck {
                 func header(_ index: Int) -> NSRect {
                     let start = inset + CGFloat(index) * cellStep
                     return compact ? NSRect(x: start, y: 32, width: cellWidth, height: 17)
-                        : NSRect(x: start, y: 25, width: 15, height: 23)
+                        : NSRect(x: start, y: 32, width: 14, height: 15)
                 }
                 let claude = DocksidePalette.rgb(0xD97757)
                 assert(containsColor(claude, in: rendered, region: header(0), minimumAlpha: 0.9))
@@ -522,7 +523,7 @@ struct CompactLayoutCheck {
                           resetsAt: now.addingTimeInterval(5 * 86400), observedAt: now,
                           stateIsOK: true, account: "feed:\(name)", isWeekly: true, bankedResets: bankedResets)]
         }
-        let panel = BubblePanel()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
         panel.setTheme(theme)
         let bubble = panel.checkBubble
         let meters = bubble.checkMeters
@@ -534,9 +535,9 @@ struct CompactLayoutCheck {
             meters.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             for height: CGFloat in [48, 50, 58] {
                 let layout = BubblePanel.normalLayout(height: height, count: 1)
-                let countBand = NSRect(x: layout.inset + layout.columnWidth * 0.6, y: 0,
-                                       width: layout.columnWidth * 0.4, height: height * 0.29)
-                let mainBand = NSRect(x: 0, y: height * 0.30, width: layout.width, height: height * 0.70)
+                let s = BubblePanel.normalScale(height)
+                let countBand = NSRect(x: layout.inset + 16 * s, y: height - 16 * s, width: 28 * s, height: 9 * s)
+                let mainBand = NSRect(x: 0, y: 0, width: layout.width, height: height - 19 * s)
                 meters.frame = NSRect(x: 0, y: 0, width: layout.width, height: height)
                 panel.update(readings(nil))
                 let plain = render(meters)
@@ -548,7 +549,7 @@ struct CompactLayoutCheck {
                        "Reset count missing in \(theme) at \(height)pt, dark=\(dark)")
                 assert(pixels(of: banked, region: mainBand, minimumAlpha: 0.04)
                        == pixels(of: plain, region: mainBand, minimumAlpha: 0.04))
-                assert(hover.size(maxWidth: 800, maxHeight: 800).height == baseHeight + 30)
+                assert(hover.size(maxWidth: 800, maxHeight: 800).height == baseHeight)
                 let spoken = hover.card.accessibilityValue() as? String ?? ""
                 assert(dates.allSatisfy { spoken.contains("Full reset · expires " + $0) })
             }
