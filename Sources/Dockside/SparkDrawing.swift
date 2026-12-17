@@ -23,22 +23,30 @@ enum SparkDrawing {
                         shareGap: 2 * s, palette: palette)
     }
 
-    /// The Spark cell at the approved geometry (points at a 50-point Dock): bolt top left, "tok/s" top right,
-    /// the speed in the middle, and the lane row on the same baseline as every account's weekly bar.
+    /// The Spark cell at the approved geometry (points at a 50-point Dock): bolt top left, the speed top right,
+    /// the lane row on the same baseline as every account's weekly bar, and the state text with "tok/s" below.
     static func normal(_ status: SparkStatus, in cell: NSRect, scale s: CGFloat, theme: DocksideTheme,
-                       palette: DocksidePalette, icon: NSImage?) {
+                       palette: DocksidePalette, icon: NSImage?, at now: Date) {
         let top = cell.maxY
-        drawTinted(icon, in: NSRect(x: cell.minX, y: top - 17 * s, width: 12 * s, height: 12 * s),
+        drawTinted(icon, in: NSRect(x: cell.minX, y: top - 18 * s, width: 13 * s, height: 13 * s),
                    color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
-        drawText(status.reachable ? "tok/s" : "offline",
-                 in: NSRect(x: cell.minX, y: top - 17.5 * s, width: cell.width, height: 12 * s),
-                 font: .systemFont(ofSize: 9 * s, weight: .medium), color: palette.secondary, alignment: .right)
-        drawBigNumber(status.reachable ? status.speedText ?? "--" : "--", unit: nil, centerX: cell.midX,
-                      baseline: top - 32.2 * s, width: cell.width, scale: s,
-                      color: speedColor(status, palette: palette), unitColor: palette.secondary,
-                      digitSize: 19, unitSize: 10)
-        drawLaneRow(status, in: NSRect(x: cell.minX, y: top - 44.5 * s, width: cell.width, height: 4.5 * s),
-                    gap: 2 * s, shareGap: 2 * s, rounded: theme == .glass || theme == .ticks, palette: palette)
+        drawRightNumber(status.reachable ? status.speedText ?? "--" : "--", unit: nil, right: cell.maxX, top: top - 4 * s,
+                        width: cell.width - 17 * s, scale: s, color: speedColor(status, palette: palette),
+                        unitColor: palette.secondary, digitSize: 14.5, unitSize: 9.5)
+        drawLaneRow(status, in: NSRect(x: cell.minX, y: top - 31 * s, width: cell.width, height: 8 * s),
+                    gap: 2.5 * s, shareGap: 3 * s, rounded: theme == .glass || theme == .ticks, palette: palette)
+        let font = NSFont.systemFont(ofSize: 8.5 * s, weight: .medium)
+        let row = NSRect(x: cell.minX, y: top - 47.5 * s, width: cell.width, height: 11.5 * s)
+        var stateWidth = row.width
+        if status.reachable {
+            let unit = "tok/s"
+            let unitWidth = ceil(textSize(unit, font: font).width)
+            drawText(unit, in: NSRect(x: row.maxX - unitWidth - 1, y: row.minY, width: unitWidth + 1, height: row.height),
+                     font: font, color: palette.secondary, alignment: .right)
+            stateWidth = row.width - unitWidth - 4 * s
+        }
+        drawText(status.stateText(at: now), in: NSRect(x: row.minX, y: row.minY, width: max(0, stateWidth), height: row.height),
+                 font: font, color: palette.secondary)
     }
 
     /// One block per lane: running lanes lit, idle lanes ghosted, and the lanes beyond the ones we own set

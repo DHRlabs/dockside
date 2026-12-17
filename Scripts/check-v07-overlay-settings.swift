@@ -34,7 +34,11 @@ private enum OverlaySettingsCheck {
                 verifyUsageDrawing()
                 try verifyHistory()
                 verifyOverlayLayout()
+                verifyTimelineStems()
+                try verifyFeedSeriesCharts()
+                try verifySparkPillCell()
                 verifyBubbleFiveHour()
+                try verifyIconlessPills()
                 verifyPaceAndProjection()
                 verifySparkOverlay()
                 try verifyRound2()
@@ -74,7 +78,8 @@ private enum OverlaySettingsCheck {
             let resets = provider == .codex
                 ? [BankedReset(kind: "full", title: "Full reset", expiresAt: now + 86400)] : nil
             let anthropic = index < 3
-            let date = now + 2 * 86400 + Double(index * 20)
+            // Five resets spread across the week, as the approved timeline mockup shows them.
+            let date = now + [1.6, 2.0, 2.9, 3.5, 4.6][index] * 86400
             let week = UsageReading(label: name, provider: provider, duration: 7 * 86400,
                                     used: index == 0 ? 76 : Double(22 + index * 9),
                                     resetsAt: date, observedAt: now, stateIsOK: true, account: name,
@@ -94,17 +99,18 @@ private enum OverlaySettingsCheck {
         }
     }
 
-    /// A week of saved points per weekly and Fable reading, so the trajectory charts draw real curves.
+    /// A week of saved points per weekly and Fable reading: a monotonic cumulative curve with daily steps, so
+    /// the trajectory charts draw real, non-linear usage lines and no point ever looks like a window reset.
     private static func seedHistory(_ history: UsageHistory, _ readings: [UsageReading], at now: Date) {
         for reading in readings where reading.isCurrent(at: now) && !reading.isFiveHour {
             guard let used = reading.used, let reset = reading.resetsAt, let duration = reading.duration else { continue }
             let account = reading.account ?? reading.label
             let start = reset.addingTimeInterval(-duration)
-            let steps = 30
+            let steps = 60
             for step in 0..<steps {
                 let fraction = Double(step) / Double(steps)
-                let wobble = 1 + 0.12 * sin(Double(step) * 1.7)
-                let value = min(used, used * pow(fraction, 1.3) * wobble)
+                let curve = 0.55 * pow(fraction, 2.2) + 0.45 * (floor(fraction * 7) / 7 + fraction / 7 * 0.5)
+                let value = min(used, used * curve)
                 let at = start.addingTimeInterval((now.timeIntervalSince(start) - 3600) * fraction)
                 history.record(account: account, fable: reading.hoverOnly, used: value, resetsAt: reset, duration: duration,
                                source: UsageHistory.sourceID(nil), at: at)
@@ -128,7 +134,8 @@ private enum OverlaySettingsCheck {
         card.now = now
         panel.place(leftOf: dock)
         let beside = panel.frame
-        precondition((478...540).contains(beside.width) && beside.height == dock.frame.height)
+        precondition(beside.width == 610 && beside.height == dock.frame.height,
+                     "Six Option A cells are 610 points wide at a 50-point Dock: \(beside.width)")
         panel.setAlignment(.centered)
         precondition(panel.frame.minX < beside.minX && panel.frame.size == beside.size)
         panel.setAlignment(.beside)
@@ -168,6 +175,168 @@ private enum OverlaySettingsCheck {
                 precondition(hasColor(palette.legible(palette.spark), in: aiImage), "Spark speed text, \(theme)")
                 precondition(hasColor(palette.provider(.codex), in: aiImage), "Codex projection, \(theme)")
             }
+        }
+    }
+
+    /// Feed series -> history merge -> trajectory chart: a full-week series draws a real, bowed solid curve; a series
+    /// that starts mid-week draws a faint dashed lead-in and a solid measured curve; no series never draws a solid
+    /// ruler-straight line.
+    private static func verifyFeedSeriesCharts() throws {
+        let now = Date()
+        let pad = UsageOverlayView.padding
+        let chartLeft = pad + 10, chartWidth = 476 - 2 * pad - 20
+        func chartX(_ fraction: Double) -> CGFloat { chartLeft + CGFloat(fraction) * chartWidth }
+        let header = UsageOverlayView.headerHeight(width: 476)
+        func chartY(_ share: Double) -> CGFloat { header + 9 + 36 + 5 + 60 - CGFloat(share) * 60 }
+        func box(_ fraction: Double, _ share: Double) -> NSRect {
+            NSRect(x: chartX(fraction) - 2.5, y: chartY(share) - 2.5, width: 5, height: 5)
+        }
+        let week: TimeInterval = 7 * 86400
+        let reset = now + 3.5 * 86400
+        let start = reset - week
+        func feedWeek(_ points: [UsageSamplePoint]?) -> UsageReading {
+            UsageReading(label: "Sample", provider: .codex, duration: week, used: 60, resetsAt: reset, observedAt: now,
+                         stateIsOK: true, account: "Sample", isWeekly: true, series: points).markedFromFeed()
+        }
+        // Convex: 60% at the current half-week, but only 7.5% by a quarter of the week.
+        func points(from: Double, to: Double) -> [UsageSamplePoint] {
+            stride(from: from, through: to, by: 0.01).map { fraction in
+                UsageSamplePoint(at: start + week * fraction, used: 60 * pow(fraction / 0.5, 3))
+            }
+        }
+        let url = "https://feed.example/usage"
+        func rendered(_ series: [UsageSamplePoint]?, dark: Bool) -> (NSBitmapImageRep, UsageHistory, NSColor) {
+            let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+            defer { panel.stop() }
+            let card = panel.usageOverlay.card
+            card.now = now
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            panel.update([feedWeek(series)], feed: url)
+            card.frame.size = card.fit(maxWidth: 476)
+            return (render(card), panel.usageHistory, card.docksidePalette.provider(.codex))
+        }
+        for dark in [false, true] {
+            // Full week of points: the curve bows well under the even-pace line.
+            let (full, history, color) = rendered(points(from: 0, to: 0.49), dark: dark)
+            let merged = history.series[UsageHistory.key("Sample", fable: false)]?.points ?? []
+            precondition(merged.count >= 40 && zip(merged, merged.dropFirst()).allSatisfy { $0.at < $1.at },
+                         "The feed series must merge into saved history in order: \(merged.count)")
+            precondition(hasColor(color, in: full, region: box(0.25, 0.075), tolerance: 0.05),
+                         "A full-week series must draw its real curve at 25% of the week (dark=\(dark))")
+            precondition(!hasColor(color, in: full, region: box(0.25, 0.30), tolerance: 0.05),
+                         "A full-week series must not draw a straight solid line (dark=\(dark))")
+            // Tracking began mid-week: dashed lead-in, solid measured curve.
+            let (mid, _, _) = rendered(points(from: 0.30, to: 0.49), dark: dark)
+            precondition(hasColor(color, in: mid, region: box(0.40, 60 * pow(0.4 / 0.5, 3) / 100), tolerance: 0.05),
+                         "A mid-week series must draw its measured curve solid (dark=\(dark))")
+            let leadMid = 60 * pow(0.3 / 0.5, 3) / 100 / 2
+            precondition(!hasColor(color, in: mid, region: box(0.15, leadMid), tolerance: 0.05),
+                         "A mid-week series must lead in with a faint dashed line, not a solid one (dark=\(dark))")
+            let (bare, _, _) = rendered(nil, dark: dark)
+            let ink = regionPixels(mid, box(0.15, leadMid)) != regionPixels(bare, box(0.15, leadMid))
+            precondition(ink, "The dashed lead-in must be visible (dark=\(dark))")
+            // No series at all: never a solid ruler-straight line from the origin.
+            precondition(!hasColor(color, in: bare, region: box(0.25, 0.30), tolerance: 0.05),
+                         "With no measured points the chart must not draw a solid straight line (dark=\(dark))")
+
+            let first = UsageSamplePoint(at: start, used: 16)
+            let quarter = UsageSamplePoint(at: start + week * 0.25, used: 25)
+            let nearNow = UsageSamplePoint(at: now - 300, used: 47)
+            let (edges, edgeHistory, _) = rendered([first, quarter, nearNow], dark: dark)
+            let (withoutEdges, _, _) = rendered([quarter], dark: dark)
+            precondition(edgeHistory.series[UsageHistory.key("Sample", fable: false)]?.points.contains {
+                $0.at == nearNow.at.timeIntervalSinceReferenceDate && $0.used == nearNow.used
+            } == true, "The observation from five minutes ago must be saved")
+            precondition(hasColor(color, in: edges, region: box(0.06, 0.1816), tolerance: 0.05)
+                         && !hasColor(color, in: withoutEdges, region: box(0.06, 0.1816), tolerance: 0.05),
+                         "The measurement at the exact start must draw a solid curve from its measured value")
+            precondition(hasColor(color, in: edges, region: box(0.5, 0.49), tolerance: 0.05)
+                         && !hasColor(color, in: withoutEdges, region: box(0.5, 0.49), tolerance: 0.05),
+                         "The measurement five minutes before now must change the plotted tail")
+        }
+        print("PASS trajectory renders the exact week start and a five-minute-old measurement in light and dark")
+
+        // History merging keeps measurements between feed points and resolves close pairs by recency.
+        let source = UsageHistory.sourceID(url)
+        let history = UsageHistory(file: nil)
+        let mergeNow = start + 4 * 86400
+        let local = mergeNow - 600
+        history.record(account: "M", used: 51, resetsAt: reset, duration: week, source: source, at: local)
+        let feed = (1...50).map { UsageSamplePoint(at: start + Double($0) * 3600 * 1.5, used: Double($0) * 0.5) }
+            + [UsageSamplePoint(at: start + 75 * 3600 + 20, used: 99), UsageSamplePoint(at: start - 3600, used: 1),
+               UsageSamplePoint(at: mergeNow + 3600, used: 80)]
+        history.mergeSeries(account: "M", points: feed, resetsAt: reset, duration: week, source: source, at: mergeNow)
+        let key = UsageHistory.key("M", fable: false)
+        let result = history.series[key]?.points ?? []
+        precondition(result.count == 51 && zip(result, result.dropFirst()).allSatisfy { $0.at + UsageHistory.mergeSpacing <= $1.at },
+                     "Merged series must be strictly ordered, deduped and inside the window: \(result.count)")
+        precondition(result.last?.used == 51 && result.first?.used == 0.5, "Newer local points must survive the merge")
+        precondition(result.dropLast().last?.used == 99, "The later of two feed observations must win")
+        let partialKey = UsageHistory.key("Partial", fable: false)
+        let recent = start + 3600
+        history.record(account: "Partial", used: 30, resetsAt: reset, duration: week, source: source, at: recent - 600)
+        history.mergeSeries(account: "Partial", points: [UsageSamplePoint(at: recent, used: 40)], resetsAt: reset,
+                            duration: week, source: source, at: recent)
+        history.record(account: "Partial", used: 43, resetsAt: reset, duration: week, source: source, at: recent + 30)
+        let partial = [UsageSamplePoint(at: start, used: 5), UsageSamplePoint(at: recent, used: 40),
+                       UsageSamplePoint(at: recent + 30, used: 40)]
+        history.mergeSeries(account: "Partial", points: partial, resetsAt: reset, duration: week, source: source,
+                            at: recent + 60)
+        precondition(history.series[partialKey]?.points.map(\.used) == [5, 30, 43],
+                     "A partial feed must keep the saved midpoint and prefer the newer live burst, including an exact tie")
+        history.record(account: "Partial", used: 44, resetsAt: reset, duration: week, source: source, at: recent + 30)
+        precondition(history.series[partialKey]?.points.map(\.used) == [5, 30, 44],
+                     "A live record replaces a previously saved point at the same time")
+        print("PASS partial feed preserves the midpoint and the newest burst, including timestamp ties")
+        let bigFeed = (0..<500).map { UsageSamplePoint(at: start + Double($0) * 600, used: Double($0) / 10) }
+        history.mergeSeries(account: "M", points: bigFeed, resetsAt: reset, duration: week, source: source, at: mergeNow + 0)
+        let thinned = history.series[key]?.points ?? []
+        precondition(thinned.count <= UsageHistory.capacity && thinned.first?.at == start.timeIntervalSinceReferenceDate
+                     && thinned.count > 100, "A long series must thin evenly and keep the window start: \(thinned.count)")
+        history.mergeSeries(account: "M", points: feed, resetsAt: reset + 86400, duration: week, source: source, at: mergeNow)
+        precondition((history.series[key]?.points.count ?? 0) < 60 && history.series[key]?.resetsAt
+                     == (reset + 86400).timeIntervalSinceReferenceDate, "A new window must start a fresh series")
+    }
+
+    /// Option A Spark cell: bolt and speed on top, lanes in the weekly bar row, state text and "tok/s" below;
+    /// an offline Spark says "offline" alone with no "tok/s".
+    private static func verifySparkPillCell() throws {
+        let now = Date()
+        let time = UsageDate.format(now)
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { panel.stop() }
+        panel.update([])
+        func cell(_ json: String, dark: Bool) -> NSBitmapImageRep {
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            panel.updateSpark(status(json), at: now)
+            panel.place(leftOf: dock)
+            panel.contentView!.layoutSubtreeIfNeeded()
+            let meters = descendants(panel.contentView!).compactMap { $0 as? UsageMetersView }.first!
+            meters.now = now
+            return render(meters)
+        }
+        let busy = """
+            {"reachable":true,"models":["Sample Model"],"tps":41.8,"tps_at":"\(time)","checked_at":"\(time)",
+             "running":3,"waiting":0,"lanes_total":6,"lanes_ours":3}
+            """
+        let offline = """
+            {"reachable":false,"models":["Sample Model"],"running":0,"waiting":0,"lanes_total":6,"checked_at":"\(time)"}
+            """
+        let left = NSRect(x: 10, y: 36, width: 50, height: 12)
+        let unit = NSRect(x: 70, y: 36, width: 30, height: 12)
+        let speed = NSRect(x: 50, y: 3, width: 50, height: 17)
+        let lanes = NSRect(x: 10, y: 23, width: 90, height: 8)
+        for dark in [false, true] {
+            let live = cell(busy, dark: dark)
+            let down = cell(offline, dark: dark)
+            precondition(inkBounds(live, left) != nil && inkBounds(live, unit) != nil,
+                         "A live Spark shows its state text and tok/s (dark=\(dark))")
+            precondition(inkBounds(down, left) != nil && inkBounds(down, unit) == nil,
+                         "An offline Spark shows \"offline\" alone (dark=\(dark))")
+            precondition(inkBounds(live, speed) != nil, "The speed sits top right (dark=\(dark))")
+            precondition(inkBounds(live, lanes).map { $0.maxX - $0.minX >= 35 } == true,
+                         "The lit lanes start at the cell edge (dark=\(dark)): \(String(describing: inkBounds(live, lanes)))")
+            precondition(hasColor(DocksidePalette(dark: dark).spark, in: live, region: lanes), "Busy lanes use NVIDIA green")
         }
     }
 
@@ -280,7 +449,7 @@ private enum OverlaySettingsCheck {
             let scale = 12
             let image = render(bubble, scale: scale)
             let color = bubble.docksidePalette.provider(red)
-            let y = Int(42.25 * CGFloat(scale))
+            let y = Int(27 * CGFloat(scale))
             var widths: [Int] = []
             var width = 0
             for x in 0..<image.pixelsWide {
@@ -293,7 +462,7 @@ private enum OverlaySettingsCheck {
             }
             precondition(widths.count == 10 && widths.max()! - widths.min()! <= 3,
                          "\(theme) must draw ten matching segments: \(widths)")
-            let corner = image.colorAt(x: Int(13.6 * CGFloat(scale)), y: Int(40.6 * CGFloat(scale)))
+            let corner = image.colorAt(x: Int(14.0 * CGFloat(scale)), y: Int(24.0 * CGFloat(scale)))
             precondition((theme == .ticks) == (corner.map { matches(color, $0, tolerance: 0.12) } ?? false)
                          || theme == .pixel, "Rounded ticks must be soft rectangles, never round bubbles")
         }
@@ -324,21 +493,34 @@ private enum OverlaySettingsCheck {
         let week: TimeInterval = 7 * 86400
         let reset = start + week
 
-        // 481 readings over two hours at a 15 second cadence keep one point per sampling interval.
+        // Sampling: a flat account keeps a 20-minute heartbeat; a slow climb keeps a point per half point once
+        // five minutes passed; a quick burst of 2 points or more is kept at once so slopes stay real.
         let history = UsageHistory(file: file)
         for index in 0...480 {
-            history.record(account: "A", used: Double(index) / 10, resetsAt: reset, duration: week, source: source,
+            history.record(account: "A", used: 5, resetsAt: reset, duration: week, source: source,
                            at: start + Double(index) * 15)
         }
         let kept = history.series[UsageHistory.key("A", fable: false)]?.points ?? []
-        precondition(kept.count == 3 && kept.map(\.at) == [0, 3000, 6000].map { start.timeIntervalSinceReferenceDate + $0 },
-                     "Two hours of 15 second readings must keep a point per 50 minutes: \(kept)")
+        precondition(kept.map(\.at) == (0...6).map { start.timeIntervalSinceReferenceDate + Double($0) * 1200 },
+                     "A flat account must keep one point per 20 minutes: \(kept.map(\.at))")
+        for index in 0...480 {
+            history.record(account: "Slow", used: Double(index) / 50, resetsAt: reset, duration: week, source: source,
+                           at: start + Double(index) * 15)
+        }
+        let slow = history.series[UsageHistory.key("Slow", fable: false)]?.points ?? []
+        precondition(slow.count == 20 && zip(slow, slow.dropFirst()).allSatisfy { $1.at - $0.at == 375 && $1.used - $0.used >= 0.5 },
+                     "A slow climb must keep a point per half point after five minutes: \(slow.map(\.used))")
+        history.record(account: "Burst", used: 1, resetsAt: reset, duration: week, source: source, at: start)
+        history.record(account: "Burst", used: 1.4, resetsAt: reset, duration: week, source: source, at: start + 15)
+        history.record(account: "Burst", used: 3.6, resetsAt: reset, duration: week, source: source, at: start + 30)
+        precondition(history.series[UsageHistory.key("Burst", fable: false)]?.points.map(\.used) == [1, 3.6],
+                     "A 2 point jump must be kept at once and a 0.4 point drift must not")
         precondition(!history.savePending)
         let reloaded = UsageHistory(file: file)
         precondition(reloaded.series[UsageHistory.key("A", fable: false)]?.points == kept, "Completed intervals must persist")
         let saved = try String(contentsOf: file, encoding: .utf8)
         precondition(!saved.contains("feed.example") && !saved.contains("secret"), "The feed URL must never be saved")
-        precondition(history.points(account: "A", resetsAt: reset, duration: week, source: source).count == 3)
+        precondition(history.points(account: "A", resetsAt: reset, duration: week, source: source).count == kept.count)
         precondition(history.points(account: "A", resetsAt: reset, duration: week, source: UsageHistory.sourceID("https://other.example")).isEmpty,
                      "Another feed must not read this feed's points")
 
@@ -360,37 +542,95 @@ private enum OverlaySettingsCheck {
         history.prune(now: reset + 2000)
         precondition(history.series[UsageHistory.key("A", fable: false)] == nil, "An expired window must be pruned")
 
-        // An unsampled spike must still trigger a rollover after the app restarts.
-        let spike = start + UsageHistory.spacing + 15
+        // A spike is kept at once and a later fall still rolls the saved history over after a restart.
+        let spike = start + 3000 + 15
         for (time, used) in [(start, 1.0), (spike - 15, 2), (spike, 90)] {
             history.record(account: "Restart", used: used, resetsAt: reset, duration: week, source: source, at: time)
         }
         let restartKey = UsageHistory.key("Restart", fable: false)
         let restarted = UsageHistory(file: file)
-        precondition(restarted.series[restartKey]?.points.map(\.used) == [1, 2], "The spike must remain unsampled")
-        restarted.record(account: "Restart", used: 3, resetsAt: reset, duration: week, source: source, at: spike + 15)
-        precondition(UsageHistory(file: file).series[restartKey]?.points.map(\.used) == [3],
-                     "A drop from an unsampled spike must roll over the saved history after restart")
+        precondition(restarted.series[restartKey]?.points.map(\.used) == [1, 2, 90], "The spike must be kept")
+        let resetTime = spike + 120
+        restarted.record(account: "Restart", used: 3, resetsAt: reset, duration: week, source: source, at: resetTime)
+        let afterRestart = UsageHistory(file: file)
+        precondition(afterRestart.series[restartKey]?.points.map(\.used) == [3]
+                     && afterRestart.series[restartKey]?.resetAfter == resetTime.timeIntervalSinceReferenceDate,
+                     "A drop from a spike must roll over the saved history after restart")
         let before = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
-        restarted.record(account: "Restart", used: 3, resetsAt: reset, duration: week, source: source, at: spike + 30)
+        restarted.record(account: "Restart", used: 3, resetsAt: reset, duration: week, source: source, at: resetTime + 15)
         let after = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
         precondition(before != nil && before == after, "An unchanged reading between samples must not replace the file")
+        afterRestart.record(account: "Restart", used: 90, resetsAt: reset, duration: week, source: source, at: spike)
+        let stale = [UsageSamplePoint(at: spike, used: 90), UsageSamplePoint(at: resetTime, used: 3),
+                     UsageSamplePoint(at: resetTime + 120, used: 4)]
+        afterRestart.mergeSeries(account: "Restart", points: stale, resetsAt: reset, duration: week, source: source,
+                                 at: resetTime + 120)
+        precondition(afterRestart.series[restartKey]?.points.map(\.used) == [3, 4],
+                     "A stale feed or recording must never restore pre-reset usage")
+        afterRestart.mergeSeries(account: "Restart", points: stale, resetsAt: reset + 900, duration: week,
+                                 source: source, at: resetTime + 120)
+        precondition(afterRestart.series[restartKey]?.resetAfter == nil
+                     && afterRestart.series[restartKey]?.points.first?.used == 90,
+                     "A scheduled window rollover clears the reset boundary")
+        print("PASS 90% to 3% reset survives restart and rejects stale readings before the boundary")
 
-        // Weekly and Fable points of one account share the 200-point cap.
+        // Weekly and Fable points of one account share the 240-point cap.
         let long = 40 * 86400.0
         let capped = UsageHistory(file: file)
         for index in 0..<150 {
             for fable in [false, true] {
                 capped.record(account: "B", fable: fable, used: 10, resetsAt: start + long, duration: long, source: source,
-                              at: start + Double(index) * UsageHistory.spacing)
+                              at: start + Double(index) * UsageHistory.heartbeat)
             }
         }
         func combined(_ history: UsageHistory) -> Int {
             (history.series[UsageHistory.key("B", fable: false)]?.points.count ?? 0)
                 + (history.series[UsageHistory.key("B", fable: true)]?.points.count ?? 0)
         }
-        precondition(combined(capped) == UsageHistory.capacity, "Weekly plus Fable must cap at 200: \(combined(capped))")
+        precondition(combined(capped) == UsageHistory.capacity, "Weekly plus Fable must cap at 240: \(combined(capped))")
         precondition(combined(UsageHistory(file: file)) == UsageHistory.capacity, "The saved file must respect the cap")
+
+        // A long weekly feed shares space with an older Fable feed. A poll between
+        // heartbeats must leave the in-memory history and the on-disk file alone.
+        let sharedFile = folder.appendingPathComponent("shared-history.json")
+        let shared = UsageHistory(file: sharedFile)
+        let fable = (0..<80).map { UsageSamplePoint(at: start + Double($0) * 600, used: 8) }
+        let weekly = (100..<400).map { UsageSamplePoint(at: start + Double($0) * 600, used: 30) }
+        let pollTime = weekly.last!.at + 300
+        func pollShared(at time: Date) {
+            for (isFable, points) in [(false, weekly), (true, fable)] {
+                shared.record(account: "Shared", fable: isFable, used: points.last!.used, resetsAt: reset,
+                              duration: week, source: source, at: time)
+                shared.mergeSeries(account: "Shared", fable: isFable, points: points, resetsAt: reset, duration: week,
+                                   source: source, at: time)
+            }
+        }
+        pollShared(at: pollTime)
+        let savedShared = shared.series
+        precondition(savedShared[UsageHistory.key("Shared", fable: false)]?.points.count == 159
+                     && savedShared[UsageHistory.key("Shared", fable: true)]?.points.count == 81,
+                     "Keep all 80 Fable feed points and its current observation, with the rest for weekly")
+        let originalInode = try FileManager.default.attributesOfItem(atPath: sharedFile.path)[.systemFileNumber] as? NSNumber
+        for offset in [15.0, 30, 45] {
+            pollShared(at: pollTime + offset)
+            let inode = try FileManager.default.attributesOfItem(atPath: sharedFile.path)[.systemFileNumber] as? NSNumber
+            precondition(!shared.savePending && shared.series == savedShared && originalInode != nil && inode == originalInode,
+                         "An unchanged poll must preserve the capped series and never replace the file")
+        }
+        print("PASS 300 weekly and 80 older Fable measurements share 240 points with zero rewrites across 3 unchanged polls")
+
+        let continuous = UsageHistory(file: nil)
+        let lastTime = reset - UsageHistory.heartbeat
+        for index in 0..<504 {
+            continuous.record(account: "Full Week", used: 10 + Double(index) / 10, resetsAt: reset, duration: week,
+                              source: source, at: start + Double(index) * UsageHistory.heartbeat)
+        }
+        let fullWeek = continuous.points(account: "Full Week", resetsAt: reset, duration: week, source: source)
+        precondition(fullWeek.count == UsageHistory.capacity && fullWeek.first?.x == 0
+                     && fullWeek.last?.x == lastTime.timeIntervalSince(start) / week
+                     && zip(fullWeek, fullWeek.dropFirst()).allSatisfy { $1.x - $0.x < 0.04 },
+                     "A full week of 20-minute readings must retain both ends and keep samples across the week")
+        print("PASS 504 twenty-minute readings thin to 240 and retain the start and last reading of the week")
 
         // A failed write stays pending and retries on the next reading.
         let blocker = folder.appendingPathComponent("blocker")
@@ -460,8 +700,9 @@ private enum OverlaySettingsCheck {
         precondition(UsageOverlayView.legendOnSecondRow(width: 330) && !UsageOverlayView.legendOnSecondRow(width: 644),
                      "The legend drops below the title only when it does not fit")
 
-        // Reset badges 154-168 hours out stay clear of the WEEKLY RESETS caption.
-        let accounts: [(String, UsageReading.Provider)] = [("One", .feed(colorHex: "#3EAD84")), ("Two", .codex),
+        // Reset badges 154-168 hours out stay clear of the WEEKLY RESETS caption: the strip grows a margin
+        // instead of moving a badge off its true time.
+        let accounts: [(String, UsageReading.Provider)] = [("One", .feed(colorHex: "#3EAD84")), ("Two", .feed(colorHex: "#9B7FD8")),
                                                           ("Three", .feed(colorHex: "#5297CF"))]
         func resets(_ hours: [Double]) -> [UsageReading] {
             zip(accounts, hours).map { account, remaining in
@@ -472,21 +713,87 @@ private enum OverlaySettingsCheck {
         for width in [476.0, 644.0] {
             for dark in [false, true] {
                 card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let palette = card.docksidePalette
                 panel.update(resets([60, 80, 100]))
                 card.frame.size = card.fit(maxWidth: width)
-                let middle = render(card)
+                let middleHeight = card.bounds.height
                 panel.update(resets([154, 160, 168]))
                 card.frame.size = card.fit(maxWidth: width)
                 let edge = render(card)
-                precondition(middle.size == edge.size)
-                let strip = card.bounds.height - 12 - 56
+                let hours: [Double] = [154, 160, 168]
+                let stripHeight = UsageOverlayView.timelineHeight(width: width - 2 * pad, hours: hours)
+                precondition(card.bounds.height > middleHeight && stripHeight > 56,
+                             "Badges under the caption must add top margin at \(width)pt")
+                let strip = card.bounds.height - 12 - stripHeight
                 let captionWidth = ceil(textSize("WEEKLY RESETS", font: .systemFont(ofSize: 9.5, weight: .semibold)).width + 13 * 0.6)
                 let caption = NSRect(x: width - pad - captionWidth - 1, y: strip + 4, width: captionWidth + 2, height: 14)
-                precondition(inkBounds(middle, caption) != nil, "The caption must be drawn")
-                precondition(regionPixels(middle, caption) == regionPixels(edge, caption),
-                             "Reset badges overlap the WEEKLY RESETS caption at \(width)pt dark=\(dark)")
-                precondition(inkBounds(edge, NSRect(x: 0, y: strip + 8, width: width - pad - captionWidth - 8, height: 24)) != nil,
+                precondition(inkBounds(edge, caption) != nil, "The caption must be drawn")
+                for (account, _) in accounts {
+                    let provider = accounts.first { $0.0 == account }!.1
+                    precondition(!hasColor(palette.provider(provider), in: edge, region: caption, tolerance: 0.05),
+                                 "A badge overlaps the WEEKLY RESETS caption at \(width)pt dark=\(dark)")
+                }
+                precondition(hasColor(palette.provider(accounts[2].1), in: edge,
+                                      region: NSRect(x: 0, y: strip + 8, width: width, height: stripHeight - 8), tolerance: 0.05),
                              "Badges near the edge must still draw")
+            }
+        }
+    }
+
+    /// Option C timeline: each badge sits at its true time on a strictly vertical stem; badges that would
+    /// touch stack on the next tier up at their own time, so no stem ever leans.
+    private static func verifyTimelineStems() {
+        let now = Date()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { panel.stop() }
+        let card = panel.usageOverlay.card
+        card.now = now
+        let pad = UsageOverlayView.padding
+        let width = 476.0, stripWidth = width - 2 * pad
+        let accounts: [(String, UsageReading.Provider)] = [("One", .feed(colorHex: "#3EAD84")), ("Two", .feed(colorHex: "#9B7FD8")),
+                                                          ("Three", .feed(colorHex: "#5297CF"))]
+        func readings(_ hours: [Double]) -> [UsageReading] {
+            zip(accounts, hours).map { account, remaining in
+                reading(account.0, account.1, hours: 168, used: 30, remaining: remaining, account: account.0,
+                        weekly: true, now: now)
+            }
+        }
+        // Spread resets keep one tier; 6 hours apart is 15 points, closer than the 22 a badge pair needs.
+        let cases: [(name: String, hours: [Double], tiers: [Int])] = [
+            ("spread", [40, 80, 130], [0, 0, 0]), ("colliding", [60, 66, 72], [0, 1, 0])]
+        for dark in [false, true] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let palette = card.docksidePalette
+            for scenario in cases {
+                panel.update(readings(scenario.hours))
+                card.frame.size = card.fit(maxWidth: width)
+                let image = render(card)
+                let tierCount = (scenario.tiers.max() ?? 0) + 1
+                let stripHeight = UsageOverlayView.timelineHeight(width: stripWidth, hours: scenario.hours)
+                precondition(stripHeight == 56 + 22 * CGFloat(tierCount - 1),
+                             "\(scenario.name): strip height \(stripHeight) for \(tierCount) tier(s)")
+                let axisY = card.bounds.height - 12 - stripHeight + 37 + 22 * CGFloat(tierCount - 1)
+                for (index, hours) in scenario.hours.enumerated() {
+                    let x = pad + 12 + (stripWidth - 24) * CGFloat(hours / 168)
+                    let tier = CGFloat(scenario.tiers[index])
+                    let badgeBottom = axisY - 18 - 22 * tier + 10
+                    let color = palette.provider(accounts[index].1)
+                    // The badge sits on its own tier at its own time.
+                    let box = NSRect(x: x - 4.5, y: badgeBottom - 15.5, width: 9, height: 9)
+                    precondition(hasColor(color, in: image, region: box, tolerance: 0.06),
+                                 "\(scenario.name) badge \(index) must sit at x=\(x) on tier \(tier)")
+                    // Its stem is a single vertical line from the axis up to the badge.
+                    let top = scenario.tiers[index] == 0 ? badgeBottom + 0.5 : axisY - 29
+                    let rows = (top)...(axisY - 4.5)
+                    let stem = NSRect(x: x - 1, y: rows.lowerBound, width: 2, height: rows.upperBound - rows.lowerBound)
+                    let left = NSRect(x: x - 3.5, y: rows.lowerBound, width: 2, height: rows.upperBound - rows.lowerBound)
+                    let right = NSRect(x: x + 1.5, y: rows.lowerBound, width: 2, height: rows.upperBound - rows.lowerBound)
+                    let stemInk = inkRows(image, stem)
+                    precondition(!stemInk.isEmpty && stemInk.count >= Int((rows.upperBound - rows.lowerBound) * 2 * 0.9),
+                                 "\(scenario.name) badge \(index) needs an unbroken vertical stem at x=\(x)")
+                    precondition(inkBounds(image, left) == nil && inkBounds(image, right) == nil,
+                                 "\(scenario.name) badge \(index) has a stem leaning off x=\(x)")
+                }
             }
         }
     }
@@ -507,19 +814,84 @@ private enum OverlaySettingsCheck {
         let week = reading("Sample", .codex, hours: 168, used: 22, remaining: 84, weekly: true, now: now)
         let expired = reading("Sample 5h", .codex, hours: 5, used: 37, remaining: -0.5, now: now)
         let layout = BubblePanel.normalLayout(height: dock.frame.height, count: 1)
-        let corner = NSRect(x: layout.inset + layout.columnWidth - 22, y: 0, width: 22, height: 17)
+        precondition(layout.columnWidth == 84 && layout.inset == 13 && layout.gap == 16, "\(layout)")
+        // Option A rows, measured from the top of a 50-point cell: tag beside the icon, percent top right,
+        // weekly bar at 23-31, thin five-hour bar at 37-41.
+        let tag = NSRect(x: layout.inset + 20, y: 4, width: 22, height: 15)
+        let percent = NSRect(x: layout.inset + layout.columnWidth - 34, y: 3, width: 34, height: 17)
+        let weeklyBar = NSRect(x: layout.inset - 3, y: 23, width: layout.columnWidth + 6, height: 8)
+        let fiveBar = NSRect(x: layout.inset - 3, y: 36.5, width: layout.columnWidth + 6, height: 5)
         for dark in [false, true] {
             panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let only = cell([five])
             let live = cell([week, five])
             let dead = cell([week, expired])
-            guard let badge = inkBounds(only, corner), badge.maxX - badge.minX >= 8 else {
-                preconditionFailure("A five-hour-only account must show a 5h badge (dark=\(dark))")
-            }
-            precondition(inkBounds(live, corner) != nil, "A live 5h window keeps its pie pip")
-            precondition(regionPixels(only, corner) != regionPixels(live, corner), "The 5h badge and the pie must differ")
-            precondition(inkBounds(dead, corner) == nil, "An expired 5h window must not draw a pie pip (dark=\(dark))")
+            let weeklyOnly = cell([week])
+            precondition(inkBounds(only, tag) != nil, "A five-hour-only account must show a 5h tag (dark=\(dark))")
+            precondition(inkBounds(live, tag) == nil, "An account with a weekly window carries no 5h tag (dark=\(dark))")
+            precondition(inkBounds(live, percent) != nil && inkBounds(only, percent) != nil, "The percent sits top right")
+            precondition(inkBounds(only, weeklyBar).map { $0.maxX - $0.minX >= 80 } == true,
+                         "The one bar spans the full cell width (dark=\(dark))")
+            precondition(inkBounds(only, fiveBar) == nil, "A five-hour-only account draws a single bar (dark=\(dark))")
+            precondition(inkBounds(live, fiveBar).map { $0.maxX - $0.minX >= 80 } == true,
+                         "A live 5h window draws a full-width thin bar under the weekly one (dark=\(dark))")
+            precondition(inkBounds(dead, fiveBar) == nil && inkBounds(weeklyOnly, fiveBar) == nil,
+                         "No live 5h window means no thin bar (dark=\(dark))")
         }
+    }
+
+    private static func verifyIconlessPills() throws {
+        let now = Date()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { panel.stop() }
+        let resets = [1.0, 2].map { BankedReset(kind: "full", title: "Full reset", expiresAt: now + $0 * 86400) }
+        func cell(_ name: String, weekly: Bool, banked: Bool) -> (NSBitmapImageRep, DocksidePalette) {
+            panel.update([UsageReading(label: weekly ? name : name + " 5h", provider: .openrouter,
+                                       duration: weekly ? 7 * 86400 : 5 * 3600, used: 100,
+                                       resetsAt: now + 3600, observedAt: now, stateIsOK: true, account: "OpenRouter",
+                                       isWeekly: weekly, bankedResets: banked ? resets : nil)])
+            panel.place(leftOf: dock)
+            panel.contentView!.layoutSubtreeIfNeeded()
+            let meters = descendants(panel.contentView!).compactMap { $0 as? UsageMetersView }.first!
+            meters.now = now
+            return (render(meters), meters.docksidePalette)
+        }
+        let layout = BubblePanel.normalLayout(height: dock.frame.height, count: 1)
+        let row = NSRect(x: layout.inset - 1, y: 4, width: layout.columnWidth + 2, height: 15)
+        for dark in [false, true] {
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            for theme in DocksideTheme.allCases {
+                panel.setTheme(theme)
+                let (numberOnly, palette) = cell("", weekly: true, banked: false)
+                precondition(palette.dark == dark, "The pill render must use the requested appearance")
+                guard let digits = inkBounds(numberOnly, row) else {
+                    preconditionFailure("100% must be visible in \(theme), dark=\(dark), size=\(numberOnly.size)")
+                }
+                let number = NSRect(x: digits.minX - 2, y: row.minY, width: row.maxX - digits.minX + 2, height: row.height)
+                let labels = NSRect(x: row.minX, y: row.minY, width: number.minX - row.minX, height: row.height)
+                // The upper half of the label distinguishes a visible letter from a bare ellipsis.
+                let name = NSRect(x: row.minX, y: row.minY, width: 10, height: 7)
+                for (weekly, banked) in [(true, true), (false, false), (false, true)] {
+                    let (image, palette) = cell("OpenRouter", weekly: weekly, banked: banked)
+                    precondition(regionPixels(image, number) == regionPixels(numberOnly, number),
+                                 "OpenRouter labels must leave a clear gap before 100% (\(theme), dark=\(dark))")
+                    precondition(inkBounds(image, name) != nil, "The iconless account must show its name (\(theme), dark=\(dark))")
+                    if banked {
+                        precondition(hasColor(palette.resetText, in: image, region: labels, tolerance: 0.09),
+                                     "The reset badge must appear left of 100% (\(theme), dark=\(dark))")
+                    }
+                    if !weekly {
+                        let tag = palette.legible(palette.fiveHour(.openrouter))
+                        precondition(hasColor(tag, in: image, region: labels, tolerance: 0.09),
+                                     "The 5h tag must appear left of 100% (\(theme), dark=\(dark))")
+                    }
+                    if !weekly && banked {
+                        try save(image, name: "openrouter-100-\(theme.rawValue)-\(dark ? "dark" : "light")")
+                    }
+                }
+            }
+        }
+        print("PASS OpenRouter 100%, 5h and ↻2 stay legible and clear of the percentage in all four themes and both appearances")
     }
 
     private static func verifyPaceAndProjection() {
@@ -774,7 +1146,7 @@ private enum OverlaySettingsCheck {
         panel.update(crowd { 12 + Double($0) * 9 })
         card.frame.size = card.fit(maxWidth: 330)
         let stripWidth = card.bounds.width - 2 * pad
-        let stripHeight = UsageOverlayView.timelineHeight(width: stripWidth, count: 11)
+        let stripHeight = UsageOverlayView.timelineHeight(width: stripWidth, hours: (0..<11).map { 12 + Double($0) * 9 })
         precondition(stripHeight > 56, "Eleven badges at 330 points must add a tier")
         let strip = NSRect(x: pad, y: card.bounds.height - 12 - stripHeight, width: stripWidth, height: stripHeight)
         let middle = render(card)
@@ -782,16 +1154,18 @@ private enum OverlaySettingsCheck {
             let expected = darkPalette.provider(.feed(colorHex: hex))
             precondition(hasColor(expected, in: middle, region: strip, tolerance: 0.05), "Badge \(index) was dropped")
         }
+        let edgeHours = (0..<11).map { 150 + Double($0) * 1.8 }
         panel.update(crowd { 150 + Double($0) * 1.8 })
         card.frame.size = card.fit(maxWidth: 330)
         let edge = render(card)
-        precondition(middle.size == edge.size)
+        let edgeHeight = UsageOverlayView.timelineHeight(width: stripWidth, hours: edgeHours)
+        let edgeStrip = NSRect(x: pad, y: card.bounds.height - 12 - edgeHeight, width: stripWidth, height: edgeHeight)
         let captionWidth = ceil(textSize("WEEKLY RESETS", font: .systemFont(ofSize: 9.5, weight: .semibold)).width + 13 * 0.6)
-        let caption = NSRect(x: 330 - pad - captionWidth - 1, y: strip.minY + 4, width: captionWidth + 2, height: 14)
-        precondition(regionPixels(middle, caption) == regionPixels(edge, caption), "A badge overlaps the WEEKLY RESETS caption")
+        let caption = NSRect(x: 330 - pad - captionWidth - 1, y: edgeStrip.minY + 4, width: captionWidth + 2, height: 14)
         for (index, hex) in colors.enumerated() {
             let expected = darkPalette.provider(.feed(colorHex: hex))
-            precondition(hasColor(expected, in: edge, region: strip, tolerance: 0.05), "Edge badge \(index) was dropped")
+            precondition(!hasColor(expected, in: edge, region: caption, tolerance: 0.05), "Badge \(index) overlaps the WEEKLY RESETS caption")
+            precondition(hasColor(expected, in: edge, region: edgeStrip, tolerance: 0.05), "Edge badge \(index) was dropped")
         }
 
         // 6. Spark: an idle reply without speed keeps the last speed; an offline zero-lane reply drops stale lanes.

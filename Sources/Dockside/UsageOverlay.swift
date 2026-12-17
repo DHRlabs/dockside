@@ -87,6 +87,8 @@ final class UsageOverlayView: NSView {
     private static let sparkTileHeight: CGFloat = 177
     private static let week: TimeInterval = 7 * 86400
     private static let sparkWindow: TimeInterval = 900
+    /// A measured series that starts after this fraction of the window gets a dashed lead-in from the origin.
+    static let leadInThreshold = 0.08
 
     private var groups: [Group] = []
     private var spark: SparkStatus?
@@ -216,7 +218,8 @@ final class UsageOverlayView: NSView {
         if heights.isEmpty { return Layout(height: header + 26 + 12, tiles: [], timeline: nil) }
         guard !resetBadges(now: now).isEmpty else { return Layout(height: y - gap + 12, tiles: tiles, timeline: nil) }
         let timeline = NSRect(x: pad, y: y, width: width - 2 * pad,
-                              height: Self.timelineHeight(width: width - 2 * pad, count: resetBadges(now: now).count))
+                              height: Self.timelineHeight(width: width - 2 * pad,
+                                                    hours: resetBadges(now: now).map(\.hours)))
         return Layout(height: timeline.maxY + 12, tiles: tiles, timeline: timeline)
     }
 
@@ -505,29 +508,64 @@ final class UsageOverlayView: NSView {
         stroke(segment(NSPoint(x: x(elapsed), y: rect.minY + plotTop), NSPoint(x: x(elapsed), y: rect.minY + plotTop + plotHeight)),
                color: palette.border, width: 0.75)
 
-        /// One series against its own window: saved points, then the current reading at that window's elapsed time.
-        func series(fable: Bool, _ reading: UsageReading, elapsed: Double, endShare: Double) -> [(Double, Double)] {
+        /// One series against its own window: the measured points, then the current reading at that window's
+        /// elapsed time. A series that starts near the window start is solid from the left edge; one that
+        /// starts later gets a faint dashed lead-in, so a week tracked only since midweek never looks like a
+        /// ruler-straight solid line.
+        struct Curve {
+            var leadIn: [(Double, Double)]
+            var measured: [(Double, Double)]
+        }
+        func curve(fable: Bool, _ reading: UsageReading, elapsed: Double, endShare: Double) -> Curve {
             let saved = reading.resetsAt.flatMap { date in
                 history?.points(account: group.key, fable: fable, resetsAt: date, duration: reading.duration ?? duration,
                                 source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed))
             } ?? []
-            return [(0, 0)] + saved.filter { $0.x > 0 && $0.x < elapsed - 0.002 }.map { ($0.x, $0.y) } + [(elapsed, endShare)]
+            var measured = saved.filter { $0.x >= 0 && $0.x < elapsed }
+            if let last = measured.last, last.x > 0, last.y == endShare,
+               (elapsed - last.x) * (reading.duration ?? duration) <= 1 {
+                measured.removeLast()
+            }
+            measured.append((elapsed, endShare))
+            let first = measured[0]
+            if first.x == 0 { return Curve(leadIn: [], measured: measured) }
+            if first.x <= Self.leadInThreshold {
+                return Curve(leadIn: [], measured: [(0, 0)] + measured)
+            }
+            return Curve(leadIn: [(0, 0), first], measured: measured)
         }
         func path(_ points: [(Double, Double)]) -> NSBezierPath {
             let path = NSBezierPath()
+            path.lineJoinStyle = .round
+            path.lineCapStyle = .round
             for (index, point) in points.enumerated() {
                 let target = NSPoint(x: x(point.0), y: y(point.1))
                 if index == 0 { path.move(to: target) } else { path.line(to: target) }
             }
             return path
         }
-        let usage = series(fable: false, weekly, elapsed: elapsed, endShare: used)
-        let area = path(usage)
-        area.line(to: NSPoint(x: x(elapsed), y: y(0)))
-        area.line(to: NSPoint(x: x(0), y: y(0)))
-        area.close()
-        color.withAlphaComponent(0.16).setFill()
-        area.fill()
+        func fill(_ points: [(Double, Double)], alpha: CGFloat) {
+            guard let first = points.first, let last = points.last, alpha > 0 else { return }
+            let area = path(points)
+            area.line(to: NSPoint(x: x(last.0), y: y(0)))
+            area.line(to: NSPoint(x: x(first.0), y: y(0)))
+            area.close()
+            color.withAlphaComponent(alpha).setFill()
+            area.fill()
+        }
+        func strokeCurve(_ curve: Curve, color: NSColor, width: CGFloat) {
+            if !curve.leadIn.isEmpty {
+                stroke(path(curve.leadIn), color: color.withAlphaComponent(0.35), width: 1.2, dash: [2, 3])
+            }
+            stroke(path(curve.measured), color: color, width: width)
+        }
+        let usage = curve(fable: false, weekly, elapsed: elapsed, endShare: used)
+        if usage.leadIn.isEmpty {
+            fill(usage.measured, alpha: 0.16)
+        } else {
+            fill(usage.leadIn, alpha: 0.06)
+            fill(usage.measured, alpha: 0.16)
+        }
 
         // The dotted projection draws whenever it spans at least a point on screen, so a very early, steep
         // slope that reaches 100% almost straight up still shows.
@@ -545,12 +583,12 @@ final class UsageOverlayView: NSView {
         if let fable = group.fable, let fableShare = fable.share(at: now) {
             // Fable runs on its own window, so its curve and current dot use that window's elapsed time.
             let fableElapsed = fable.pace(at: now) ?? elapsed
-            stroke(path(series(fable: true, fable, elapsed: fableElapsed, endShare: fableShare)), color: palette.fable,
-                   width: 1.5)
+            strokeCurve(curve(fable: true, fable, elapsed: fableElapsed, endShare: fableShare), color: palette.fable,
+                        width: 1.5)
             palette.fable.setFill()
             NSBezierPath(ovalIn: NSRect(x: x(fableElapsed) - 2.3, y: y(fableShare) - 2.3, width: 4.6, height: 4.6)).fill()
         }
-        stroke(path(usage), color: color, width: 2)
+        strokeCurve(usage, color: color, width: 2)
         if let end {
             let ring = NSBezierPath(ovalIn: NSRect(x: x(end.0) - 2.6, y: y(end.1) - 2.6, width: 5.2, height: 5.2))
             palette.plate.setFill()
@@ -633,8 +671,11 @@ final class UsageOverlayView: NSView {
         (0...7).map { $0 == 0 ? "now" : now.addingTimeInterval(Double($0) * 86400).formatted(.dateTime.weekday(.abbreviated)) }
     }
 
+    /// Badges are 20 points wide; two on one tier need at least this much between their centers.
     private static let badgeSpacing: CGFloat = 22
     private static let tierHeight: CGFloat = 22
+    /// Extra top margin that lifts the axis clear of the caption when a top-tier badge sits under it.
+    private static let captionClearance: CGFloat = 10
 
     private static func timelineCaption(_ palette: DocksidePalette?) -> NSAttributedString {
         NSAttributedString(string: "WEEKLY RESETS", attributes: [
@@ -642,22 +683,33 @@ final class UsageOverlayView: NSView {
             .foregroundColor: palette?.tertiary ?? NSColor.clear, .kern: 0.6])
     }
 
-    /// The rightmost a top-row badge's center may sit: left of the caption's band.
-    private static func badgeLimit(stripWidth: CGFloat) -> CGFloat {
-        stripWidth - timelineCaption(nil).size().width + 0.6 - 8 - 10
+    /// Every badge sits at its true time on the axis. Badges that would touch on one tier stack on the next
+    /// tier up, still at their own time, so every stem stays vertical.
+    private struct TimelinePlan {
+        var xs: [CGFloat]
+        var tiers: [Int]
+        var tierCount: Int
+        var captionClash: Bool
     }
 
-    /// Badges that fit one row without crossing the caption; more badges stack in further tiers.
-    private static func badgeSlots(stripWidth: CGFloat) -> Int {
-        max(1, Int((badgeLimit(stripWidth: stripWidth) - 12) / badgeSpacing) + 1)
+    private static func timelinePlan(stripWidth: CGFloat, hours: [Double]) -> TimelinePlan {
+        let x0: CGFloat = 12, x1 = stripWidth - 12
+        let xs = hours.map { min(x1, max(x0, x0 + (x1 - x0) * CGFloat($0 / 168))) }
+        var tiers: [Int] = []
+        for (index, x) in xs.enumerated() {
+            var tier = 0
+            while zip(xs[..<index], tiers).contains(where: { $0.1 == tier && abs($0.0 - x) < badgeSpacing }) { tier += 1 }
+            tiers.append(tier)
+        }
+        let count = (tiers.max() ?? 0) + 1
+        let captionLeft = stripWidth - timelineCaption(nil).size().width + 0.6
+        let clash = zip(xs, tiers).contains { $0.1 == count - 1 && $0.0 + 10 > captionLeft - 4 }
+        return TimelinePlan(xs: xs, tiers: tiers, tierCount: count, captionClash: clash)
     }
 
-    private static func timelineTiers(stripWidth: CGFloat, count: Int) -> Int {
-        max(1, Int((Double(count) / Double(badgeSlots(stripWidth: stripWidth))).rounded(.up)))
-    }
-
-    static func timelineHeight(width: CGFloat, count: Int) -> CGFloat {
-        timelineHeight + tierHeight * CGFloat(timelineTiers(stripWidth: width, count: count) - 1)
+    static func timelineHeight(width: CGFloat, hours: [Double]) -> CGFloat {
+        let plan = timelinePlan(stripWidth: width, hours: hours)
+        return timelineHeight + tierHeight * CGFloat(plan.tierCount - 1) + (plan.captionClash ? captionClearance : 0)
     }
 
     private func drawTimeline(in strip: NSRect, now: Date, palette: DocksidePalette) {
@@ -668,9 +720,9 @@ final class UsageOverlayView: NSView {
         caption.draw(at: NSPoint(x: captionLeft, y: strip.minY + 5))
 
         let badges = resetBadges(now: now)
-        let tiers = Self.timelineTiers(stripWidth: strip.width, count: badges.count)
-        let tierShift = Self.tierHeight * CGFloat(tiers - 1)
-        let x0 = strip.minX + 12, x1 = strip.maxX - 12, axisY = strip.minY + 37 + tierShift
+        let plan = Self.timelinePlan(stripWidth: strip.width, hours: badges.map(\.hours))
+        let shift = Self.tierHeight * CGFloat(plan.tierCount - 1) + (plan.captionClash ? Self.captionClearance : 0)
+        let x0 = strip.minX + 12, x1 = strip.maxX - 12, axisY = strip.minY + 37 + shift
         func x(_ hours: Double) -> CGFloat { x0 + (x1 - x0) * CGFloat(hours / 168) }
         stroke(segment(NSPoint(x: x0, y: axisY), NSPoint(x: x1, y: axisY)), color: palette.border, width: 1)
         let font = NSFont.systemFont(ofSize: 8.5, weight: .medium)
@@ -688,30 +740,15 @@ final class UsageOverlayView: NSView {
             }
         }
 
-        // Badges deal out across the tiers in reset order, so each tier is a sparse row. A tier's badges slide
-        // right to keep their spacing and stay left of the caption's band, then back left from the edge.
-        let spacing = Self.badgeSpacing
-        let limit = x0 - 12 + Self.badgeLimit(stripWidth: strip.width)
-        var positions = badges.map { x($0.hours) }
-        for tier in 0..<tiers {
-            let members = badges.indices.filter { $0 % tiers == tier }
-            for (previous, index) in zip(members, members.dropFirst()) {
-                positions[index] = max(positions[index], positions[previous] + spacing)
-            }
-            if let last = members.last {
-                positions[last] = min(positions[last], limit)
-                for (next, index) in zip(members.dropFirst().reversed(), members.reversed().dropFirst()) {
-                    positions[index] = min(positions[index], positions[next] - spacing)
-                }
-            }
-        }
-        func centerY(_ index: Int) -> CGFloat { axisY - 18 - Self.tierHeight * CGFloat(index % tiers) }
-        for (index, badge) in badges.enumerated() {
-            stroke(segment(NSPoint(x: x(badge.hours), y: axisY), NSPoint(x: positions[index], y: centerY(index) + 10)),
+        // Stems first, so a stacked badge's stem runs down to the axis behind the badges below it.
+        func centerY(_ index: Int) -> CGFloat { axisY - 18 - Self.tierHeight * CGFloat(plan.tiers[index]) }
+        for index in badges.indices {
+            let stemX = strip.minX + plan.xs[index]
+            stroke(segment(NSPoint(x: stemX, y: axisY), NSPoint(x: stemX, y: centerY(index) + 10)),
                    color: palette.secondary, width: 1)
         }
         for (index, badge) in badges.enumerated() {
-            let center = NSPoint(x: positions[index], y: centerY(index))
+            let center = NSPoint(x: strip.minX + plan.xs[index], y: centerY(index))
             let circle = NSBezierPath(ovalIn: NSRect(x: center.x - 10, y: center.y - 10, width: 20, height: 20))
             palette.tileSolid.setFill()
             circle.fill()

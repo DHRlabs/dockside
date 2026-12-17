@@ -2,8 +2,9 @@ import CryptoKit
 import Foundation
 
 /// Usage points per account window, kept so the AI Usage overlay can draw how the week has gone.
-/// Samples once per `spacing`, holds at most `capacity` points per account (weekly and Fable combined),
-/// starts a fresh series when a window resets or the feed changes, and saves atomically beside
+/// Keeps a point when use moved enough or enough time passed, merges the measured points a feed supplies,
+/// holds at most `capacity` points per account (weekly and Fable combined), starts a fresh series when a
+/// window resets or the feed changes, and saves atomically beside
 /// `last-feed.json`. Stores only numbers, timestamps and an opaque hash of the feed; no credentials
 /// and no feed URL.
 @MainActor
@@ -21,11 +22,20 @@ final class UsageHistory {
         var points: [Point]
         /// The latest reading, even between chart samples, so a drop can start a new window after restart.
         var lastUsed: Double?
+        /// Earliest valid measurement after a mid-window reset, in seconds since the reference date.
+        var resetAfter: Double?
     }
 
-    static let capacity = 200
-    /// One saved point per this many seconds.
-    static let spacing: TimeInterval = 50 * 60
+    static let capacity = 240
+    /// A move of at least `minMove` points is kept once `minSpacing` seconds have passed since the last point.
+    static let minMove = 0.5
+    static let minSpacing: TimeInterval = 300
+    /// A jump of at least `burstMove` points is kept at once, so quick bursts draw real slopes.
+    static let burstMove = 2.0
+    /// A point is kept at least this often even when use has not moved.
+    static let heartbeat: TimeInterval = 1200
+    /// Points closer together than this count as one when series merge.
+    static let mergeSpacing: TimeInterval = 60
     /// The most a feed's reset time may wander inside one window.
     static let resetJitter: TimeInterval = 300
     /// A fall in use larger than this inside one window means the window was reset.
@@ -73,29 +83,102 @@ final class UsageHistory {
         guard used.isFinite, (0...100).contains(used), duration > 0, resetsAt > now else { return }
         let point = Point(at: now.timeIntervalSinceReferenceDate, used: used)
         let reset = resetsAt.timeIntervalSinceReferenceDate
-        var next = series[key] ?? Series(source: source, resetsAt: reset, duration: duration, points: [])
-        var changed = series[key] == nil
-        if series[key] != nil,
-           next.source != source || next.duration != duration || abs(next.resetsAt - reset) > Self.resetJitter
-            || used < (next.lastUsed ?? next.points.last?.used ?? 0) - Self.resetDrop {
-            next = Series(source: source, resetsAt: reset, duration: duration, points: [])
-            changed = true
+        let start = reset - duration
+        var next = currentSeries(for: key, source: source, reset: reset, duration: duration)
+        guard point.at >= max(start, next.resetAfter ?? start),
+              next.points.last.map({ point.at >= $0.at }) ?? true else { return }
+        if used < (next.lastUsed ?? next.points.last?.used ?? 0) - Self.resetDrop {
+            next.points.removeAll()
+            next.resetAfter = point.at
         }
-        next.resetsAt = reset
-        if next.lastUsed != used { changed = true }
         next.lastUsed = used
-        let weekStart = reset - duration
-        next.points.removeAll { $0.at < weekStart || $0.at > point.at }
-        if next.points.last.map({ point.at - $0.at >= Self.spacing }) ?? true {
+        next.points.removeAll { $0.at < start }
+        if next.points.last?.at == point.at {
+            next.points[next.points.count - 1] = point
+        } else if Self.shouldKeep(point, after: next.points.last) {
             next.points.append(point)
-            changed = true
         }
+        store(next, account: account, fable: fable)
+    }
+
+    private func currentSeries(for key: String, source: String, reset: Double, duration: Double) -> Series {
+        guard var saved = series[key], saved.source == source, saved.duration == duration,
+              abs(saved.resetsAt - reset) <= Self.resetJitter else {
+            return Series(source: source, resetsAt: reset, duration: duration, points: [])
+        }
+        saved.resetsAt = reset
+        return saved
+    }
+
+    private static func shouldKeep(_ point: Point, after last: Point?) -> Bool {
+        guard let last else { return true }
+        let elapsed = point.at - last.at, moved = abs(point.used - last.used)
+        return moved >= burstMove || elapsed >= heartbeat || (moved >= minMove && elapsed >= minSpacing)
+    }
+
+    /// Merges feed and saved measurements inside the current window, keeping the latest of nearby points.
+    func mergeSeries(account: String, fable: Bool = false, points: [UsageSamplePoint], resetsAt: Date,
+                     duration: TimeInterval, source: String, at now: Date) {
+        let key = Self.key(account, fable: fable)
+        guard duration > 0, resetsAt > now else { return }
+        let reset = resetsAt.timeIntervalSinceReferenceDate
+        let start = reset - duration, nowSeconds = now.timeIntervalSinceReferenceDate
+        var next = currentSeries(for: key, source: source, reset: reset, duration: duration)
+        let earliest = max(start, next.resetAfter ?? start)
+        let feed = points.compactMap { point -> Point? in
+            let at = point.at.timeIntervalSinceReferenceDate
+            guard at.isFinite, point.used.isFinite, at >= earliest, at <= nowSeconds else { return nil }
+            return Point(at: at, used: min(100, max(0, point.used)))
+        }
+        guard !feed.isEmpty else { return }
+        let local = next.points.filter { $0.at >= earliest && $0.at <= nowSeconds }
+        var merged: [Point] = []
+        // Sort newest first. Swift's stable sort gives a recorded reading priority at the same timestamp.
+        for point in (local + feed).sorted(by: { $0.at > $1.at }) {
+            if let newer = merged.last, newer.at - point.at < Self.mergeSpacing { continue }
+            merged.append(point)
+        }
+        next.points = merged.reversed()
+        if next.lastUsed == nil { next.lastUsed = next.points.last?.used }
+        store(next, account: account, fable: fable)
+    }
+
+    private func store(_ next: Series, account: String, fable: Bool) {
+        let key = Self.key(account, fable: fable)
+        let other = Self.key(account, fable: !fable)
+        let before = series[key], beforeOther = series[other]
         series[key] = next
-        if changed {
-            enforceCapacity(account: Self.account(key))
+        enforceCapacity(account: account)
+        if before != series[key] || beforeOther != series[other] {
             savePending = true
         }
         flush()
+    }
+
+    /// Keeps the first and last point and spreads the rest evenly, so a long series fits the limit
+    /// without losing the start of the window. Each point fills the largest remaining gap in time.
+    private static func thinned(_ points: [Point], to limit: Int) -> [Point] {
+        guard points.count > limit, limit >= 2 else { return points }
+        let last = points.count - 1
+        var kept = [0, last]
+        var gaps = [(first: 0, last: last)]
+        func span(_ gap: (first: Int, last: Int)) -> Double { points[gap.last].at - points[gap.first].at }
+        while kept.count < limit, let widest = gaps.indices.max(by: { span(gaps[$0]) < span(gaps[$1]) }) {
+            let gap = gaps.remove(at: widest)
+            let midpoint = points[gap.first].at + span(gap) / 2
+            var lower = gap.first + 1, upper = gap.last - 1
+            while lower < upper {
+                let index = (lower + upper) / 2
+                if points[index].at < midpoint { lower = index + 1 } else { upper = index }
+            }
+            let previous = lower - 1
+            let nearest = previous > gap.first && midpoint - points[previous].at <= abs(points[lower].at - midpoint)
+                ? previous : lower
+            kept.append(nearest)
+            if nearest - gap.first > 1 { gaps.append((gap.first, nearest)) }
+            if gap.last - nearest > 1 { gaps.append((nearest, gap.last)) }
+        }
+        return kept.sorted().map { points[$0] }
     }
 
     /// The saved points of the series' current window as (fraction of the window, used 0...1).
@@ -118,15 +201,16 @@ final class UsageHistory {
         flush()
     }
 
-    /// Weekly and Fable points of one account share the capacity; the oldest points go first.
+    /// Each series can use half the account's capacity plus whatever the other series leaves free.
     private func enforceCapacity(account: String) {
-        let keys = [Self.key(account, fable: false), Self.key(account, fable: true)]
-        func total() -> Int { keys.reduce(0) { $0 + (series[$1]?.points.count ?? 0) } }
-        while total() > Self.capacity {
-            let oldest = keys.compactMap { key in series[key]?.points.first.map { (key, $0.at) } }
-                .min { $0.1 < $1.1 }
-            guard let key = oldest?.0 else { return }
-            series[key]?.points.removeFirst()
+        let weekly = Self.key(account, fable: false), fable = Self.key(account, fable: true)
+        let weeklyCount = series[weekly]?.points.count ?? 0, fableCount = series[fable]?.points.count ?? 0
+        let half = Self.capacity / 2
+        for (key, count, otherCount) in [(weekly, weeklyCount, fableCount), (fable, fableCount, weeklyCount)] {
+            let limit = Self.capacity - min(half, otherCount)
+            if count > limit, let points = series[key]?.points {
+                series[key]?.points = Self.thinned(points, to: limit)
+            }
         }
     }
 
