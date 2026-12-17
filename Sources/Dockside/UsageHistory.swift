@@ -19,7 +19,7 @@ final class UsageHistory {
         var resetsAt: Double
         var duration: Double
         var points: [Point]
-        /// The latest reading seen, saved or not, so a fall after an unsampled spike still starts a new window.
+        /// The latest reading, even between chart samples, so a drop can start a new window after restart.
         var lastUsed: Double?
     }
 
@@ -82,6 +82,7 @@ final class UsageHistory {
             changed = true
         }
         next.resetsAt = reset
+        if next.lastUsed != used { changed = true }
         next.lastUsed = used
         let weekStart = reset - duration
         next.points.removeAll { $0.at < weekStart || $0.at > point.at }

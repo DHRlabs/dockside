@@ -296,6 +296,7 @@ final class BubblePanel: NSPanel {
         if let status {
             let sampleTime = status.tpsAt ?? status.checkedAt ?? now
             if status.reachable, let speed = status.tps, speed.isFinite, speed >= 0,
+               status.running > 0 || status.tpsAt != nil,
                SparkStatus.speedSampleAge.contains(now.timeIntervalSince(sampleTime)),
                lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
                 sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)

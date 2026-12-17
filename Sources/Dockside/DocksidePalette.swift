@@ -71,9 +71,9 @@ struct DocksidePalette {
 
     /// Hues a feed color may not keep: magenta-red, red and red-orange. Claude's own approved orange (hue 0.044
     /// light, 0.046 dark) is a built-in provider color, never a feed color, so this band does not touch it.
-    static let redBand: (floor: CGFloat, ceiling: CGFloat) = (0.92, 0.050)
+    private static let redBand: (floor: CGFloat, ceiling: CGFloat) = (0.89, 0.050)
 
-    private static func inRedBand(_ hue: CGFloat) -> Bool { hue < redBand.ceiling || hue > redBand.floor }
+    private static func inRedBand(_ hue: CGFloat) -> Bool { hue < redBand.ceiling || hue >= redBand.floor }
 
     /// The lighter luminous tint of a provider's color, for its five-hour window.
     func fiveHour(_ provider: UsageReading.Provider) -> NSColor {

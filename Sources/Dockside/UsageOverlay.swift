@@ -167,19 +167,40 @@ final class UsageOverlayView: NSView {
 
     static let subtitle = "week so far vs even pace"
 
-    private func tileHeight(_ group: Group, at now: Date) -> CGFloat {
-        // header 20, subtitle 16, chart 80, one 15-point row each for 5h and Fable (or its note), a further
-        // row for banked expiry dates beside a Fable row, footer 14.
-        let banked = group.fable != nil && !(group.lead?.availableResets(at: now).isEmpty ?? true)
+    private func expiryLines(for resets: [BankedReset], width: CGFloat) -> [String] {
+        guard let first = resets.first else { return [] }
+        var lines: [String] = []
+        var line = ""
+        func append(_ text: String, separator: String) {
+            let candidate = line.isEmpty ? text : line + separator + text
+            if !line.isEmpty, ceil(textSize(candidate, font: Self.smallFont).width) > width {
+                lines.append(line)
+                line = text
+            } else {
+                line = candidate
+            }
+        }
+        for word in "↻ \(first.title) expires".split(separator: " ") {
+            append(String(word), separator: " ")
+        }
+        for (index, reset) in resets.enumerated() {
+            append(reset.expiryDateText, separator: index == 0 ? " " : ", ")
+        }
+        return lines + [line]
+    }
+
+    private func tileHeight(_ group: Group, width: CGFloat, at now: Date) -> CGFloat {
+        let expiryCount = expiryLines(for: group.lead?.availableResets(at: now) ?? [], width: width).count
+        let fableOrExpiryRows = group.fable == nil ? max(1, expiryCount) : 1 + expiryCount
         return 9 + 20 + 16 + Self.chartHeight
-            + CGFloat(15 * ((group.fiveHour == nil ? 0 : 1) + 1 + (banked ? 1 : 0))) + 14 + 8
+            + CGFloat(15 * ((group.fiveHour == nil ? 0 : 1) + fableOrExpiryRows)) + 14 + 8
     }
 
     private func layout(width: CGFloat, at now: Date) -> Layout {
         let columns = columns(for: width)
         let pad = Self.padding, gap = Self.gap
         let cardWidth = (width - 2 * pad - CGFloat(columns - 1) * gap) / CGFloat(columns)
-        var heights = groups.map { tileHeight($0, at: now) }
+        var heights = groups.map { tileHeight($0, width: cardWidth - 2 * Self.inset, at: now) }
         if spark != nil { heights.append(Self.sparkTileHeight) }
         let header = Self.headerHeight(width: width)
         var y = header
@@ -390,19 +411,16 @@ final class UsageOverlayView: NSView {
             rowTop += 15
         }
         let resets = group.lead?.availableResets(at: now) ?? []
-        let expiry = resets.first.map { "↻ \($0.title) expires " + resets.map(\.expiryDateText).joined(separator: ", ") }
+        var expiry = expiryLines(for: resets, width: width)
         if let fable = group.fable {
             drawBulletRow("Fable", reading: fable, color: palette.fable, x: x, width: width, top: rowTop,
                           extra: fablePaceText(fable, weekly: weekly, at: now), now: now, palette: palette)
             rowTop += 15
-            if let expiry {
-                line(expiry, x: x, centerY: rowTop + 7.5, width: width, font: .systemFont(ofSize: 10.5),
-                     color: palette.secondary)
-                rowTop += 15
-            }
-        } else {
-            line(expiry ?? "No Fable window", x: x, centerY: rowTop + 7.5, width: width, font: .systemFont(ofSize: 10.5),
-                 color: palette.secondary)
+        } else if expiry.isEmpty {
+            expiry = ["No Fable window"]
+        }
+        for text in expiry {
+            line(text, x: x, centerY: rowTop + 7.5, width: width, font: Self.smallFont, color: palette.secondary)
             rowTop += 15
         }
         let reset = weekly.flatMap { resetFooter($0, at: now) } ?? "Weekly reset unavailable"

@@ -240,7 +240,7 @@ private enum OverlaySettingsCheck {
         }
 
         // Pale and desaturated reds must leave the red hue range too, in the overlay and the bubble.
-        for hex in ["#FFB6B6", "#B08080", "#FF5A5A", "#8C1E1E", "#FF005C", "#FF4500"] {
+        for hex in ["#FFB6B6", "#B08080", "#FF5A5A", "#8C1E1E", "#FF005C", "#FF007B", "#FF4500"] {
             let pale = UsageReading.Provider.feed(colorHex: hex)
             let readings = [UsageReading(label: "Pale", provider: pale, duration: 168 * 3600, used: 40,
                                          resetsAt: now + 84 * 3600, observedAt: now, stateIsOK: true,
@@ -359,6 +359,22 @@ private enum OverlaySettingsCheck {
         precondition(history.series[UsageHistory.key("A", fable: false)]?.points.map(\.used) == [1], "A changed feed must isolate old points")
         history.prune(now: reset + 2000)
         precondition(history.series[UsageHistory.key("A", fable: false)] == nil, "An expired window must be pruned")
+
+        // An unsampled spike must still trigger a rollover after the app restarts.
+        let spike = start + UsageHistory.spacing + 15
+        for (time, used) in [(start, 1.0), (spike - 15, 2), (spike, 90)] {
+            history.record(account: "Restart", used: used, resetsAt: reset, duration: week, source: source, at: time)
+        }
+        let restartKey = UsageHistory.key("Restart", fable: false)
+        let restarted = UsageHistory(file: file)
+        precondition(restarted.series[restartKey]?.points.map(\.used) == [1, 2], "The spike must remain unsampled")
+        restarted.record(account: "Restart", used: 3, resetsAt: reset, duration: week, source: source, at: spike + 15)
+        precondition(UsageHistory(file: file).series[restartKey]?.points.map(\.used) == [3],
+                     "A drop from an unsampled spike must roll over the saved history after restart")
+        let before = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
+        restarted.record(account: "Restart", used: 3, resetsAt: reset, duration: week, source: source, at: spike + 30)
+        let after = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
+        precondition(before != nil && before == after, "An unchanged reading between samples must not replace the file")
 
         // Weekly and Fable points of one account share the 200-point cap.
         let long = 40 * 86400.0
@@ -556,6 +572,27 @@ private enum OverlaySettingsCheck {
         guard let cached = inkBounds(render(card), speedRow), cached.maxX - cached.minX >= 50 else {
             preconditionFailure("An offline Spark must show its cached speed")
         }
+
+        panel.updateSpark(nil)
+        let busyTime = now - 45
+        let busyStamp = UsageDate.format(busyTime)
+        panel.updateSpark(status("""
+            {"reachable":true,"models":["Sample Model"],"tps":41.8,"tps_at":"\(busyStamp)","checked_at":"\(busyStamp)",
+             "running":2,"waiting":0,"lanes_total":6,"lanes_ours":3}
+            """), at: busyTime)
+        for age in [30.0, 15, 0] {
+            let received = now - age
+            panel.updateSpark(status("""
+                {"reachable":true,"models":["Sample Model"],"tps":41.8,"running":0,"waiting":0,
+                 "lanes_total":6,"lanes_ours":3,"checked_at":"\(UsageDate.format(received))"}
+                """), at: received)
+        }
+        precondition(panel.speedSamples(at: now).map(\.value) == [41.8, nil, nil, nil],
+                     "Three idle replies with untimestamped cached speed must add three chart gaps")
+        precondition((card.accessibilityValue() as? String)?.contains("41.8 tokens per second last") == true)
+        precondition(inkBounds(render(card), speedRow).map { $0.maxX - $0.minX } == cached.maxX - cached.minX,
+                     "The idle Spark card must still render its cached speed")
+
         panel.updateSpark(status("""
             {"reachable":false,"models":["Sample Model"],"running":0,"waiting":0,"lanes_total":6,"checked_at":"\(time)"}
             """), at: now)
@@ -792,20 +829,71 @@ private enum OverlaySettingsCheck {
         let expiryRow = NSRect(x: 24, y: header + 9 + 36 + 80 + 15 + 1, width: 428, height: 13)
         precondition(inkBounds(render(card), expiryRow) != nil, "The banked expiry line must draw beside a Fable row")
 
-        // 8. The red band stays out of every feed color, and Claude's approved orange is never flagged as red.
+        let firstExpiry = Calendar(identifier: .gregorian).nextDate(after: now,
+                                                                   matching: DateComponents(month: 1, day: 4, hour: 12),
+                                                                   matchingPolicy: .nextTime)!
+        let resets = [0.0, 7, 14, 21].map { days in
+            BankedReset(kind: "full", title: "Full reset", expiresAt: firstExpiry + days * 86400)
+        }
+        let neighbors = ["Second", "Third"].map { name in
+            reading(name, .codex, hours: 168, used: 40, remaining: 48, account: name, weekly: true, now: now)
+        }
+        func fitResets(_ dates: [BankedReset]) -> NSSize {
+            panel.update([weekWith(dates), fableRow] + neighbors)
+            let size = card.fit(maxWidth: 644)
+            card.frame.size = size
+            return size
+        }
+        let compactPlain = fitResets([])
+        let compactTwo = fitResets(Array(resets.prefix(2)))
+        let compactFour = fitResets(resets)
+        precondition(compactFour.width == 644 && compactTwo.height == compactPlain.height + 15
+                     && compactFour.height == compactTwo.height + 15,
+                     "Four expiries at 644 points must add a second expiry row: \(compactPlain), \(compactTwo), \(compactFour)")
+        let expiryTop = UsageOverlayView.headerHeight(width: 644) + 9 + 36 + 80 + 15
+        let expiryRows = NSRect(x: 24, y: expiryTop, width: 180, height: 30)
+        let continuation = NSRect(x: 24, y: expiryTop + 15, width: 180, height: 15)
         for dark in [false, true] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            _ = fitResets(resets)
+            let original = render(card)
+            for index in resets.indices {
+                var updated = resets
+                updated[index] = BankedReset(kind: "full", title: "Full reset", expiresAt: resets[index].expiresAt + 86400)
+                precondition(fitResets(updated) == compactFour)
+                let region = index == 3 ? continuation : expiryRows
+                precondition(regionPixels(original, region) != regionPixels(render(card), region),
+                             "Changing expiry \(index + 1) must change the visible date (dark=\(dark))")
+            }
+            try save(original, name: dark ? "banked-resets-dark" : "banked-resets-light")
+        }
+
+        // 8. The red band stays out of every feed color, and Claude's approved orange is never flagged as red.
+        let magentaRed = "#FF007B"
+        precondition(isRed(feedColor(magentaRed)!), "The detector must catch the unremapped magenta-red fixture")
+        var feedColors = [magentaRed]
+        for hue in stride(from: 0.0, to: 1.0, by: 0.004) {
+            for (saturation, brightness) in [(0.21, 0.5), (0.55, 0.9), (1.0, 1.0), (1.0, 0.45)] {
+                let color = NSColor(hue: hue, saturation: saturation, brightness: brightness, alpha: 1).usingColorSpace(.sRGB)!
+                feedColors.append(String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
+                                         Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded())))
+            }
+        }
+        let claudeFive = reading("Sample 5h", .claude, hours: 5, used: 62, remaining: 3, now: now)
+        panel.update([week, claudeFive])
+        card.frame.size = card.fit(maxWidth: 476)
+        for dark in [false, true] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
             let palette = DocksidePalette(dark: dark)
             precondition(!isRed(palette.provider(.claude)) && !isRed(palette.fiveHour(.claude)),
                          "Claude orange must not read as red (dark=\(dark))")
-            for hue in stride(from: 0.0, to: 1.0, by: 0.004) {
-                for (saturation, brightness) in [(0.21, 0.5), (0.55, 0.9), (1.0, 1.0), (1.0, 0.45)] {
-                    let color = NSColor(hue: hue, saturation: saturation, brightness: brightness, alpha: 1).usingColorSpace(.sRGB)!
-                    let hex = String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
-                                     Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded()))
-                    let provider = UsageReading.Provider.feed(colorHex: hex)
-                    precondition(!isRed(palette.provider(provider)) && !isRed(palette.fiveHour(provider)),
-                                 "\(hex) stays red (dark=\(dark))")
-                }
+            if let pixel = firstRedPixel(render(card)) {
+                preconditionFailure("Blended Claude orange must not read as red (dark=\(dark)): \(pixel)")
+            }
+            for hex in feedColors {
+                let provider = UsageReading.Provider.feed(colorHex: hex)
+                precondition(!isRed(palette.provider(provider)) && !isRed(palette.fiveHour(provider)),
+                             "\(hex) stays red (dark=\(dark))")
             }
         }
 
@@ -1284,9 +1372,8 @@ private enum OverlaySettingsCheck {
         let spread = red - min(green, blue)
         guard red >= max(green, blue), spread > 0.20 * red else { return false }
         let hue = (green - blue) / (6 * spread)
-        // The red band is inside the palette's remap band (hue above 0.92 or below 0.050) and stops short of
-        // Claude's approved orange (hue 0.044 in light mode, 0.046 in dark), which is never red.
-        return hue > -0.08 && hue < 0.040
+        // Leave room for 8-bit blending around Claude's approved orange while still catching magenta-red.
+        return hue > -0.105 && hue < 0.025
     }
 
     private static func firstRedPixel(_ image: NSBitmapImageRep) -> (x: Int, y: Int, rgba: [Int])? {
@@ -1294,7 +1381,11 @@ private enum OverlaySettingsCheck {
         for y in 0..<image.pixelsHigh {
             for x in 0..<image.pixelsWide {
                 image.getPixel(&rgba, atX: x, y: y)
-                if rgba[3] > 204, isRed(CGFloat(rgba[0]), CGFloat(rgba[1]), CGFloat(rgba[2])) { return (x, y, rgba) }
+                // Low-chroma antialiasing can shift the apparent hue of Claude orange near a neutral edge.
+                let chroma = rgba[0] - min(rgba[1], rgba[2])
+                if rgba[3] > 204, chroma >= 32, isRed(CGFloat(rgba[0]), CGFloat(rgba[1]), CGFloat(rgba[2])) {
+                    return (x, y, rgba)
+                }
             }
         }
         return nil
