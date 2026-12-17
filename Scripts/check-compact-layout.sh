@@ -99,21 +99,21 @@ struct CompactLayoutCheck {
         assert(keyed.map(\.name) == ["Work", "Work 5h"])
         assert(keyed.allSatisfy { $0.weekly != nil && $0.fiveHour == nil })
 
-        // Normal geometry: a 62-point column, 13-point inset and 16-point gap at a 50-point Dock, scaled by height / 50.
+        // Normal geometry: an 84-point column, 13-point inset and 16-point gap at a 50-point Dock, scaled by height / 50.
         for height: CGFloat in [48, 50, 58] {
             let layout = BubblePanel.normalLayout(height: height, count: 4)
             let s = min(1.16, height / 50)
-            assert(abs(layout.columnWidth - 62 * s) <= 0.25 && abs(layout.inset - 13 * s) <= 0.25
-                   && abs(layout.gap - 16 * s) <= 0.25 && abs(layout.width - (2 * 13 + 4 * 62 + 3 * 16) * s) <= 2,
+            assert(abs(layout.columnWidth - 84 * s) <= 0.25 && abs(layout.inset - 13 * s) <= 0.25
+                   && abs(layout.gap - 16 * s) <= 0.25 && abs(layout.width - (2 * 13 + 4 * 84 + 3 * 16) * s) <= 2,
                    "\(height)pt: \(layout)")
             let big = NSAttributedString(string: "100", attributes: [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: 19 * s, weight: .bold)])
-            let unit = NSAttributedString(string: "%", attributes: [.font: NSFont.systemFont(ofSize: 10 * s, weight: .semibold)])
-            assert(big.size().width + unit.size().width <= layout.columnWidth,
-                   "\(height)pt column must fit a bold 100 with its small percent sign")
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 14.5 * s, weight: .bold)])
+            let unit = NSAttributedString(string: "%", attributes: [.font: NSFont.systemFont(ofSize: 9.5 * s, weight: .semibold)])
+            assert(big.size().width + unit.size().width <= layout.columnWidth - 30 * s,
+                   "\(height)pt column must fit a bold 100 with its small percent sign beside the icon")
         }
         let normal = BubblePanel.normalMinimum(height: 58, count: groups.count)
-        assert(abs(normal - (2 * 13 + CGFloat(groups.count) * 62 + CGFloat(groups.count - 1) * 16) * 1.16) <= 2)
+        assert(abs(normal - (2 * 13 + CGFloat(groups.count) * 84 + CGFloat(groups.count - 1) * 16) * 1.16) <= 2)
 
         let compact = BubblePanel.compactMeterLayout(available: 194, count: 4)!
         assert(BubblePanel.compactMinimum(count: 4) == 194)
@@ -182,8 +182,10 @@ struct CompactLayoutCheck {
                                  label: "Show Desktop", tooltip: "", enabled: true, toggled: false,
                                  symbol: nil, registrationOrder: 0)
         _ = NSApplication.shared
-        // At 2x, 50.26pt becomes 50.5pt and needs 324pt for the full normal layout.
-        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(323, .compact, 224), (324, .normal, 324)] {
+        // At 2x, 50.26pt becomes 50.5pt and needs 414pt for the full normal layout (85pt columns, 13pt inset, 16pt gap).
+        let fractionalNeed = BubblePanel.normalMinimum(height: 50.5, count: groups.count)
+        assert(fractionalNeed == 414, "\(fractionalNeed)")
+        for (available, stage, width): (CGFloat, DockStage, CGFloat) in [(fractionalNeed - 1, .compact, 224), (fractionalNeed, .normal, fractionalNeed)] {
             let dock = DockLocation(frame: NSRect(x: available + 12, y: 4, width: 400, height: 50.26),
                                     orientation: .bottom, screenFrame: NSRect(x: 0, y: 0, width: 1200, height: 800),
                                     backingScale: 2)

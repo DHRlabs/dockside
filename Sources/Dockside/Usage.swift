@@ -41,6 +41,27 @@ struct BankedReset: Codable, Equatable {
     var expiryLine: String { "\(title) · expires \(expiryDateText)" }
 }
 
+/// One measured point of a usage window: when it was read and how much of the window was used (0...100).
+struct UsageSamplePoint: Codable, Equatable {
+    let at: Date
+    let used: Double
+
+    /// Feed entries of `[unixSeconds, usedPercent]`: drops malformed or non-finite entries, clamps use to
+    /// 0...100 and sorts oldest first. Returns nil when nothing valid is left.
+    static func sanitized(_ raw: [[Double]]?) -> [[Double]]? {
+        let valid = (raw ?? []).compactMap { entry -> [Double]? in
+            guard entry.count == 2, entry[0].isFinite, entry[1].isFinite, entry[0] > 946_684_800, entry[0] < 4_000_000_000
+            else { return nil }
+            return [entry[0], min(100, max(0, entry[1]))]
+        }.sorted { $0[0] < $1[0] }
+        return valid.isEmpty ? nil : valid
+    }
+
+    static func points(_ raw: [[Double]]?) -> [UsageSamplePoint]? {
+        sanitized(raw)?.map { UsageSamplePoint(at: Date(timeIntervalSince1970: $0[0]), used: $0[1]) }
+    }
+}
+
 struct UsageReading: Equatable {
     enum Provider: Equatable {
         case claude
@@ -69,6 +90,8 @@ struct UsageReading: Equatable {
     /// The account's banked resets, when supplied by the source.
     let bankedResets: [BankedReset]?
     let isAnthropicFeedAccount: Bool
+    /// Measured points of this window the feed supplied, oldest first; nil when the feed sent none.
+    let series: [UsageSamplePoint]?
     /// True when the reading came from the usage feed rather than this Mac's own pollers.
     private(set) var isFromFeed = false
 
@@ -81,7 +104,7 @@ struct UsageReading: Equatable {
     init(label: String, provider: Provider, duration: TimeInterval?, used: Double?,
          resetsAt: Date?, observedAt: Date?, stateIsOK: Bool, hoverOnly: Bool = false,
          account: String? = nil, isWeekly: Bool = false, bankedResets: [BankedReset]? = nil,
-         isAnthropicFeedAccount: Bool = false) {
+         isAnthropicFeedAccount: Bool = false, series: [UsageSamplePoint]? = nil) {
         self.label = label
         self.provider = provider
         self.duration = duration
@@ -94,6 +117,7 @@ struct UsageReading: Equatable {
         self.isWeekly = isWeekly
         self.bankedResets = bankedResets
         self.isAnthropicFeedAccount = isAnthropicFeedAccount
+        self.series = series?.isEmpty == true ? nil : series
     }
 
     /// The provider whose service color fills this reading's bar: every Anthropic seat uses Claude's,
@@ -1217,7 +1241,7 @@ enum UsageClient {
                                    observedAt: UsageDate.parse(window.measuredAt) ?? observedAt,
                                    stateIsOK: account.state == "ok", hoverOnly: order == 2,
                                    account: accountID, isWeekly: order == 1, bankedResets: account.resets,
-                                   isAnthropicFeedAccount: isAnthropic)
+                                   isAnthropicFeedAccount: isAnthropic, series: UsageSamplePoint.points(window.series))
             if let prior = rowsByOrder[order], prior.isCurrent(at: now) || !row.isCurrent(at: now) { continue }
             rowsByOrder[order] = row
         }
@@ -1449,17 +1473,29 @@ private struct LadderAccount: Decodable {
         let resetsAt: String
         let measuredAt: String?
         let durationMins: Double?
+        /// Optional measured points, each `[unixSeconds, usedPercent]`.
+        let series: [[Double]]?
 
         private enum CodingKeys: String, CodingKey {
-            case used
+            case used, series
             case resetsAt = "resets_at", measuredAt = "measured_at", durationMins = "duration_mins"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            used = try container.decode(Double.self, forKey: .used)
+            resetsAt = try container.decode(String.self, forKey: .resetsAt)
+            measuredAt = try container.decodeIfPresent(String.self, forKey: .measuredAt)
+            durationMins = try container.decodeIfPresent(Double.self, forKey: .durationMins)
+            series = UsageSamplePoint.sanitized(
+                (try? container.decodeIfPresent([UsageElement<[Double]>].self, forKey: .series))?.compactMap(\.value))
         }
 
         func feedWindow(label: String, minutes: Double) -> FeedWindow? {
             // Agent Ladder reports an exhausted window as a little over 100.
             guard used.isFinite, used >= 0, UsageDate.parse(resetsAt) != nil else { return nil }
             return FeedWindow(label: label, used: min(used, 100), resetsAt: resetsAt,
-                              durationMins: durationMins ?? minutes, measuredAt: measuredAt)
+                              durationMins: durationMins ?? minutes, measuredAt: measuredAt, series: series)
         }
     }
 
@@ -1583,15 +1619,19 @@ struct FeedWindow: Codable {
     let resetsAt: String?
     let durationMins: Double?
     let measuredAt: String?
+    /// Optional measured points, each `[unixSeconds, usedPercent]`; absent in feeds that send none.
+    let series: [[Double]]?
 
-    private enum CodingKeys: String, CodingKey { case label, used, resetsAt, durationMins, measuredAt }
+    private enum CodingKeys: String, CodingKey { case label, used, resetsAt, durationMins, measuredAt, series }
 
-    fileprivate init(label: String, used: Double, resetsAt: String, durationMins: Double, measuredAt: String?) {
+    fileprivate init(label: String, used: Double, resetsAt: String, durationMins: Double, measuredAt: String?,
+                     series: [[Double]]? = nil) {
         self.label = label
         self.used = used
         self.resetsAt = resetsAt
         self.durationMins = durationMins
         self.measuredAt = measuredAt
+        self.series = series
     }
 
     init(from decoder: Decoder) throws {
@@ -1602,5 +1642,7 @@ struct FeedWindow: Codable {
         let minutes = try? container.decode(Double.self, forKey: .durationMins)
         durationMins = minutes.flatMap { $0.isFinite ? $0 : nil }
         measuredAt = try? container.decodeIfPresent(String.self, forKey: .measuredAt)
+        series = UsageSamplePoint.sanitized(
+            (try? container.decodeIfPresent([UsageElement<[Double]>].self, forKey: .series))?.compactMap(\.value))
     }
 }

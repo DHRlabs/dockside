@@ -1675,6 +1675,61 @@ struct FeedAccountsCheck {
             assert(reading.availableResets(at: expiries[1]).isEmpty)
         }
         print("Banked resets -> 2 available (Dec 12 and Dec 25); malformed, absent and empty values preserve windows")
+        // Optional measured series: Ladder `[unixSeconds, usedPercent]` points decode, validate, survive the
+        // cache round trip, and a feed without them is unchanged.
+        let seriesNow = Date()
+        let weekStart = seriesNow.addingTimeInterval(-3 * 86400).timeIntervalSince1970
+        let seriesReset = UsageDate.format(seriesNow.addingTimeInterval(4 * 86400))
+        let seriesJSON = """
+        {"accounts":[
+          {"family":"claude","key":"main","label":"Anthropic seat","source":"fixture","seven_day":
+            {"used":30,"resets_at":"\(seriesReset)","series":[[\(weekStart + 7200),12.5],[\(weekStart + 3600),4],
+              [\(weekStart + 10800),130],[\(weekStart + 14400),-3],[null,5],[1,2,3],"bad",[\(weekStart + 18000)]]}},
+          {"family":"codex","key":"codex","source":"fixture","secondary":
+            {"used":10,"resets_at":"\(seriesReset)","duration_mins":10080}}]}
+        """
+        let seriesFeed = try! JSONDecoder().decode(UsageFeed.self, from: Data(seriesJSON.utf8)).accounts
+        let seriesWindow = seriesFeed.first?.windows?.first { $0.label == "week" }
+        assert(seriesWindow?.series?.map { $0[0] } == [weekStart + 3600, weekStart + 7200, weekStart + 10800, weekStart + 14400],
+               "Series must drop malformed points and sort oldest first: \(String(describing: seriesWindow?.series))")
+        assert(seriesWindow?.series?.map { $0[1] } == [4, 12.5, 100, 0], "Series must clamp use to 0...100")
+        let cached = try! JSONDecoder().decode(FeedAccount.self, from: JSONEncoder().encode(seriesFeed[0]))
+        assert(cached.windows?.first { $0.label == "week" }?.series == seriesWindow?.series, "The cache must keep the series")
+        let seriesReadings = UsageClient.feedReadings(from: seriesFeed, names: ["Anthropic seat", "Codex"])
+        let weekly = seriesReadings.first { $0.isWeekly && $0.label == "Anthropic seat" }
+        assert(weekly?.series?.count == 4 && weekly?.series?.first?.at == Date(timeIntervalSince1970: weekStart + 3600)
+               && weekly?.series?.last?.used == 0, "The weekly reading must carry its series")
+        assert(seriesReadings.filter { $0.label.hasPrefix("Codex") }.allSatisfy { $0.series == nil },
+               "A window without a series stays without one")
+        print("Feed series -> 4 valid points, sorted and clamped, preserved by the cache; windows without series unchanged")
+
+        let strictFields = ["used": "10", "resets_at": "\"\(seriesReset)\"", "measured_at": "\"\(UsageDate.format(seriesNow))\"",
+                            "duration_mins": "10080"]
+        func codexWithSecondary(_ fields: [String: String]) -> [UsageReading] {
+            let metadata = fields.sorted { $0.key < $1.key }.map { "\"\($0.key)\":\($0.value)" }.joined(separator: ",")
+            let payload = """
+            {"accounts":[{"family":"codex","key":"codex","source":"fixture",
+              "primary":{"used":4,"resets_at":"\(seriesReset)","duration_mins":300,"series":{"bad":true}},
+              "secondary":{\(metadata),"series":[[\(weekStart + 3600),4],false,{"bad":true}]}}]}
+            """
+            return UsageClient.feedReadings(from: accounts(payload), names: ["Codex"])
+        }
+        let validWindows = codexWithSecondary(strictFields)
+        assert(describe(validWindows) == "Codex 5h=4 Codex=10")
+        assert(validWindows.first?.series == nil && validWindows.last?.series?.map(\.used) == [4],
+               "Malformed series containers and entries must be isolated from their windows")
+        for (key, malformed) in [("used", "\"bad\""), ("resets_at", "true"),
+                                 ("measured_at", "42"), ("duration_mins", "\"bad\"")] {
+            var fields = strictFields
+            fields[key] = malformed
+            assert(describe(codexWithSecondary(fields)) == "Codex 5h=4",
+                   "Malformed \(key) must reject only the affected window")
+        }
+        var withoutDuration = strictFields
+        withoutDuration.removeValue(forKey: "duration_mins")
+        assert(describe(codexWithSecondary(withoutDuration)) == "Codex 5h=4 Codex=10",
+               "An absent duration must still use the documented secondary window")
+        print("PASS malformed Ladder window metadata rejects only that window; malformed series data keeps valid windows")
         print("Feed account checks passed")
     }
 }

@@ -68,12 +68,13 @@ enum CockpitDraw {
     }
 
     /// A crisp white pace needle with rounded caps and a soft dark halo so it reads on light and glass plates.
-    static func paceNeedle(x: CGFloat, centerY: CGFloat, height: CGFloat, width: CGFloat, palette: DocksidePalette) {
+    static func paceNeedle(x: CGFloat, centerY: CGFloat, height: CGFloat, width: CGFloat, palette: DocksidePalette,
+                           alpha: CGFloat = 1) {
         let needle = NSRect(x: x - width / 2, y: centerY - height / 2, width: width, height: height)
         let halo = needle.insetBy(dx: -width * 0.35, dy: -width * 0.35)
-        NSColor.black.withAlphaComponent(palette.dark ? 0.5 : 0.35).setFill()
+        NSColor.black.withAlphaComponent((palette.dark ? 0.5 : 0.35) * alpha).setFill()
         NSBezierPath(roundedRect: halo, xRadius: halo.width / 2, yRadius: halo.width / 2).fill()
-        NSColor.white.setFill()
+        NSColor.white.withAlphaComponent(alpha).setFill()
         NSBezierPath(roundedRect: needle, xRadius: width / 2, yRadius: width / 2).fill()
     }
 
@@ -99,10 +100,11 @@ enum CockpitDraw {
     }
 }
 
-/// A bold tabular number with a small muted unit on the same baseline, centered on `centerX`.
-/// Shrinks to fit `width` instead of letting the unit grow.
-func drawBigNumber(_ digits: String, unit: String?, centerX: CGFloat, baseline: CGFloat, width: CGFloat,
-                   scale s: CGFloat, color: NSColor, unitColor: NSColor, digitSize: CGFloat, unitSize: CGFloat) {
+/// A bold tabular number with an optional small muted unit, right-aligned to `right` and hanging from `top`.
+/// Shrinks to fit `width` and returns the left edge of the number.
+@discardableResult
+func drawRightNumber(_ digits: String, unit: String?, right: CGFloat, top: CGFloat, width: CGFloat,
+                     scale s: CGFloat, color: NSColor, unitColor: NSColor, digitSize: CGFloat, unitSize: CGFloat) -> CGFloat {
     var fit: CGFloat = 1
     while true {
         let digitFont = NSFont.monospacedDigitSystemFont(ofSize: digitSize * s * fit, weight: .bold)
@@ -118,7 +120,8 @@ func drawBigNumber(_ digits: String, unit: String?, centerX: CGFloat, baseline: 
             fit -= 0.05
             continue
         }
-        text.draw(at: NSPoint(x: centerX - size.width / 2, y: baseline + digitFont.descender))
-        return
+        let left = right - size.width
+        text.draw(at: NSPoint(x: left, y: top - ceil(digitFont.ascender - digitFont.descender)))
+        return left
     }
 }

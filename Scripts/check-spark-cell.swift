@@ -343,7 +343,7 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
                      account: name, isWeekly: true)
     }
     let stages: [(DockStage, String, CGFloat, CGFloat)] = [
-        (.normal, "normal", 510, 78), (.compact, "compact", 355, 54), (.pinched, "pinched", 92, 12)
+        (.normal, "normal", 650, 100), (.compact, "compact", 355, 54), (.pinched, "pinched", 92, 12)
     ]
     for (dark, scheme) in [(true, "dark"), (false, "light")] {
         for (stage, name, available, addedWidth) in stages {

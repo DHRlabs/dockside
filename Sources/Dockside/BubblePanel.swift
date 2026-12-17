@@ -139,7 +139,7 @@ final class BubblePanel: NSPanel {
         -> (inset: CGFloat, gap: CGFloat, columnWidth: CGFloat, width: CGFloat) {
         let s = normalScale(height)
         func half(_ value: CGFloat) -> CGFloat { (value * 2).rounded() / 2 }
-        let column = half(62 * s), inset = half(13 * s), gap = half(16 * s)
+        let column = half(84 * s), inset = half(13 * s), gap = half(16 * s)
         let width = 2 * inset + CGFloat(count) * column + CGFloat(max(0, count - 1)) * gap
         return (inset, gap, column, width)
     }
@@ -287,6 +287,12 @@ final class BubblePanel: NSPanel {
                       let duration = reading.duration else { continue }
                 usageHistory.record(account: group.key, fable: fable, used: used, resetsAt: reset, duration: duration,
                                     source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed), at: now)
+                if let series = reading.series, !series.isEmpty {
+                    usageHistory.mergeSeries(account: group.key, fable: fable, points: series, resetsAt: reset,
+                                             duration: duration,
+                                             source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed),
+                                             at: now)
+                }
             }
         }
         usageHistory.prune(now: now)
@@ -596,81 +602,80 @@ final class UsageMetersView: NSView {
             }
             SparkDrawing.normal(spark, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
                                 scale: s, theme: theme, palette: palette,
-                                icon: BubblePanel.AccountIcon.images[.spark])
+                                icon: BubblePanel.AccountIcon.images[.spark], at: now)
         }
     }
 
     /// One account cell at the approved geometry, in points at a 50-point Dock: icon and banked count top left,
-    /// five-hour pie top right, the weekly percent in the middle, the weekly bar at 40 with its pace needle.
+    /// the weekly percent top right, the weekly bar with its pace needle at 23, and under it the thinner
+    /// five-hour bar when the account has both windows.
     private func drawNormalCell(_ group: BubblePanel.UsageGroup, lead: UsageReading, in cell: NSRect, at now: Date,
                                 scale s: CGFloat, palette: DocksidePalette) {
         let top = cell.maxY
-        let iconBox = NSRect(x: cell.minX, y: top - 17 * s, width: 24 * s, height: 12 * s)
-        var left = cell.minX
-        if group.icon != nil {
-            left += BubblePanel.drawGroupIcon(group, in: iconBox, palette: palette, centered: false)
-        } else {
-            let font = NSFont.systemFont(ofSize: 9.5 * s, weight: .semibold)
-            let width = min(30 * s, ceil(textSize(group.name, font: font).width))
-            drawText(group.name, in: NSRect(x: cell.minX, y: iconBox.minY - 0.5 * s, width: width + 1, height: 13 * s),
-                     font: font, color: palette.primary)
-            left += width
+        let weekly = group.displayedWeekly(at: now)
+        let shown = weekly ?? group.fiveHour ?? lead
+        let share = shown.share(at: now)
+        let digits = share == nil ? "--" : String(format: "%.0f", locale: .current, shown.used ?? 0)
+        let percentLeft = drawRightNumber(digits, unit: share == nil ? nil : "%", right: cell.maxX,
+                                          top: top - 4 * s, width: cell.width - 17 * s, scale: s,
+                                          color: share == nil ? palette.secondary : palette.primary,
+                                          unitColor: palette.secondary, digitSize: 14.5, unitSize: 9.5)
+        let labelRight = percentLeft - 4 * s
+        let labelFont = NSFont.systemFont(ofSize: 9.5 * s, weight: .semibold)
+        let badgeGap = 2.5 * s
+        var badges: [(text: String, font: NSFont, color: NSColor)] = []
+        if weekly == nil {
+            badges.append(("5h", labelFont, palette.legible(palette.fiveHour(group.barProvider))))
         }
         let banked = lead.availableResets(at: now).count
         if banked > 0 {
             let font = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
-            drawText("↻\(banked)", in: NSRect(x: left + 4 * s, y: iconBox.minY - 0.5 * s, width: 24 * s, height: 13 * s),
-                     font: font, color: palette.resetText)
+            badges.append(("↻\(banked)", font, palette.resetText))
         }
-        let weekly = group.displayedWeekly(at: now)
-        if weekly == nil {
-            // A five-hour-only account shows its 5h reading where the weekly one would be; name it.
-            drawText("5h", in: NSRect(x: cell.maxX - 20 * s, y: top - 17.5 * s, width: 20 * s, height: 12 * s),
-                     font: .systemFont(ofSize: 9 * s, weight: .semibold), color: palette.legible(palette.fiveHour(group.barProvider)),
-                     alignment: .right)
-        } else if let fiveHour = group.fiveHour, let fraction = fiveHour.share(at: now) {
-            drawPie(at: NSPoint(x: cell.maxX - 5.5 * s, y: top - 11 * s), radius: 4.5 * s,
-                    fraction: fraction, color: palette.fiveHour(group.barProvider), palette: palette)
+        let widths = badges.map { ceil(textSize($0.text, font: $0.font).width) + s }
+        let nameWidth = max(0, labelRight - cell.minX - widths.reduce(0, +) - badgeGap * CGFloat(badges.count))
+        func labelRect(x: CGFloat, width: CGFloat) -> NSRect {
+            NSRect(x: x, y: top - 18.5 * s, width: width, height: 14 * s)
         }
-        let shown = weekly ?? group.fiveHour ?? lead
-        let share = shown.share(at: now)
-        let digits = share == nil ? "--" : String(format: "%.0f", locale: .current, shown.used ?? 0)
-        drawBigNumber(digits, unit: share == nil ? nil : "%", centerX: cell.midX, baseline: top - 32.2 * s,
-                      width: cell.width, scale: s, color: share == nil ? palette.secondary : palette.primary,
-                      unitColor: palette.secondary, digitSize: 19, unitSize: 10)
-        let bar = NSRect(x: cell.minX, y: top - 44.5 * s, width: cell.width, height: 4.5 * s)
-        drawWeeklyBar(shown, in: bar, at: now, palette: palette, scale: s)
+        var left = cell.minX
+        if group.icon != nil, nameWidth > 0 {
+            let iconBox = NSRect(x: left, y: top - 18 * s, width: min(30 * s, nameWidth), height: 13 * s)
+            left += min(nameWidth, BubblePanel.drawGroupIcon(group, in: iconBox, palette: palette, centered: false))
+        } else {
+            let width = min(nameWidth, ceil(textSize(group.name, font: labelFont).width) + s)
+            var name = group.name
+            // Keep an identifying letter when AppKit's ellipsis would take the entire label.
+            if let initial = name.first, textSize("\(initial)…", font: labelFont).width > width {
+                name = String(initial)
+            }
+            drawText(name, in: labelRect(x: left, width: width), font: labelFont, color: palette.primary)
+            left += width
+        }
+        for (badge, width) in zip(badges, widths) {
+            if left > cell.minX { left += badgeGap }
+            let fit = min(width, labelRight - left)
+            guard fit > 0 else { break }
+            drawText(badge.text, in: labelRect(x: left, width: fit), font: badge.font, color: badge.color)
+            left += fit
+        }
+        drawUsageRow(shown, in: NSRect(x: cell.minX, y: top - 31 * s, width: cell.width, height: 8 * s), at: now,
+                     palette: palette, scale: s, needleHeight: 13 * s, needleWidth: 2 * s, needleAlpha: 1)
+        if weekly != nil, let fiveHour = group.fiveHour, fiveHour.share(at: now) != nil {
+            drawUsageRow(fiveHour, in: NSRect(x: cell.minX, y: top - 41 * s, width: cell.width, height: 4 * s), at: now,
+                         palette: palette, scale: s, needleHeight: 7 * s, needleWidth: 1.3 * s, needleAlpha: 0.85)
+        }
     }
 
-    private func drawPie(at center: NSPoint, radius: CGFloat, fraction: Double, color: NSColor,
-                         palette: DocksidePalette) {
-        palette.ghost(color).setFill()
-        NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
-        guard fraction > 0 else { return }
-        color.setFill()
-        if fraction >= 0.999 {
-            NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
-            return
-        }
-        let wedge = NSBezierPath()
-        wedge.move(to: center)
-        wedge.line(to: NSPoint(x: center.x, y: center.y + radius))
-        wedge.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - CGFloat(fraction) * 360,
-                        clockwise: true)
-        wedge.close()
-        wedge.fill()
-    }
-
-    private func drawWeeklyBar(_ reading: UsageReading, in bar: NSRect, at now: Date,
-                               palette: DocksidePalette, scale s: CGFloat) {
+    private func drawUsageRow(_ reading: UsageReading, in bar: NSRect, at now: Date, palette: DocksidePalette,
+                              scale s: CGFloat, needleHeight: CGFloat, needleWidth: CGFloat, needleAlpha: CGFloat) {
         let color = meterFillColor(for: reading, palette: palette)
-        let share = reading.share(at: now) ?? 0
         let pace = reading.pace(at: now)
         let path = CockpitDraw.themedBarPath(bar, theme: theme, scale: s)
-        CockpitDraw.fillUsageBar(bar, clip: path, share: share, pace: pace, lit: color, ghost: palette.ghost(color))
+        CockpitDraw.fillUsageBar(bar, clip: path, share: reading.share(at: now) ?? 0, pace: pace, lit: color,
+                                 ghost: palette.ghost(color))
         guard let pace else { return }
         CockpitDraw.paceNeedle(x: bar.minX + min(bar.width - 1, max(1, bar.width * pace)), centerY: bar.midY,
-                               height: 9.5 * s, width: 2 * s, palette: palette)
+                               height: needleHeight, width: needleWidth, palette: palette, alpha: needleAlpha)
     }
 
     @discardableResult
