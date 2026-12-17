@@ -21,6 +21,8 @@ final class BubblePanel: NSPanel {
     struct UsageGroup {
         let name: String
         let provider: UsageReading.Provider
+        /// The feed's own account key, which names the account's saved weekly history.
+        let key: String
         var fiveHour: UsageReading?
         var weekly: UsageReading?
         var fable: UsageReading?
@@ -28,6 +30,12 @@ final class BubblePanel: NSPanel {
         /// The reading that stands for the account when only one fits.
         var lead: UsageReading? { weekly ?? fiveHour }
         var readings: [UsageReading] { [fiveHour, weekly, fable].compactMap { $0 } }
+
+        /// The weekly reading to show, or nil when the account is five-hour-only: it has no weekly window,
+        /// or its weekly reading is empty while the five-hour one is live.
+        func displayedWeekly(at now: Date) -> UsageReading? {
+            weekly?.share(at: now) == nil && fiveHour?.share(at: now) != nil ? nil : weekly
+        }
 
         func markerColor(_ palette: DocksidePalette) -> NSColor {
             iconTint(palette) ?? palette.provider(barProvider)
@@ -71,6 +79,27 @@ final class BubblePanel: NSPanel {
         })
     }
 
+    /// Draws the account's icon fitted inside `box` (left or center aligned, vertically centered) and
+    /// returns the width it used, or 0 when the account has no icon.
+    @discardableResult
+    static func drawGroupIcon(_ group: UsageGroup, in box: NSRect, palette: DocksidePalette,
+                              centered: Bool) -> CGFloat {
+        guard let icon = group.icon, let image = AccountIcon.images[icon], image.size.width > 0,
+              image.size.height > 0 else { return 0 }
+        let aspect = image.size.width / image.size.height
+        let height = min(box.height, box.width / aspect)
+        let width = height * aspect
+        let rect = NSRect(x: centered ? box.midX - width / 2 : box.minX, y: box.midY - height / 2,
+                          width: width, height: height)
+        if let tint = group.iconTint(palette) {
+            SparkDrawing.drawTinted(image, in: rect, color: tint)
+        } else {
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+                       hints: [.interpolation: NSImageInterpolation.high])
+        }
+        return ceil(width)
+    }
+
     fileprivate static func baseName(_ reading: UsageReading) -> String {
         if reading.hoverOnly, reading.label.hasSuffix(" Fable") { return String(reading.label.dropLast(6)) }
         if reading.isFiveHour, reading.label.hasSuffix(" 5h") { return String(reading.label.dropLast(3)) }
@@ -86,7 +115,7 @@ final class BubblePanel: NSPanel {
             let key = reading.account ?? name
             var group = byKey[key] ?? {
                 order.append(key)
-                return UsageGroup(name: name, provider: reading.provider)
+                return UsageGroup(name: name, provider: reading.provider, key: key)
             }()
             if reading.hoverOnly {
                 if group.fable == nil { group.fable = reading }
@@ -103,18 +132,14 @@ final class BubblePanel: NSPanel {
     /// Scale against the 50-point Dock the geometry is specified at.
     fileprivate static func scale(_ height: CGFloat) -> CGFloat { min(1.25, max(0.9, height / 50)) }
 
-    /// Linear through the (height, value) anchors, extending the nearest segment.
-    private static func interpolate(_ height: CGFloat, _ anchors: [(CGFloat, CGFloat)]) -> CGFloat {
-        let index = height <= anchors[1].0 ? 0 : 1
-        let (h0, v0) = anchors[index], (h1, v1) = anchors[index + 1]
-        return v0 + (v1 - v0) * (height - h0) / (h1 - h0)
-    }
+    /// Scale against the 50-point Dock the normal cell geometry is specified at.
+    static func normalScale(_ height: CGFloat) -> CGFloat { min(1.16, height / 50) }
 
     static func normalLayout(height: CGFloat, count: Int)
         -> (inset: CGFloat, gap: CGFloat, columnWidth: CGFloat, width: CGFloat) {
-        let column = max(52, min(78, interpolate(height, [(48, 68), (50, 69), (58, 76)]).rounded()))
-        let inset = max(8, min(15, (height * 0.25).rounded()))
-        let gap = max(6, min(10, (height * 0.18).rounded()))
+        let s = normalScale(height)
+        func half(_ value: CGFloat) -> CGFloat { (value * 2).rounded() / 2 }
+        let column = half(62 * s), inset = half(13 * s), gap = half(16 * s)
         let width = 2 * inset + CGFloat(count) * column + CGFloat(max(0, count - 1)) * gap
         return (inset, gap, column, width)
     }
@@ -203,7 +228,9 @@ final class BubblePanel: NSPanel {
     private let bubbleView = BubbleView()
     private let hoverCard = HoverCardPanel()
     private var alignment = DockAlignment.beside
-    private var sparkHistory = MinuteSamples<Double?>(capacity: 65)
+    private var sparkHistory = MinuteSamples<Double?>(capacity: 130)
+    let usageHistory: UsageHistory
+    private var historyFeed: String?
     private var lastSparkSampleTime: Date?
     private var closeTimer: Timer?
     private var location: DockLocation?
@@ -219,7 +246,8 @@ final class BubblePanel: NSPanel {
     private var glassSettingsTimer: Timer?
     var onGlassAppearanceRefresh: (() -> Void)?
 
-    init() {
+    init(usageHistory: UsageHistory? = nil) {
+        self.usageHistory = usageHistory ?? UsageHistory()
         super.init(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         contentView = bubbleView
@@ -242,21 +270,38 @@ final class BubblePanel: NSPanel {
         orderOut(nil)
     }
 
-    func update(_ readings: [UsageReading]) {
+    /// `feed` names where the readings came from (the usage feed URL, or nil for this Mac's own pollers);
+    /// the saved history is bound to a hash of it.
+    func update(_ readings: [UsageReading], feed: String? = nil) {
         self.readings = readings
         bubbleReadings = readings.filter { !$0.hoverOnly }
+        historyFeed = feed
+        recordHistory(readings)
         updateContents()
+    }
+
+    private func recordHistory(_ readings: [UsageReading], at now: Date = Date()) {
+        for group in Self.groups(readings) {
+            for (fable, reading) in [(false, group.weekly), (true, group.fable)] {
+                guard let reading, reading.isCurrent(at: now), let used = reading.used, let reset = reading.resetsAt,
+                      let duration = reading.duration else { continue }
+                usageHistory.record(account: group.key, fable: fable, used: used, resetsAt: reset, duration: duration,
+                                    source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed), at: now)
+            }
+        }
+        usageHistory.prune(now: now)
     }
 
     func updateSpark(_ status: SparkStatus?, at now: Date = Date()) {
         if let status {
             let sampleTime = status.tpsAt ?? status.checkedAt ?? now
             if status.reachable, let speed = status.tps, speed.isFinite, speed >= 0,
+               status.running > 0 || status.tpsAt != nil,
                SparkStatus.speedSampleAge.contains(now.timeIntervalSince(sampleTime)),
                lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
                 sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)
                 lastSparkSampleTime = sampleTime
-            } else if !status.reachable || status.tps == nil {
+            } else if !status.reachable || status.tps == nil || status.running == 0 {
                 sparkHistory.append(nil, at: now)
             }
         } else {
@@ -275,7 +320,8 @@ final class BubblePanel: NSPanel {
 
     private func updateContents() {
         bubbleView.update(bubbleReadings, spark: spark)
-        hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date()))
+        hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
+                         history: usageHistory, feed: historyFeed)
         if let location {
             let previousFrame = frame
             place(leftOf: location)
@@ -368,7 +414,8 @@ final class BubblePanel: NSPanel {
     private func refreshUsageDisplay() {
         bubbleView.refreshUsageDisplay()
         if hoverCard.isVisible, let location {
-            hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date()))
+            hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
+                         history: usageHistory, feed: historyFeed)
             placeHoverCard(at: location)
         }
         scheduleUsageDisplayRefresh()
@@ -398,7 +445,8 @@ final class BubblePanel: NSPanel {
 
     private func showHoverCard() {
         guard isVisible, let location else { return }
-        hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date()))
+        hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
+                         history: usageHistory, feed: historyFeed)
         placeHoverCard(at: location)
         hoverCard.show()
     }
@@ -530,80 +578,99 @@ final class UsageMetersView: NSView {
         let now = self.now ?? Date()
         let layout = BubblePanel.normalLayout(height: height, count: count)
         guard bounds.width >= layout.width - 0.5 else { return }
-        let s = min(1.16, height / 50)
+        let s = BubblePanel.normalScale(height)
         let palette = docksidePalette
-        let small = NSFont.monospacedDigitSystemFont(ofSize: 9.5 * s, weight: .medium)
         for (index, group) in groups.enumerated() {
             let x = layout.inset + CGFloat(index) * (layout.columnWidth + layout.gap)
             if index > 0 {
                 CockpitDraw.divider(at: x - layout.gap / 2, height: height, scale: s, color: palette.border)
             }
             guard let lead = group.lead else { continue }
-            let heading = NSRect(x: x, y: height - 29 * s, width: 14 * s, height: 24 * s)
-            if group.icon == nil {
-                let mark = NSRect(x: x + 2 * s, y: heading.midY - 3.5 * s, width: 7 * s, height: 7 * s)
-                group.markerColor(palette).setFill()
-                NSBezierPath(ovalIn: mark).fill()
-            } else {
-                drawAccountLabel(group, in: heading, font: small, color: palette.primary,
-                                 iconBottom: heading.minY)
-            }
-            let number = NSRect(x: x + 16 * s, y: heading.minY, width: layout.columnWidth - 16 * s,
-                                height: heading.height)
-            let font = fittedMeterFont("100%", width: number.width, size: 20 * s, weight: .bold)
-            drawText(lead.percentageText(at: now), in: number, font: font,
-                     color: lead.share(at: now) == nil ? palette.secondary : palette.primary, alignment: .right)
-
-            let bar = NSRect(x: x, y: height - 34 * s, width: layout.columnWidth, height: 5 * s)
-            drawWeeklyBar(lead, in: bar, at: now, palette: palette, scale: s)
-            if let fiveHour = group.fiveHour {
-                let label = group.weekly == nil ? "5h" : "5h " + fiveHour.percentageText(at: now)
-                drawText(label,
-                         in: NSRect(x: x, y: height - 47 * s, width: layout.columnWidth, height: 12 * s),
-                         font: small, color: palette.secondary)
-            }
-            let banked = lead.availableResets(at: now).count
-            if banked > 0 {
-                let text = "↻\(banked)"
-                let usedWidth = group.fiveHour == nil ? 0 : ceil(textSize("5h 100%", font: small).width) + 2 * s
-                let badge = NSRect(x: x + usedWidth, y: height - 47 * s,
-                                   width: layout.columnWidth - usedWidth, height: 12 * s)
-                let font = fittedMeterFont(text, width: badge.width, size: small.pointSize, weight: .semibold)
-                drawText(text, in: badge, font: font, color: palette.secondary, alignment: .right)
-            }
+            drawNormalCell(group, lead: lead, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
+                           at: now, scale: s, palette: palette)
         }
         if let spark {
             let x = layout.inset + CGFloat(groups.count) * (layout.columnWidth + layout.gap)
             if !groups.isEmpty {
                 CockpitDraw.divider(at: x - layout.gap / 2, height: height, scale: s, color: palette.border)
             }
-            SparkDrawing.compact(spark, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
-                                 scale: s, palette: palette, icon: BubblePanel.AccountIcon.images[.spark])
+            SparkDrawing.normal(spark, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
+                                scale: s, theme: theme, palette: palette,
+                                icon: BubblePanel.AccountIcon.images[.spark])
         }
     }
 
+    /// One account cell at the approved geometry, in points at a 50-point Dock: icon and banked count top left,
+    /// five-hour pie top right, the weekly percent in the middle, the weekly bar at 40 with its pace needle.
+    private func drawNormalCell(_ group: BubblePanel.UsageGroup, lead: UsageReading, in cell: NSRect, at now: Date,
+                                scale s: CGFloat, palette: DocksidePalette) {
+        let top = cell.maxY
+        let iconBox = NSRect(x: cell.minX, y: top - 17 * s, width: 24 * s, height: 12 * s)
+        var left = cell.minX
+        if group.icon != nil {
+            left += BubblePanel.drawGroupIcon(group, in: iconBox, palette: palette, centered: false)
+        } else {
+            let font = NSFont.systemFont(ofSize: 9.5 * s, weight: .semibold)
+            let width = min(30 * s, ceil(textSize(group.name, font: font).width))
+            drawText(group.name, in: NSRect(x: cell.minX, y: iconBox.minY - 0.5 * s, width: width + 1, height: 13 * s),
+                     font: font, color: palette.primary)
+            left += width
+        }
+        let banked = lead.availableResets(at: now).count
+        if banked > 0 {
+            let font = NSFont.systemFont(ofSize: 9.5 * s, weight: .medium)
+            drawText("↻\(banked)", in: NSRect(x: left + 4 * s, y: iconBox.minY - 0.5 * s, width: 24 * s, height: 13 * s),
+                     font: font, color: palette.resetText)
+        }
+        let weekly = group.displayedWeekly(at: now)
+        if weekly == nil {
+            // A five-hour-only account shows its 5h reading where the weekly one would be; name it.
+            drawText("5h", in: NSRect(x: cell.maxX - 20 * s, y: top - 17.5 * s, width: 20 * s, height: 12 * s),
+                     font: .systemFont(ofSize: 9 * s, weight: .semibold), color: palette.legible(palette.fiveHour(group.barProvider)),
+                     alignment: .right)
+        } else if let fiveHour = group.fiveHour, let fraction = fiveHour.share(at: now) {
+            drawPie(at: NSPoint(x: cell.maxX - 5.5 * s, y: top - 11 * s), radius: 4.5 * s,
+                    fraction: fraction, color: palette.fiveHour(group.barProvider), palette: palette)
+        }
+        let shown = weekly ?? group.fiveHour ?? lead
+        let share = shown.share(at: now)
+        let digits = share == nil ? "--" : String(format: "%.0f", locale: .current, shown.used ?? 0)
+        drawBigNumber(digits, unit: share == nil ? nil : "%", centerX: cell.midX, baseline: top - 32.2 * s,
+                      width: cell.width, scale: s, color: share == nil ? palette.secondary : palette.primary,
+                      unitColor: palette.secondary, digitSize: 19, unitSize: 10)
+        let bar = NSRect(x: cell.minX, y: top - 44.5 * s, width: cell.width, height: 4.5 * s)
+        drawWeeklyBar(shown, in: bar, at: now, palette: palette, scale: s)
+    }
+
+    private func drawPie(at center: NSPoint, radius: CGFloat, fraction: Double, color: NSColor,
+                         palette: DocksidePalette) {
+        palette.ghost(color).setFill()
+        NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
+        guard fraction > 0 else { return }
+        color.setFill()
+        if fraction >= 0.999 {
+            NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)).fill()
+            return
+        }
+        let wedge = NSBezierPath()
+        wedge.move(to: center)
+        wedge.line(to: NSPoint(x: center.x, y: center.y + radius))
+        wedge.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - CGFloat(fraction) * 360,
+                        clockwise: true)
+        wedge.close()
+        wedge.fill()
+    }
+
     private func drawWeeklyBar(_ reading: UsageReading, in bar: NSRect, at now: Date,
-                               palette: DocksidePalette, scale: CGFloat) {
+                               palette: DocksidePalette, scale s: CGFloat) {
         let color = meterFillColor(for: reading, palette: palette)
         let share = reading.share(at: now) ?? 0
-        let radius = roundsUsageBars ? bar.height / 2 : 0
-        let segments = theme == .ticks ? 10 : theme == .pixel ? 12 : 1
-        let gap = scale
-        let width = (bar.width - CGFloat(segments - 1) * gap) / CGFloat(segments)
-        let step = width + gap
-        for index in 0..<segments {
-            let segment = NSRect(x: bar.minX + CGFloat(index) * step, y: bar.minY,
-                                 width: width, height: bar.height)
-            let value = min(1, max(0, (bar.width * share - CGFloat(index) * step) / width))
-            CockpitDraw.fillBar(segment, fraction: value, radius: radius, lit: color, ghost: palette.ghost(color))
-        }
-        if let pace = reading.pace(at: now) {
-            let x = min(bar.maxX - scale, max(bar.minX + scale, bar.minX + bar.width * pace))
-            let from = NSPoint(x: x, y: bar.minY - scale)
-            let to = NSPoint(x: x, y: bar.maxY + scale)
-            CockpitDraw.roundTick(from: from, to: to, width: 2.6 * scale, color: .black.withAlphaComponent(0.56))
-            CockpitDraw.roundTick(from: from, to: to, width: 1.4 * scale, color: .white)
-        }
+        let pace = reading.pace(at: now)
+        let path = CockpitDraw.themedBarPath(bar, theme: theme, scale: s)
+        CockpitDraw.fillUsageBar(bar, clip: path, share: share, pace: pace, lit: color, ghost: palette.ghost(color))
+        guard let pace else { return }
+        CockpitDraw.paceNeedle(x: bar.minX + min(bar.width - 1, max(1, bar.width * pace)), centerY: bar.midY,
+                               height: 9.5 * s, width: 2 * s, palette: palette)
     }
 
     @discardableResult
@@ -631,8 +698,6 @@ final class UsageMetersView: NSView {
         drawText(group.name, in: rect, font: font, color: color, alignment: centered ? .center : .left)
         return min(rect.width, ceil(textSize(group.name, font: font).width))
     }
-
-    private var roundsUsageBars: Bool { theme == .glass || theme == .ticks }
 
     // MARK: Compact: one cell per account, twin vertical bars
 
@@ -688,12 +753,13 @@ final class UsageMetersView: NSView {
             // "64 72": five-hour in its tint, weekly beside it; a single window is one number.
             let tint = palette.fiveHour(group.barProvider)
             let rich = palette.provider(group.barProvider)
+            let displayedWeekly = group.displayedWeekly(at: now)
             var pieces: [(String, NSColor)] = []
-            if let fiveHour = group.fiveHour, group.weekly != nil {
+            if let fiveHour = group.fiveHour, displayedWeekly != nil {
                 pieces.append((Self.bare(fiveHour.percentageText(at: now)), palette.usageText(group.barProvider, fiveHour: true)))
             }
-            if let lead = group.weekly ?? group.fiveHour {
-                let single = group.fiveHour == nil || group.weekly == nil
+            if let lead = displayedWeekly ?? group.fiveHour {
+                let single = group.fiveHour == nil || displayedWeekly == nil
                 let color = single && theme != .material
                     ? palette.usageText(group.barProvider, fiveHour: lead.isFiveHour) : palette.primary
                 pieces.append((single ? lead.percentageText(at: now) : Self.bare(lead.percentageText(at: now)),
@@ -711,9 +777,9 @@ final class UsageMetersView: NSView {
             // Every cell's stacks share one footprint on whole pixels: a pair splits it, a single fills it.
             var bars: [(UsageReading, CGFloat, NSColor)] = []
             if let fiveHour = group.fiveHour {
-                bars.append((fiveHour, group.weekly == nil ? stack.span : stack.fiveHour, tint))
+                bars.append((fiveHour, displayedWeekly == nil ? stack.span : stack.fiveHour, tint))
             }
-            if let weekly = group.weekly {
+            if let weekly = displayedWeekly {
                 bars.append((weekly, group.fiveHour == nil ? stack.span : stack.weekly, rich))
             }
             var barX = ((cell.midX - stack.span / 2) / pixel).rounded() * pixel

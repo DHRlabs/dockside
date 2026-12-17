@@ -39,6 +39,8 @@ struct DocksidePalette {
     var track: NSColor { hairline(dark: 0.16, light: 0.14) }
     var buttonHighlight: NSColor { hairline(dark: 0.08, light: 0.06) }
     var tile: NSColor { hairline(dark: 0.06, light: 0.035) }
+    /// The tile color flattened onto the plate, for badges that must hide what is behind them.
+    var tileSolid: NSColor { Self.mix(plate, dark ? .white : .black, Double(tile.alphaComponent)) }
     var fable: NSColor { pair(0x7F74F2, 0x5B4FD6) }
     /// NVIDIA green; the light value holds 3:1 against the light plate.
     var spark: NSColor { pair(0x76B900, 0x568A00) }
@@ -57,14 +59,21 @@ struct DocksidePalette {
         case .openrouter: return pair(0x9AA7C7, 0x56648A)
         case .feed(let hex):
             guard var base = feedColor(hex) else { return primary }
-            if let (hue, saturation, brightness) = base.hsb, saturation > 0.34, hue < 0.045 || hue > 0.94 {
-                // Keep the orange tint outside red even where a chart stroke blends into the plate.
+            if let (hue, saturation, brightness) = base.hsb, saturation > 0.20, Self.inRedBand(hue) {
+                // Red, red-orange and magenta-red feed colors become a warm amber, clear of the red band even
+                // where a chart stroke blends into the plate.
                 base = NSColor(srgbRed: max(0.60, brightness), green: max(0.36, brightness * 0.64),
                                blue: max(0.20, brightness * 0.31), alpha: 1)
             }
             return dark ? base : deepened(base, contrast: 3)
         }
     }
+
+    /// Hues a feed color may not keep: magenta-red, red and red-orange. Claude's own approved orange (hue 0.044
+    /// light, 0.046 dark) is a built-in provider color, never a feed color, so this band does not touch it.
+    private static let redBand: (floor: CGFloat, ceiling: CGFloat) = (0.89, 0.050)
+
+    private static func inRedBand(_ hue: CGFloat) -> Bool { hue < redBand.ceiling || hue >= redBand.floor }
 
     /// The lighter luminous tint of a provider's color, for its five-hour window.
     func fiveHour(_ provider: UsageReading.Provider) -> NSColor {
@@ -123,6 +132,8 @@ struct DocksidePalette {
 
     /// An unlit instrument keeps its own gauge color at low alpha.
     func ghost(_ color: NSColor) -> NSColor { color.withAlphaComponent(dark ? 0.22 : 0.25) }
+    /// The zone a bullet bar shades up to the even-pace mark.
+    func paceZone(_ color: NSColor) -> NSColor { color.withAlphaComponent(dark ? 0.36 : 0.28) }
 
     func memory(_ stage: MemoryTankStage?) -> NSColor {
         switch stage {

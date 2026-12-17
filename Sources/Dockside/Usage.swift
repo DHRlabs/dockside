@@ -69,6 +69,14 @@ struct UsageReading: Equatable {
     /// The account's banked resets, when supplied by the source.
     let bankedResets: [BankedReset]?
     let isAnthropicFeedAccount: Bool
+    /// True when the reading came from the usage feed rather than this Mac's own pollers.
+    private(set) var isFromFeed = false
+
+    func markedFromFeed() -> UsageReading {
+        var copy = self
+        copy.isFromFeed = true
+        return copy
+    }
 
     init(label: String, provider: Provider, duration: TimeInterval?, used: Double?,
          resetsAt: Date?, observedAt: Date?, stateIsOK: Bool, hoverOnly: Bool = false,
@@ -135,17 +143,6 @@ struct UsageReading: Equatable {
         if days > 0 { return "\(days)d \(hours)h" }
         if hours > 0 { return "\(hours)h \(remainder)m" }
         return "\(remainder)m"
-    }
-
-    /// The reset countdown in its largest unit only: "3d", "2h", "47m".
-    func compactReset(at now: Date = Date()) -> String? {
-        guard isCurrent(at: now), let resetsAt else { return nil }
-        let remaining = resetsAt.timeIntervalSince(now)
-        guard remaining > 0, let roundedMinutes = Int(exactly: (remaining / 60).rounded(.towardZero)) else { return nil }
-        let minutes = max(1, roundedMinutes)
-        if minutes >= 24 * 60 { return "\(minutes / (24 * 60))d" }
-        if minutes >= 60 { return "\(minutes / 60)h" }
-        return "\(minutes)m"
     }
 
     func verdictLine(at now: Date = Date()) -> String? {
@@ -459,7 +456,7 @@ struct SparkStatus: Codable, Equatable {
         tpsAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .tpsAt))
         running = max(0, try container.decodeIfPresent(Int.self, forKey: .running) ?? 0)
         waiting = max(0, try container.decodeIfPresent(Int.self, forKey: .waiting) ?? 0)
-        reportedLanesTotal = try container.decodeIfPresent(Int.self, forKey: .lanesTotal).map { max(1, $0) }
+        reportedLanesTotal = try container.decodeIfPresent(Int.self, forKey: .lanesTotal).map { max(0, $0) }
         reportedLanesOurs = try container.decodeIfPresent(Int.self, forKey: .lanesOurs).map { max(0, $0) }
         checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
     }
@@ -481,6 +478,7 @@ struct SparkStatus: Codable, Equatable {
 
     func stateText(at now: Date) -> String {
         guard reachable else { return "offline" }
+        if lanesTotal == 0 { return "no lanes" }
         if running > 0 { return "\(running) of \(lanesTotal) busy" }
         guard let idleSince, now.timeIntervalSince(idleSince) >= 60 else { return "idle" }
         return "idle \(Int(now.timeIntervalSince(idleSince) / 60))m"
@@ -492,11 +490,17 @@ struct SparkStatus: Codable, Equatable {
         if var next, next.reachable, !next.isStale(at: now) {
             if next.running == 0 {
                 next.idleSince = previous?.idleSince ?? next.checkedAt ?? now
+                // An idle reply that carries no speed keeps the last speed on screen.
+                if next.tps == nil {
+                    next.tps = previous?.tps
+                    next.tpsAt = previous?.tpsAt
+                }
             }
             return next
         }
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
-        if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
+        if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0
+            || next.reportedLanesTotal != nil || next.reportedLanesOurs != nil {
             next.idleSince = next.running == 0 ? previous?.idleSince : nil
             return next.offline(keeping: previous)
         }
@@ -1147,6 +1151,10 @@ enum UsageClient {
     }
 
     private static func readings(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
+        feedRows(from: accounts, name: name, alias: alias, now: now).map { $0.markedFromFeed() }
+    }
+
+    private static func feedRows(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
         let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
             ?? alias.flatMap { alias in accounts.first { $0.name?.caseInsensitiveCompare(alias) == .orderedSame } }
         let provider: UsageReading.Provider

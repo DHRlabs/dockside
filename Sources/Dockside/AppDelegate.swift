@@ -44,7 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usagePoller = UsagePoller(onSpark: { [weak self] status in
             self?.panel.updateSpark(status)
         }) { [weak self] readings in
-            self?.panel.update(readings)
+            guard let self else { return }
+            self.panel.update(readings, feed: UsageClient.feedURL(in: self.settings.defaults)?.absoluteString)
         }
         systemStatsPoller = SystemStatsPoller { [weak self] reading in
             self?.stripPanel.updateStats(reading)

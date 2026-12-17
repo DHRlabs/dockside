@@ -72,8 +72,8 @@ To make a DMG yourself: `bash Scripts/package-dmg.sh <version>` writes `build/Do
 
 ## Using Dockside
 
-- The AI Usage bubble shows each account's weekly usage and a white tick for the share of the window that has elapsed. Accounts with a five-hour limit also show its percentage.
-- Hover the bubble for each account's weekly pace projection, local reset time, and the seven-day reset timeline. Claude Fable gets its own row when the account reports it. Codex lists any banked reset expiries.
+- Each AI Usage bubble cell shows the account icon, a large weekly percent with a small `%`, one weekly bar with a white tick for the share of the window that has elapsed, and a small pie in the corner for the five-hour window when the account has one. Spark's cell uses the same layout with its speed and lane blocks on the weekly bar's baseline.
+- Hover the bubble for a card per account: a trajectory chart of the week so far against even pace with a dotted projection to the reset, a five-hour row, a Fable row when the account reports it, banked reset expiries that wrap onto more rows as needed, and the local reset time. Spark's card charts the last 15 minutes of speed. A Weekly Resets timeline sits below the cards and stacks its badges in tiers when one row cannot hold them all. Dockside saves one usage point every 50 minutes, at most 200 per account across weekly and Fable, in `usage-history.json` beside `last-feed.json`. The file holds numbers and a hash of where each reading came from, never the feed URL. Dockside also saves the latest usage between chart points, so a drop after a spike can clear the old points even after an app restart. A window reset or a change between this Mac's own readings and the feed also clears the account's points.
 - Hover the System Stats strip for the past minute of CPU, GPU, RAM, and temperature, plus swap and the top apps for CPU, GPU, and memory.
 - Right-click either strip and choose **Settings…**. **General** controls which strips run, Spark, login, and Dock alignment. **Accounts & Feed** controls the feed, Claude organization, and account order. **Appearance** selects one of four themes. **Resources** controls individual stats, gauge effects, and the temperature unit.
 - Settings apply immediately. If both strips are hidden, reopen Dockside from Applications to reach Settings again. Show Desktop remains available when its provider is running and the button fits.
@@ -140,7 +140,7 @@ Set the feed account list with the existing defaults key. Enable, disable, and r
 defaults write com.dhrlabs.dockside UsageFeedAccounts "Work,Codex"
 ```
 
-Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. `Grok`, `DeepSeek`, and `OpenRouter` also have built-in colors and stay hidden until the feed carries a current reading for them. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid. Every account whose maker is `Anthropic` fills its bars with Claude orange; its optional `color` tints its Claude icon, so each seat stays recognizable at a glance.
+Unset or empty means `Codex` alone. Claude, Codex, Gemini, and Antigravity use their built-in colors. `Grok`, `DeepSeek`, and `OpenRouter` also have built-in colors and stay hidden until the feed carries a current reading for them. Other accounts use the optional `"color": "#RRGGBB"` field or a neutral color when it is missing or invalid. Dockside shifts saturated red and magenta-red feed colors to amber. Every account whose maker is `Anthropic` fills its bars with Claude orange; its optional `color` tints its Claude icon, so each seat stays recognizable at a glance.
 
 With a feed URL set, listing `Claude`, `Codex`, or `Gemini` (including `Antigravity`) pauses that provider's local poller. Unlisted accounts continue polling locally. The Claude cache runs every 15 seconds, and the Codex and Antigravity commands run every 60 seconds. A listed provider shows the feed alone: local readings for it are dropped when the feed covers it. Setting changes take effect while Dockside is running.
 
@@ -152,9 +152,9 @@ Dockside uses the `spark` object from `UsageFeedURL` when `SparkStatusURL` is un
 defaults write com.dhrlabs.dockside SparkStatusURL "<Agent Ladder usage endpoint>"
 ```
 
-The NVIDIA green Spark cell follows the account meters once a reading is available. It shows lane activity and average decode speed per request. Hover for the active model, owned and shared lanes, waiting requests, live or last tokens per second, and a rolling minute of samples. The overlay scrolls when the cards exceed the space above the Dock.
+The NVIDIA green Spark cell follows the account meters once a reading is available. It shows lane activity and average decode speed per request. Hover for the active model, owned and shared lanes, waiting requests, live or last tokens per second, and the last 15 minutes of speed samples. Idle polls that only carry an untimestamped cached speed leave gaps in the chart and keep the last speed in the card header. The overlay scrolls when the cards exceed the space above the Dock.
 
-Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble dims the lanes and shows `--` for speed. The hover card labels the last reported speed. A reading whose `checked_at` is more than three minutes old counts as offline. A partial offline reply keeps the known models and updates each lane count independently when supplied.
+Idle time starts with the first idle reading and continues through failed polls until a reading reports activity, including a cached one. When Spark is offline, the bubble dims the lanes and shows `--` for speed. The hover card keeps the last reported speed, dimmed and labeled last, and the model name shortens before the lane and state text does. A reading with zero lanes shows no lane blocks. A reading whose `checked_at` is more than three minutes old counts as offline. A partial offline reply keeps the known models and updates each lane count independently when supplied.
 
 Delete `SparkStatusURL` to return to the usage feed's Spark status. The cell is hidden when neither source supplies a reading.
 
