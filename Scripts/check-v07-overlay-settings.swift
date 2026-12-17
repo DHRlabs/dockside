@@ -37,6 +37,7 @@ private enum OverlaySettingsCheck {
                 verifyBubbleFiveHour()
                 verifyPaceAndProjection()
                 verifySparkOverlay()
+                try verifyRound2()
                 verifyLightTextContrast()
                 try await verifySettings()
                 print("PASS Dockside v0.7 production overlays, settings actions, persisted defaults and Halfwin host layout")
@@ -97,7 +98,7 @@ private enum OverlaySettingsCheck {
     private static func seedHistory(_ history: UsageHistory, _ readings: [UsageReading], at now: Date) {
         for reading in readings where reading.isCurrent(at: now) && !reading.isFiveHour {
             guard let used = reading.used, let reset = reading.resetsAt, let duration = reading.duration else { continue }
-            let key = (reading.account ?? reading.label) + (reading.hoverOnly ? "#fable" : "")
+            let account = reading.account ?? reading.label
             let start = reset.addingTimeInterval(-duration)
             let steps = 30
             for step in 0..<steps {
@@ -105,7 +106,8 @@ private enum OverlaySettingsCheck {
                 let wobble = 1 + 0.12 * sin(Double(step) * 1.7)
                 let value = min(used, used * pow(fraction, 1.3) * wobble)
                 let at = start.addingTimeInterval((now.timeIntervalSince(start) - 3600) * fraction)
-                history.record(key: key, used: value, resetsAt: reset, duration: duration, source: UsageHistory.sourceID(nil), at: at)
+                history.record(account: account, fable: reading.hoverOnly, used: value, resetsAt: reset, duration: duration,
+                               source: UsageHistory.sourceID(nil), at: at)
             }
         }
     }
@@ -238,7 +240,7 @@ private enum OverlaySettingsCheck {
         }
 
         // Pale and desaturated reds must leave the red hue range too, in the overlay and the bubble.
-        for hex in ["#FFB6B6", "#B08080", "#FF5A5A", "#8C1E1E"] {
+        for hex in ["#FFB6B6", "#B08080", "#FF5A5A", "#8C1E1E", "#FF005C", "#FF4500"] {
             let pale = UsageReading.Provider.feed(colorHex: hex)
             let readings = [UsageReading(label: "Pale", provider: pale, duration: 168 * 3600, used: 40,
                                          resetsAt: now + 84 * 3600, observedAt: now, stateIsOK: true,
@@ -325,50 +327,51 @@ private enum OverlaySettingsCheck {
         // 481 readings over two hours at a 15 second cadence keep one point per sampling interval.
         let history = UsageHistory(file: file)
         for index in 0...480 {
-            history.record(key: "A", used: Double(index) / 10, resetsAt: reset, duration: week, source: source,
+            history.record(account: "A", used: Double(index) / 10, resetsAt: reset, duration: week, source: source,
                            at: start + Double(index) * 15)
         }
-        let kept = history.series["A"]?.points ?? []
+        let kept = history.series[UsageHistory.key("A", fable: false)]?.points ?? []
         precondition(kept.count == 3 && kept.map(\.at) == [0, 3000, 6000].map { start.timeIntervalSinceReferenceDate + $0 },
                      "Two hours of 15 second readings must keep a point per 50 minutes: \(kept)")
         precondition(!history.savePending)
         let reloaded = UsageHistory(file: file)
-        precondition(reloaded.series["A"]?.points == kept, "Completed intervals must persist")
+        precondition(reloaded.series[UsageHistory.key("A", fable: false)]?.points == kept, "Completed intervals must persist")
         let saved = try String(contentsOf: file, encoding: .utf8)
         precondition(!saved.contains("feed.example") && !saved.contains("secret"), "The feed URL must never be saved")
-        precondition(history.points(key: "A", resetsAt: reset, duration: week, source: source).count == 3)
-        precondition(history.points(key: "A", resetsAt: reset, duration: week, source: UsageHistory.sourceID("https://other.example")).isEmpty,
+        precondition(history.points(account: "A", resetsAt: reset, duration: week, source: source).count == 3)
+        precondition(history.points(account: "A", resetsAt: reset, duration: week, source: UsageHistory.sourceID("https://other.example")).isEmpty,
                      "Another feed must not read this feed's points")
 
         // A reset that advances 15 minutes and drops use starts a fresh window.
         let later = start + 7200 + 15
-        history.record(key: "A", used: 3, resetsAt: reset + 900, duration: week, source: source, at: later)
-        precondition(history.series["A"]?.points.map(\.used) == [3],
-                     "A reset advancing 15 minutes must drop the old window: \(history.series["A"]?.points ?? [])")
+        history.record(account: "A", used: 3, resetsAt: reset + 900, duration: week, source: source, at: later)
+        precondition(history.series[UsageHistory.key("A", fable: false)]?.points.map(\.used) == [3],
+                     "A reset advancing 15 minutes must drop the old window: \(history.series[UsageHistory.key("A", fable: false)]?.points ?? [])")
         // Small reset-time jitter keeps the window.
-        history.record(key: "A", used: 40, resetsAt: reset + 900 + 20, duration: week, source: source, at: later + 3600)
-        precondition(history.series["A"]?.points.count == 2, "Reset jitter must not start a new window")
+        history.record(account: "A", used: 40, resetsAt: reset + 900 + 20, duration: week, source: source, at: later + 3600)
+        precondition(history.series[UsageHistory.key("A", fable: false)]?.points.count == 2, "Reset jitter must not start a new window")
         // A significant drop with the same reset time starts a fresh window.
-        history.record(key: "A", used: 0, resetsAt: reset + 900 + 20, duration: week, source: source, at: later + 7200)
-        precondition(history.series["A"]?.points.map(\.used) == [0], "A drop in use must start a new window")
+        history.record(account: "A", used: 0, resetsAt: reset + 900 + 20, duration: week, source: source, at: later + 7200)
+        precondition(history.series[UsageHistory.key("A", fable: false)]?.points.map(\.used) == [0], "A drop in use must start a new window")
         // A different feed for the same account key starts a fresh window.
-        history.record(key: "A", used: 1, resetsAt: reset + 920, duration: week, source: UsageHistory.sourceID("https://other.example"),
+        history.record(account: "A", used: 1, resetsAt: reset + 920, duration: week, source: UsageHistory.sourceID("https://other.example"),
                        at: later + 7300)
-        precondition(history.series["A"]?.points.map(\.used) == [1], "A changed feed must isolate old points")
+        precondition(history.series[UsageHistory.key("A", fable: false)]?.points.map(\.used) == [1], "A changed feed must isolate old points")
         history.prune(now: reset + 2000)
-        precondition(history.series["A"] == nil, "An expired window must be pruned")
+        precondition(history.series[UsageHistory.key("A", fable: false)] == nil, "An expired window must be pruned")
 
         // Weekly and Fable points of one account share the 200-point cap.
         let long = 40 * 86400.0
         let capped = UsageHistory(file: file)
         for index in 0..<150 {
-            for key in ["B", "B" + UsageHistory.fableSuffix] {
-                capped.record(key: key, used: 10, resetsAt: start + long, duration: long, source: source,
+            for fable in [false, true] {
+                capped.record(account: "B", fable: fable, used: 10, resetsAt: start + long, duration: long, source: source,
                               at: start + Double(index) * UsageHistory.spacing)
             }
         }
         func combined(_ history: UsageHistory) -> Int {
-            (history.series["B"]?.points.count ?? 0) + (history.series["B" + UsageHistory.fableSuffix]?.points.count ?? 0)
+            (history.series[UsageHistory.key("B", fable: false)]?.points.count ?? 0)
+                + (history.series[UsageHistory.key("B", fable: true)]?.points.count ?? 0)
         }
         precondition(combined(capped) == UsageHistory.capacity, "Weekly plus Fable must cap at 200: \(combined(capped))")
         precondition(combined(UsageHistory(file: file)) == UsageHistory.capacity, "The saved file must respect the cap")
@@ -377,10 +380,10 @@ private enum OverlaySettingsCheck {
         let blocker = folder.appendingPathComponent("blocker")
         try Data("file".utf8).write(to: blocker)
         let failing = UsageHistory(file: blocker.appendingPathComponent("usage-history.json"))
-        failing.record(key: "C", used: 5, resetsAt: reset, duration: week, source: source, at: start)
+        failing.record(account: "C", used: 5, resetsAt: reset, duration: week, source: source, at: start)
         precondition(failing.savePending, "A failed write must keep the save pending")
         try FileManager.default.removeItem(at: blocker)
-        failing.record(key: "C", used: 5, resetsAt: reset, duration: week, source: source, at: start + 15)
+        failing.record(account: "C", used: 5, resetsAt: reset, duration: week, source: source, at: start + 15)
         precondition(!failing.savePending && FileManager.default.fileExists(atPath: blocker.appendingPathComponent("usage-history.json").path),
                      "The next reading must retry and clear the pending save")
     }
@@ -568,14 +571,14 @@ private enum OverlaySettingsCheck {
         let rest = " · \(long.stateText(at: now)) · \(long.waiting) waiting"
         precondition(rest.contains("2 of 6 busy"))
         let width: CGFloat = 428
-        let name = card.fitted(long.models[0], rest: rest, width: width)
-        let boldFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        precondition(name.hasSuffix("…") && name.count < long.models[0].count
-                     && textSize(name, font: boldFont).width + textSize(rest, font: .systemFont(ofSize: 10.5)).width <= width,
-                     "The model must shorten and leave the occupancy text whole: \(name)")
+        let widths = UsageOverlayView.subtitleWidths(bold: long.models[0], rest: rest, width: width)
+        let restWidth = ceil(textSize(rest, font: .systemFont(ofSize: 10.5)).width) + 1
+        precondition(widths.rest == restWidth && widths.name + widths.rest <= width
+                     && widths.name < textSize(long.models[0], font: .systemFont(ofSize: 10.5, weight: .semibold)).width,
+                     "The model must shorten and leave the occupancy text whole: \(widths)")
         panel.updateSpark(long, at: now)
         card.frame.size = card.fit(maxWidth: 476)
-        let band = NSRect(x: 24, y: header + 36, width: 428, height: 14)
+        let band = NSRect(x: 24, y: header + 29, width: 428, height: 14)
         guard let subtitle = inkBounds(render(card), band), subtitle.maxX >= 436 else {
             preconditionFailure("The Spark subtitle must reach the tile's right edge")
         }
@@ -598,6 +601,229 @@ private enum OverlaySettingsCheck {
             meters.stage = stage
             _ = render(meters)
         }
+    }
+
+    // MARK: Round 2 regressions
+
+    /// Rows (in points) holding pixels that differ from the region's top left corner.
+    private static func inkRows(_ image: NSBitmapImageRep, _ region: NSRect) -> [CGFloat] {
+        let scale = CGFloat(image.pixelsWide) / image.size.width
+        let x = pixelRange(region.minX, region.maxX, scale: scale, limit: image.pixelsWide)
+        let y = pixelRange(region.minY, region.maxY, scale: scale, limit: image.pixelsHigh)
+        guard let top = y.first, let left = x.first else { return [] }
+        var background = [Int](repeating: 0, count: 4)
+        image.getPixel(&background, atX: left, y: top)
+        var rgba = [Int](repeating: 0, count: 4)
+        return y.filter { row in
+            x.contains { column in
+                image.getPixel(&rgba, atX: column, y: row)
+                return zip(rgba, background).contains { abs($0 - $1) > 40 }
+            }
+        }.map { CGFloat($0) / scale }
+    }
+
+    private static func verifyRound2() throws {
+        let now = Date()
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { panel.stop() }
+        let card = panel.usageOverlay.card
+        card.now = now
+        let pad = UsageOverlayView.padding
+        let chartLeft = pad + 10, chartWidth = 476 - 2 * pad - 20
+        func chartX(_ fraction: Double) -> CGFloat { chartLeft + CGFloat(fraction) * chartWidth }
+        let header = UsageOverlayView.headerHeight(width: 476)
+        func chartY(_ share: Double) -> CGFloat { header + 9 + 36 + 5 + 60 - CGFloat(share) * 60 }
+
+        // 1. A chart marker at 100% never touches the subtitle, in either appearance.
+        panel.update([reading("Sample", .codex, hours: 168, used: 100, remaining: 100, weekly: true, now: now)])
+        card.frame.size = card.fit(maxWidth: 476)
+        for dark in [false, true] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let image = render(card)
+            let dotX = chartX(1 - 100 / 168.0)
+            let fill = card.docksidePalette.provider(.codex)
+            let text = inkRows(image, NSRect(x: 24, y: header + 27, width: dotX - 10 - 24, height: 24))
+            let dotTop = stride(from: header + 40, to: header + 56, by: 0.5).first {
+                hasColor(fill, in: image, region: NSRect(x: dotX - 1.5, y: $0, width: 3, height: 0.5))
+            }
+            guard let textBottom = text.last, let dotTop else { preconditionFailure("Subtitle or marker missing") }
+            precondition(dotTop - textBottom >= 2, "The 100% marker overlaps the subtitle (dark=\(dark)): \(textBottom) vs \(dotTop)")
+        }
+
+        // 2. Fable's dot sits at Fable's own elapsed time, not the week's.
+        let week = reading("Sample", .claude, hours: 168, used: 40, remaining: 42, weekly: true, now: now)
+        let fable = reading("Sample Fable", .claude, hours: 168, used: 52, remaining: 168 * 0.82, fable: true, now: now)
+        panel.update([week, fable])
+        card.frame.size = card.fit(maxWidth: 476)
+        card.appearance = NSAppearance(named: .darkAqua)
+        let fableColor = card.docksidePalette.fable
+        let fableImage = render(card)
+        func box(_ fraction: Double, _ share: Double) -> NSRect {
+            NSRect(x: chartX(fraction) - 2.5, y: chartY(share) - 2.5, width: 5, height: 5)
+        }
+        precondition(hasColor(fableColor, in: fableImage, region: box(0.18, 0.52)), "Fable's dot must sit at its own 18% elapsed")
+        precondition(!hasColor(fableColor, in: fableImage, region: box(0.75, 0.52)), "Fable's dot must not use the week's 75%")
+
+        // 3. A five-hour-only account with an empty weekly reading shows 18% and the 5h badge like one with no weekly.
+        let five = reading("Sample 5h", .codex, hours: 5, used: 18, remaining: 3, now: now)
+        let emptyWeek = UsageReading.empty("Sample", provider: .codex, duration: 7 * 86400, account: "Sample")
+        func bubbleCell(_ readings: [UsageReading]) -> NSBitmapImageRep {
+            panel.update(readings)
+            panel.place(leftOf: dock)
+            panel.contentView!.layoutSubtreeIfNeeded()
+            let meters = descendants(panel.contentView!).compactMap { $0 as? UsageMetersView }.first!
+            meters.now = now
+            return render(meters)
+        }
+        for dark in [false, true] {
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let plain = bubbleCell([five])
+            let withEmpty = bubbleCell([emptyWeek, five])
+            precondition(regionPixels(plain, NSRect(origin: .zero, size: plain.size))
+                         == regionPixels(withEmpty, NSRect(origin: .zero, size: withEmpty.size)),
+                         "An empty weekly reading beside a live 5h one must draw exactly the five-hour-only cell (dark=\(dark))")
+        }
+
+        // 4. History: unsampled spikes, local-versus-feed sources, and key collisions.
+        let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let reset = start + 7 * 86400
+        let history = UsageHistory(file: nil)
+        let source = UsageHistory.sourceID(nil)
+        for (index, used) in [1.0, 2, 90, 3].enumerated() {
+            history.record(account: "S", used: used, resetsAt: reset, duration: 7 * 86400, source: source,
+                           at: start + Double(index) * 600)
+        }
+        precondition(history.series[UsageHistory.key("S", fable: false)]?.points.map(\.used) == [3],
+                     "A fall after an unsampled spike must start a new window")
+        let url = "https://feed.example/usage"
+        precondition(UsageHistory.sourceID(url, fromFeed: true) != UsageHistory.sourceID(url, fromFeed: false)
+                     && UsageHistory.sourceID(url, fromFeed: false) == UsageHistory.sourceID(nil),
+                     "Feed and local readings need different sources")
+        history.record(account: "L", used: 14, resetsAt: reset, duration: 7 * 86400,
+                       source: UsageHistory.sourceID(url, fromFeed: false), at: start)
+        history.record(account: "L", used: 29, resetsAt: reset, duration: 7 * 86400,
+                       source: UsageHistory.sourceID(url, fromFeed: true), at: start + 600)
+        precondition(history.series[UsageHistory.key("L", fable: false)]?.points.map(\.used) == [29],
+                     "Switching from local cache to the feed at one URL must isolate history")
+        history.record(account: "A", fable: true, used: 11, resetsAt: reset, duration: 7 * 86400, source: source, at: start)
+        history.record(account: "A#fable", used: 77, resetsAt: reset, duration: 7 * 86400, source: source, at: start)
+        precondition(history.series[UsageHistory.key("A", fable: true)]?.points.map(\.used) == [11]
+                     && history.series[UsageHistory.key("A#fable", fable: false)]?.points.map(\.used) == [77],
+                     "A Fable series and an account named like it must never share a key")
+        let local = reading("Sample", .codex, hours: 168, used: 14, remaining: 84, weekly: true, now: now)
+        let viaFeed = reading("Sample", .codex, hours: 168, used: 29, remaining: 84, weekly: true, now: now).markedFromFeed()
+        let feedPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { feedPanel.stop() }
+        feedPanel.update([local], feed: url)
+        feedPanel.update([viaFeed], feed: url)
+        precondition(feedPanel.usageHistory.series[UsageHistory.key("Sample", fable: false)]?.points.map(\.used) == [29],
+                     "The bubble must keep a feed reading apart from the local reading of the same account")
+
+        // 5. Eleven reset badges at 330 points all draw, in tiers, clear of the caption.
+        let colors: [String] = (0..<11).map { index in
+            let color = NSColor(hue: 0.10 + CGFloat(index) * 0.075, saturation: 0.7, brightness: 0.9, alpha: 1)
+                .usingColorSpace(.sRGB)!
+            return String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
+                          Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded()))
+        }
+        func crowd(_ hours: (Int) -> Double) -> [UsageReading] {
+            colors.enumerated().map { index, hex in
+                reading("Seat \(index)", .feed(colorHex: hex), hours: 168, used: 30, remaining: hours(index),
+                        account: "Seat \(index)", weekly: true, now: now)
+            }
+        }
+        card.appearance = NSAppearance(named: .darkAqua)
+        let darkPalette = card.docksidePalette
+        panel.update(crowd { 12 + Double($0) * 9 })
+        card.frame.size = card.fit(maxWidth: 330)
+        let stripWidth = card.bounds.width - 2 * pad
+        let stripHeight = UsageOverlayView.timelineHeight(width: stripWidth, count: 11)
+        precondition(stripHeight > 56, "Eleven badges at 330 points must add a tier")
+        let strip = NSRect(x: pad, y: card.bounds.height - 12 - stripHeight, width: stripWidth, height: stripHeight)
+        let middle = render(card)
+        for (index, hex) in colors.enumerated() {
+            let expected = darkPalette.provider(.feed(colorHex: hex))
+            precondition(hasColor(expected, in: middle, region: strip, tolerance: 0.05), "Badge \(index) was dropped")
+        }
+        panel.update(crowd { 150 + Double($0) * 1.8 })
+        card.frame.size = card.fit(maxWidth: 330)
+        let edge = render(card)
+        precondition(middle.size == edge.size)
+        let captionWidth = ceil(textSize("WEEKLY RESETS", font: .systemFont(ofSize: 9.5, weight: .semibold)).width + 13 * 0.6)
+        let caption = NSRect(x: 330 - pad - captionWidth - 1, y: strip.minY + 4, width: captionWidth + 2, height: 14)
+        precondition(regionPixels(middle, caption) == regionPixels(edge, caption), "A badge overlaps the WEEKLY RESETS caption")
+        for (index, hex) in colors.enumerated() {
+            let expected = darkPalette.provider(.feed(colorHex: hex))
+            precondition(hasColor(expected, in: edge, region: strip, tolerance: 0.05), "Edge badge \(index) was dropped")
+        }
+
+        // 6. Spark: an idle reply without speed keeps the last speed; an offline zero-lane reply drops stale lanes.
+        let stamp = UsageDate.format(now)
+        let busy = status("""
+            {"reachable":true,"models":["Sample Model"],"tps":41.8,"tps_at":"\(stamp)","checked_at":"\(stamp)",
+             "running":2,"waiting":0,"lanes_total":6,"lanes_ours":3}
+            """)
+        let idle = status("""
+            {"reachable":true,"models":["Sample Model"],"running":0,"waiting":0,"lanes_total":6,"lanes_ours":3,
+             "checked_at":"\(stamp)"}
+            """)
+        let afterIdle = SparkStatus.updated(after: idle, previous: busy, at: now)
+        precondition(afterIdle?.speedText == "41.8" && afterIdle?.tpsAt == busy.tpsAt, "An idle reply must keep the cached speed")
+        let offlineZero = status("""
+            {"reachable":false,"running":0,"waiting":0,"lanes_total":0,"lanes_ours":0,"checked_at":"\(stamp)"}
+            """)
+        let afterOffline = SparkStatus.updated(after: offlineZero, previous: busy, at: now)
+        precondition(afterOffline?.lanesTotal == 0 && afterOffline?.lanesOurs == 0 && afterOffline?.reachable == false
+                     && afterOffline?.speedText == "41.8", "An offline zero-lane reply must not keep six stale lanes")
+
+        // 7. Banked expiry lines stay visible beside a Fable row and the card grows by one row.
+        let reset1 = BankedReset(kind: "full", title: "Full reset", expiresAt: now + 86400)
+        func weekWith(_ resets: [BankedReset]?) -> UsageReading {
+            UsageReading(label: "Sample", provider: .codex, duration: 168 * 3600, used: 40, resetsAt: now + 84 * 3600,
+                         observedAt: now, stateIsOK: true, account: "Sample", isWeekly: true, bankedResets: resets)
+        }
+        let fableRow = reading("Sample Fable", .codex, hours: 168, used: 20, remaining: 84, fable: true, now: now)
+        panel.update([weekWith(nil), fableRow])
+        let plainHeight = card.fit(maxWidth: 476).height
+        panel.update([weekWith([reset1]), fableRow])
+        let bankedSize = card.fit(maxWidth: 476)
+        card.frame.size = bankedSize
+        precondition(bankedSize.height - plainHeight == 15, "Banked expiry beside Fable adds one 15-point row")
+        let expiryRow = NSRect(x: 24, y: header + 9 + 36 + 80 + 15 + 1, width: 428, height: 13)
+        precondition(inkBounds(render(card), expiryRow) != nil, "The banked expiry line must draw beside a Fable row")
+
+        // 8. The red band stays out of every feed color, and Claude's approved orange is never flagged as red.
+        for dark in [false, true] {
+            let palette = DocksidePalette(dark: dark)
+            precondition(!isRed(palette.provider(.claude)) && !isRed(palette.fiveHour(.claude)),
+                         "Claude orange must not read as red (dark=\(dark))")
+            for hue in stride(from: 0.0, to: 1.0, by: 0.004) {
+                for (saturation, brightness) in [(0.21, 0.5), (0.55, 0.9), (1.0, 1.0), (1.0, 0.45)] {
+                    let color = NSColor(hue: hue, saturation: saturation, brightness: brightness, alpha: 1).usingColorSpace(.sRGB)!
+                    let hex = String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
+                                     Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded()))
+                    let provider = UsageReading.Provider.feed(colorHex: hex)
+                    precondition(!isRed(palette.provider(provider)) && !isRed(palette.fiveHour(provider)),
+                                 "\(hex) stays red (dark=\(dark))")
+                }
+            }
+        }
+
+        // 9. A very early, steep projection still draws toward 100%.
+        let early = UsageReading(label: "Sample", provider: .codex, duration: 168 * 3600, used: 5,
+                                 resetsAt: now + 168 * 3600 - 60, observedAt: now, stateIsOK: true, account: "Sample",
+                                 isWeekly: true)
+        panel.update([early])
+        card.frame.size = card.fit(maxWidth: 476)
+        let codex = darkPalette.provider(.codex)
+        precondition(hasColor(codex, in: render(card), region: NSRect(x: 20, y: chartY(1) - 4, width: 16, height: 28),
+                              tolerance: 0.1), "The projection must climb to 100% at 60 seconds elapsed and 5% used")
+
+        // 10. A 2,000-character model name lays out instantly and keeps the state text whole.
+        let longName = String(repeating: "m", count: 2000)
+        let began = Date()
+        let parts = UsageOverlayView.subtitleWidths(bold: longName, rest: " · 2 of 6 busy · 1 waiting", width: 428)
+        precondition(Date().timeIntervalSince(began) < 0.05 && parts.name + parts.rest <= 428, "\(parts)")
     }
 
     private static func verifyLightTextContrast() {
@@ -1058,7 +1284,9 @@ private enum OverlaySettingsCheck {
         let spread = red - min(green, blue)
         guard red >= max(green, blue), spread > 0.20 * red else { return false }
         let hue = (green - blue) / (6 * spread)
-        return hue > -0.06 && hue < 0.045
+        // The red band is inside the palette's remap band (hue above 0.92 or below 0.050) and stops short of
+        // Claude's approved orange (hue 0.044 in light mode, 0.046 in dark), which is never red.
+        return hue > -0.08 && hue < 0.040
     }
 
     private static func firstRedPixel(_ image: NSBitmapImageRep) -> (x: Int, y: Int, rgba: [Int])? {

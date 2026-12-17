@@ -19,10 +19,11 @@ final class UsageHistory {
         var resetsAt: Double
         var duration: Double
         var points: [Point]
+        /// The latest reading seen, saved or not, so a fall after an unsampled spike still starts a new window.
+        var lastUsed: Double?
     }
 
     static let capacity = 200
-    static let fableSuffix = "#fable"
     /// One saved point per this many seconds.
     static let spacing: TimeInterval = 50 * 60
     /// The most a feed's reset time may wander inside one window.
@@ -50,31 +51,38 @@ final class UsageHistory {
         for account in Set(saved.keys.map(Self.account)) { enforceCapacity(account: account) }
     }
 
-    /// An opaque, stable identifier for where readings come from; nil means this Mac's own pollers.
-    nonisolated static func sourceID(_ feed: String?) -> String {
-        let digest = SHA256.hash(data: Data(("dockside-history|" + (feed ?? "")).utf8))
+    /// An opaque, stable identifier for where readings come from. Readings that came from the feed are
+    /// bound to its URL; readings from this Mac's own pollers share one local identity, so switching an
+    /// account between its local cache and the feed never mixes their points.
+    nonisolated static func sourceID(_ feed: String?, fromFeed: Bool = true) -> String {
+        let origin = fromFeed && feed != nil ? "feed|" + feed! : "local|"
+        let digest = SHA256.hash(data: Data(("dockside-history|" + origin).utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func account(_ key: String) -> String {
-        key.hasSuffix(fableSuffix) ? String(key.dropLast(fableSuffix.count)) : key
-    }
+    /// Weekly and Fable series of one account get distinct fixed-width prefixes, so no account name can
+    /// make one series' key equal another's.
+    nonisolated static func key(_ account: String, fable: Bool) -> String { (fable ? "f|" : "w|") + account }
+
+    private static func account(_ key: String) -> String { String(key.dropFirst(2)) }
 
     /// Records one reading. A new window, a new feed or a changed window length starts a fresh series.
-    func record(key: String, used: Double, resetsAt: Date, duration: TimeInterval, source: String,
-                at now: Date) {
+    func record(account: String, fable: Bool = false, used: Double, resetsAt: Date, duration: TimeInterval,
+                source: String, at now: Date) {
+        let key = Self.key(account, fable: fable)
         guard used.isFinite, (0...100).contains(used), duration > 0, resetsAt > now else { return }
         let point = Point(at: now.timeIntervalSinceReferenceDate, used: used)
         let reset = resetsAt.timeIntervalSinceReferenceDate
         var next = series[key] ?? Series(source: source, resetsAt: reset, duration: duration, points: [])
         var changed = series[key] == nil
-        if let last = next.points.last,
+        if series[key] != nil,
            next.source != source || next.duration != duration || abs(next.resetsAt - reset) > Self.resetJitter
-            || used < last.used - Self.resetDrop {
+            || used < (next.lastUsed ?? next.points.last?.used ?? 0) - Self.resetDrop {
             next = Series(source: source, resetsAt: reset, duration: duration, points: [])
             changed = true
         }
         next.resetsAt = reset
+        next.lastUsed = used
         let weekStart = reset - duration
         next.points.removeAll { $0.at < weekStart || $0.at > point.at }
         if next.points.last.map({ point.at - $0.at >= Self.spacing }) ?? true {
@@ -90,8 +98,9 @@ final class UsageHistory {
     }
 
     /// The saved points of the series' current window as (fraction of the window, used 0...1).
-    func points(key: String, resetsAt: Date, duration: TimeInterval, source: String) -> [(x: Double, y: Double)] {
-        guard let saved = series[key], duration > 0, saved.source == source,
+    func points(account: String, fable: Bool = false, resetsAt: Date, duration: TimeInterval,
+                source: String) -> [(x: Double, y: Double)] {
+        guard let saved = series[Self.key(account, fable: fable)], duration > 0, saved.source == source,
               abs(saved.resetsAt - resetsAt.timeIntervalSinceReferenceDate) <= Self.resetJitter else { return [] }
         let start = resetsAt.timeIntervalSinceReferenceDate - duration
         return saved.points.compactMap { point in
@@ -110,7 +119,7 @@ final class UsageHistory {
 
     /// Weekly and Fable points of one account share the capacity; the oldest points go first.
     private func enforceCapacity(account: String) {
-        let keys = [account, account + Self.fableSuffix]
+        let keys = [Self.key(account, fable: false), Self.key(account, fable: true)]
         func total() -> Int { keys.reduce(0) { $0 + (series[$1]?.points.count ?? 0) } }
         while total() > Self.capacity {
             let oldest = keys.compactMap { key in series[key]?.points.first.map { (key, $0.at) } }

@@ -31,6 +31,12 @@ final class BubblePanel: NSPanel {
         var lead: UsageReading? { weekly ?? fiveHour }
         var readings: [UsageReading] { [fiveHour, weekly, fable].compactMap { $0 } }
 
+        /// The weekly reading to show, or nil when the account is five-hour-only: it has no weekly window,
+        /// or its weekly reading is empty while the five-hour one is live.
+        func displayedWeekly(at now: Date) -> UsageReading? {
+            weekly?.share(at: now) == nil && fiveHour?.share(at: now) != nil ? nil : weekly
+        }
+
         func markerColor(_ palette: DocksidePalette) -> NSColor {
             iconTint(palette) ?? palette.provider(barProvider)
         }
@@ -224,7 +230,7 @@ final class BubblePanel: NSPanel {
     private var alignment = DockAlignment.beside
     private var sparkHistory = MinuteSamples<Double?>(capacity: 130)
     let usageHistory: UsageHistory
-    private var historySource = UsageHistory.sourceID(nil)
+    private var historyFeed: String?
     private var lastSparkSampleTime: Date?
     private var closeTimer: Timer?
     private var location: DockLocation?
@@ -269,18 +275,18 @@ final class BubblePanel: NSPanel {
     func update(_ readings: [UsageReading], feed: String? = nil) {
         self.readings = readings
         bubbleReadings = readings.filter { !$0.hoverOnly }
-        historySource = UsageHistory.sourceID(feed)
+        historyFeed = feed
         recordHistory(readings)
         updateContents()
     }
 
     private func recordHistory(_ readings: [UsageReading], at now: Date = Date()) {
         for group in Self.groups(readings) {
-            for (suffix, reading) in [("", group.weekly), (UsageHistory.fableSuffix, group.fable)] {
+            for (fable, reading) in [(false, group.weekly), (true, group.fable)] {
                 guard let reading, reading.isCurrent(at: now), let used = reading.used, let reset = reading.resetsAt,
                       let duration = reading.duration else { continue }
-                usageHistory.record(key: group.key + suffix, used: used, resetsAt: reset, duration: duration,
-                                    source: historySource, at: now)
+                usageHistory.record(account: group.key, fable: fable, used: used, resetsAt: reset, duration: duration,
+                                    source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed), at: now)
             }
         }
         usageHistory.prune(now: now)
@@ -294,7 +300,7 @@ final class BubblePanel: NSPanel {
                lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
                 sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)
                 lastSparkSampleTime = sampleTime
-            } else if !status.reachable || status.tps == nil {
+            } else if !status.reachable || status.tps == nil || status.running == 0 {
                 sparkHistory.append(nil, at: now)
             }
         } else {
@@ -314,7 +320,7 @@ final class BubblePanel: NSPanel {
     private func updateContents() {
         bubbleView.update(bubbleReadings, spark: spark)
         hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory, source: historySource)
+                         history: usageHistory, feed: historyFeed)
         if let location {
             let previousFrame = frame
             place(leftOf: location)
@@ -408,7 +414,7 @@ final class BubblePanel: NSPanel {
         bubbleView.refreshUsageDisplay()
         if hoverCard.isVisible, let location {
             hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory, source: historySource)
+                         history: usageHistory, feed: historyFeed)
             placeHoverCard(at: location)
         }
         scheduleUsageDisplayRefresh()
@@ -439,7 +445,7 @@ final class BubblePanel: NSPanel {
     private func showHoverCard() {
         guard isVisible, let location else { return }
         hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory, source: historySource)
+                         history: usageHistory, feed: historyFeed)
         placeHoverCard(at: location)
         hoverCard.show()
     }
@@ -615,7 +621,8 @@ final class UsageMetersView: NSView {
             drawText("↻\(banked)", in: NSRect(x: left + 4 * s, y: iconBox.minY - 0.5 * s, width: 24 * s, height: 13 * s),
                      font: font, color: palette.resetText)
         }
-        if group.weekly == nil {
+        let weekly = group.displayedWeekly(at: now)
+        if weekly == nil {
             // A five-hour-only account shows its 5h reading where the weekly one would be; name it.
             drawText("5h", in: NSRect(x: cell.maxX - 20 * s, y: top - 17.5 * s, width: 20 * s, height: 12 * s),
                      font: .systemFont(ofSize: 9 * s, weight: .semibold), color: palette.legible(palette.fiveHour(group.barProvider)),
@@ -624,13 +631,14 @@ final class UsageMetersView: NSView {
             drawPie(at: NSPoint(x: cell.maxX - 5.5 * s, y: top - 11 * s), radius: 4.5 * s,
                     fraction: fraction, color: palette.fiveHour(group.barProvider), palette: palette)
         }
-        let share = lead.share(at: now)
-        let digits = share == nil ? "--" : String(format: "%.0f", locale: .current, lead.used ?? 0)
+        let shown = weekly ?? group.fiveHour ?? lead
+        let share = shown.share(at: now)
+        let digits = share == nil ? "--" : String(format: "%.0f", locale: .current, shown.used ?? 0)
         drawBigNumber(digits, unit: share == nil ? nil : "%", centerX: cell.midX, baseline: top - 32.2 * s,
                       width: cell.width, scale: s, color: share == nil ? palette.secondary : palette.primary,
                       unitColor: palette.secondary, digitSize: 19, unitSize: 10)
         let bar = NSRect(x: cell.minX, y: top - 44.5 * s, width: cell.width, height: 4.5 * s)
-        drawWeeklyBar(lead, in: bar, at: now, palette: palette, scale: s)
+        drawWeeklyBar(shown, in: bar, at: now, palette: palette, scale: s)
     }
 
     private func drawPie(at center: NSPoint, radius: CGFloat, fraction: Double, color: NSColor,
@@ -744,12 +752,13 @@ final class UsageMetersView: NSView {
             // "64 72": five-hour in its tint, weekly beside it; a single window is one number.
             let tint = palette.fiveHour(group.barProvider)
             let rich = palette.provider(group.barProvider)
+            let displayedWeekly = group.displayedWeekly(at: now)
             var pieces: [(String, NSColor)] = []
-            if let fiveHour = group.fiveHour, group.weekly != nil {
+            if let fiveHour = group.fiveHour, displayedWeekly != nil {
                 pieces.append((Self.bare(fiveHour.percentageText(at: now)), palette.usageText(group.barProvider, fiveHour: true)))
             }
-            if let lead = group.weekly ?? group.fiveHour {
-                let single = group.fiveHour == nil || group.weekly == nil
+            if let lead = displayedWeekly ?? group.fiveHour {
+                let single = group.fiveHour == nil || displayedWeekly == nil
                 let color = single && theme != .material
                     ? palette.usageText(group.barProvider, fiveHour: lead.isFiveHour) : palette.primary
                 pieces.append((single ? lead.percentageText(at: now) : Self.bare(lead.percentageText(at: now)),
@@ -767,9 +776,9 @@ final class UsageMetersView: NSView {
             // Every cell's stacks share one footprint on whole pixels: a pair splits it, a single fills it.
             var bars: [(UsageReading, CGFloat, NSColor)] = []
             if let fiveHour = group.fiveHour {
-                bars.append((fiveHour, group.weekly == nil ? stack.span : stack.fiveHour, tint))
+                bars.append((fiveHour, displayedWeekly == nil ? stack.span : stack.fiveHour, tint))
             }
-            if let weekly = group.weekly {
+            if let weekly = displayedWeekly {
                 bars.append((weekly, group.fiveHour == nil ? stack.span : stack.weekly, rich))
             }
             var barX = ((cell.midX - stack.span / 2) / pixel).rounded() * pixel

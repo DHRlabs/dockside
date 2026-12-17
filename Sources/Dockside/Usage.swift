@@ -69,6 +69,14 @@ struct UsageReading: Equatable {
     /// The account's banked resets, when supplied by the source.
     let bankedResets: [BankedReset]?
     let isAnthropicFeedAccount: Bool
+    /// True when the reading came from the usage feed rather than this Mac's own pollers.
+    private(set) var isFromFeed = false
+
+    func markedFromFeed() -> UsageReading {
+        var copy = self
+        copy.isFromFeed = true
+        return copy
+    }
 
     init(label: String, provider: Provider, duration: TimeInterval?, used: Double?,
          resetsAt: Date?, observedAt: Date?, stateIsOK: Bool, hoverOnly: Bool = false,
@@ -482,11 +490,17 @@ struct SparkStatus: Codable, Equatable {
         if var next, next.reachable, !next.isStale(at: now) {
             if next.running == 0 {
                 next.idleSince = previous?.idleSince ?? next.checkedAt ?? now
+                // An idle reply that carries no speed keeps the last speed on screen.
+                if next.tps == nil {
+                    next.tps = previous?.tps
+                    next.tpsAt = previous?.tpsAt
+                }
             }
             return next
         }
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
-        if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0 {
+        if var next, !next.models.isEmpty || next.tps != nil || next.running > 0 || next.waiting > 0
+            || next.reportedLanesTotal != nil || next.reportedLanesOurs != nil {
             next.idleSince = next.running == 0 ? previous?.idleSince : nil
             return next.offline(keeping: previous)
         }
@@ -1137,6 +1151,10 @@ enum UsageClient {
     }
 
     private static func readings(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
+        feedRows(from: accounts, name: name, alias: alias, now: now).map { $0.markedFromFeed() }
+    }
+
+    private static func feedRows(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
         let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
             ?? alias.flatMap { alias in accounts.first { $0.name?.caseInsensitiveCompare(alias) == .orderedSame } }
         let provider: UsageReading.Provider

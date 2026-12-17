@@ -29,9 +29,9 @@ final class HoverCardPanel: NSPanel {
     }
 
     func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample],
-                history: UsageHistory? = nil, source: String = UsageHistory.sourceID(nil)) {
+                history: UsageHistory? = nil, feed: String? = nil) {
         card.history = history
-        card.historySource = source
+        card.historyFeed = feed
         card.update(readings, spark: spark, sparkSamples: sparkSamples)
     }
 
@@ -92,7 +92,8 @@ final class UsageOverlayView: NSView {
     private var spark: SparkStatus?
     private var sparkSamples: [MinuteSamples<Double?>.Sample] = []
     var history: UsageHistory?
-    var historySource = UsageHistory.sourceID(nil)
+    /// The usage feed URL readings came from, if any; each reading's saved history is bound to where it came from.
+    var historyFeed: String?
     var theme: DocksideTheme = .material
     var now: Date?
     override var isFlipped: Bool { true }
@@ -138,14 +139,17 @@ final class UsageOverlayView: NSView {
         var timeline: NSRect?
     }
 
-    private static let legendKeys = ["usage", "even pace", "projected", "Fable"]
+    /// The one legend definition that both header measurement and drawing read.
+    private static let legend: [(key: String, dash: [CGFloat], color: KeyPath<DocksidePalette, NSColor>)] = [
+        ("usage", [], \.primary), ("even pace", [3, 3], \.secondary), ("projected", [0.1, 3.4], \.primary),
+        ("Fable", [], \.fable)]
     static let smallFont = NSFont.systemFont(ofSize: 10.5)
     static let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
     private static let headerRow: CGFloat = 36
     private static let legendRow: CGFloat = 18
 
     private static func legendWidths() -> [CGFloat] {
-        legendKeys.map { 16 + 4 + ceil(textSize($0, font: smallFont).width) }
+        legend.map { 16 + 4 + ceil(textSize($0.key, font: smallFont).width) }
     }
 
     /// Title and subtitle share the first header row; the legend joins them when it fits and otherwise
@@ -153,8 +157,8 @@ final class UsageOverlayView: NSView {
     static func legendOnSecondRow(width: CGFloat) -> Bool {
         let titleEnd = padding + ceil(textSize("AI Usage", font: titleFont).width) + 8
             + ceil(textSize(subtitle, font: smallFont).width)
-        let legend = legendWidths().reduce(0, +) + 12 * CGFloat(legendKeys.count - 1)
-        return titleEnd + 16 + legend > width - padding
+        let legendWidth = legendWidths().reduce(0, +) + 12 * CGFloat(legend.count - 1)
+        return titleEnd + 16 + legendWidth > width - padding
     }
 
     static func headerHeight(width: CGFloat) -> CGFloat {
@@ -163,16 +167,19 @@ final class UsageOverlayView: NSView {
 
     static let subtitle = "week so far vs even pace"
 
-    private func tileHeight(_ group: Group) -> CGFloat {
-        // header 20, subtitle 16, chart 80, one 15-point row each for 5h and Fable (or its note), footer 14.
-        9 + 20 + 16 + Self.chartHeight + CGFloat(15 * ((group.fiveHour == nil ? 0 : 1) + 1)) + 14 + 8
+    private func tileHeight(_ group: Group, at now: Date) -> CGFloat {
+        // header 20, subtitle 16, chart 80, one 15-point row each for 5h and Fable (or its note), a further
+        // row for banked expiry dates beside a Fable row, footer 14.
+        let banked = group.fable != nil && !(group.lead?.availableResets(at: now).isEmpty ?? true)
+        return 9 + 20 + 16 + Self.chartHeight
+            + CGFloat(15 * ((group.fiveHour == nil ? 0 : 1) + 1 + (banked ? 1 : 0))) + 14 + 8
     }
 
     private func layout(width: CGFloat, at now: Date) -> Layout {
         let columns = columns(for: width)
         let pad = Self.padding, gap = Self.gap
         let cardWidth = (width - 2 * pad - CGFloat(columns - 1) * gap) / CGFloat(columns)
-        var heights = groups.map(tileHeight)
+        var heights = groups.map { tileHeight($0, at: now) }
         if spark != nil { heights.append(Self.sparkTileHeight) }
         let header = Self.headerHeight(width: width)
         var y = header
@@ -187,7 +194,8 @@ final class UsageOverlayView: NSView {
         }
         if heights.isEmpty { return Layout(height: header + 26 + 12, tiles: [], timeline: nil) }
         guard !resetBadges(now: now).isEmpty else { return Layout(height: y - gap + 12, tiles: tiles, timeline: nil) }
-        let timeline = NSRect(x: pad, y: y, width: width - 2 * pad, height: Self.timelineHeight)
+        let timeline = NSRect(x: pad, y: y, width: width - 2 * pad,
+                              height: Self.timelineHeight(width: width - 2 * pad, count: resetBadges(now: now).count))
         return Layout(height: timeline.maxY + 12, tiles: tiles, timeline: timeline)
     }
 
@@ -249,20 +257,16 @@ final class UsageOverlayView: NSView {
         let subtitleX = pad + titleWidth + 8
         line(Self.subtitle, x: subtitleX, centerY: centerY, width: bounds.width - pad - subtitleX, font: small,
              color: palette.secondary)
-        let keys: [(String, NSColor, [CGFloat])] = [("usage", palette.primary, []),
-                                                    ("even pace", palette.secondary, [3, 3]),
-                                                    ("projected", palette.primary, [0.1, 3.4]),
-                                                    ("Fable", palette.fable, [])]
         let widths = Self.legendWidths()
         let secondRow = Self.legendOnSecondRow(width: bounds.width)
         let legendY = secondRow ? centerY + Self.legendRow : centerY
-        var x = bounds.width - pad - widths.reduce(0, +) - 12 * CGFloat(keys.count - 1)
+        var x = bounds.width - pad - widths.reduce(0, +) - 12 * CGFloat(Self.legend.count - 1)
         if secondRow { x = max(pad, x) }
-        for (key, width) in zip(keys, widths) {
+        for (key, width) in zip(Self.legend, widths) {
             guard x + width <= bounds.width - pad + 0.5 else { break }
             stroke(segment(NSPoint(x: x + 1, y: legendY), NSPoint(x: x + 15, y: legendY)),
-                   color: key.1, width: 1.8, dash: key.2)
-            line(key.0, x: x + 20, centerY: legendY, width: width - 20 + 2, font: small, color: palette.tertiary)
+                   color: palette[keyPath: key.color], width: 1.8, dash: key.dash)
+            line(key.key, x: x + 20, centerY: legendY, width: width - 20 + 2, font: small, color: palette.tertiary)
             x += width + 12
         }
     }
@@ -328,27 +332,33 @@ final class UsageOverlayView: NSView {
         NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
     }
 
-    /// The model name, shortened with an ellipsis so the state text after it always stays whole.
-    func fitted(_ name: String, rest: String, width: CGFloat) -> String {
-        let bold = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        let room = width - ceil(textSize(rest, font: NSFont.systemFont(ofSize: 10.5)).width) - 1
-        guard textSize(name, font: bold).width > room else { return name }
-        var characters = Array(name)
-        while !characters.isEmpty, textSize(String(characters) + "…", font: bold).width > room { characters.removeLast() }
-        return String(characters) + "…"
+    private static let subtitleBoldFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+
+    /// How a subtitle's width divides: the bold name takes what the regular-weight text after it leaves,
+    /// so the state text always stays whole and the name alone is shortened with a native ellipsis.
+    static func subtitleWidths(bold: String, rest: String, width: CGFloat) -> (name: CGFloat, rest: CGFloat) {
+        let restWidth = min(width, rest.isEmpty ? 0 : ceil(textSize(rest, font: smallFont).width) + 1)
+        let room = max(0, width - restWidth)
+        let nameWidth = bold.isEmpty ? 0 : min(ceil(textSize(bold, font: subtitleBoldFont).width) + 1, room)
+        return (nameWidth, restWidth)
     }
 
     private func drawSubtitle(bold: String, rest: String, in rect: NSRect, top: CGFloat, palette: DocksidePalette) {
-        let font = NSFont.systemFont(ofSize: 10.5)
-        let text = NSMutableAttributedString(string: bold, attributes: [
-            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold), .foregroundColor: palette.primary])
-        text.append(NSAttributedString(string: rest, attributes: [.font: font, .foregroundColor: palette.secondary]))
+        let font = Self.smallFont
+        let height = ceil(font.ascender - font.descender)
+        let x = rect.minX + Self.inset
+        // The subtitle row sits between the header (20) and the chart (36), clear of a 100% chart marker.
+        let y = top + 20 + (16 - height) / 2 - 0.5
+        let widths = Self.subtitleWidths(bold: bold, rest: rest, width: rect.width - 2 * Self.inset)
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
-        text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
-        let height = ceil(font.ascender - font.descender)
-        text.draw(in: NSRect(x: rect.minX + Self.inset, y: top + 36 - 8 + (16 - height) / 2 - 0.5,
-                             width: rect.width - 2 * Self.inset, height: height))
+        func draw(_ text: String, font: NSFont, color: NSColor, x: CGFloat, width: CGFloat) {
+            guard width > 0, !text.isEmpty else { return }
+            (text as NSString).draw(in: NSRect(x: x, y: y, width: width, height: height), withAttributes: [
+                .font: font, .foregroundColor: color, .paragraphStyle: style])
+        }
+        draw(bold, font: Self.subtitleBoldFont, color: palette.primary, x: x, width: widths.name)
+        draw(rest, font: font, color: palette.secondary, x: x + widths.name, width: widths.rest)
     }
 
     private func drawAccount(_ group: Group, in rect: NSRect, now: Date, palette: DocksidePalette) {
@@ -379,16 +389,22 @@ final class UsageOverlayView: NSView {
                           top: rowTop, extra: fiveHour.resetLine(at: now) ?? "", now: now, palette: palette)
             rowTop += 15
         }
+        let resets = group.lead?.availableResets(at: now) ?? []
+        let expiry = resets.first.map { "↻ \($0.title) expires " + resets.map(\.expiryDateText).joined(separator: ", ") }
         if let fable = group.fable {
             drawBulletRow("Fable", reading: fable, color: palette.fable, x: x, width: width, top: rowTop,
                           extra: fablePaceText(fable, weekly: weekly, at: now), now: now, palette: palette)
+            rowTop += 15
+            if let expiry {
+                line(expiry, x: x, centerY: rowTop + 7.5, width: width, font: .systemFont(ofSize: 10.5),
+                     color: palette.secondary)
+                rowTop += 15
+            }
         } else {
-            let resets = group.lead?.availableResets(at: now) ?? []
-            let note = resets.first.map { "↻ \($0.title) expires " + resets.map(\.expiryDateText).joined(separator: ", ") }
-                ?? "No Fable window"
-            line(note, x: x, centerY: rowTop + 7.5, width: width, font: .systemFont(ofSize: 10.5), color: palette.secondary)
+            line(expiry ?? "No Fable window", x: x, centerY: rowTop + 7.5, width: width, font: .systemFont(ofSize: 10.5),
+                 color: palette.secondary)
+            rowTop += 15
         }
-        rowTop += 15
         let reset = weekly.flatMap { resetFooter($0, at: now) } ?? "Weekly reset unavailable"
         line(reset, x: x, centerY: rowTop + 8, width: width, font: .systemFont(ofSize: 10), color: palette.tertiary)
     }
@@ -471,9 +487,11 @@ final class UsageOverlayView: NSView {
         stroke(segment(NSPoint(x: x(elapsed), y: rect.minY + plotTop), NSPoint(x: x(elapsed), y: rect.minY + plotTop + plotHeight)),
                color: palette.border, width: 0.75)
 
-        func series(_ key: String, _ reading: UsageReading, endShare: Double) -> [(Double, Double)] {
+        /// One series against its own window: saved points, then the current reading at that window's elapsed time.
+        func series(fable: Bool, _ reading: UsageReading, elapsed: Double, endShare: Double) -> [(Double, Double)] {
             let saved = reading.resetsAt.flatMap { date in
-                history?.points(key: key, resetsAt: date, duration: reading.duration ?? duration, source: historySource)
+                history?.points(account: group.key, fable: fable, resetsAt: date, duration: reading.duration ?? duration,
+                                source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed))
             } ?? []
             return [(0, 0)] + saved.filter { $0.x > 0 && $0.x < elapsed - 0.002 }.map { ($0.x, $0.y) } + [(elapsed, endShare)]
         }
@@ -485,7 +503,7 @@ final class UsageOverlayView: NSView {
             }
             return path
         }
-        let usage = series(group.key, weekly, endShare: used)
+        let usage = series(fable: false, weekly, elapsed: elapsed, endShare: used)
         let area = path(usage)
         area.line(to: NSPoint(x: x(elapsed), y: y(0)))
         area.line(to: NSPoint(x: x(0), y: y(0)))
@@ -493,22 +511,29 @@ final class UsageOverlayView: NSView {
         color.withAlphaComponent(0.16).setFill()
         area.fill()
 
+        // The dotted projection draws whenever it spans at least a point on screen, so a very early, steep
+        // slope that reaches 100% almost straight up still shows.
         var end: (Double, Double)?
         if elapsed > 0 {
             let projected = used / elapsed
-            end = projected >= 1 ? (elapsed / used, 1) : (1, projected)
-            if let end, end.0 > elapsed + 0.005 {
-                stroke(segment(NSPoint(x: x(elapsed), y: y(used)), NSPoint(x: x(end.0), y: y(end.1))),
+            let target = projected >= 1 ? (elapsed / used, 1) : (1, projected)
+            let span = hypot(x(target.0) - x(elapsed), y(target.1) - y(used))
+            if target.0 >= elapsed, span >= 1.5 {
+                end = target
+                stroke(segment(NSPoint(x: x(elapsed), y: y(used)), NSPoint(x: x(target.0), y: y(target.1))),
                        color: color, width: 1.7, dash: [0.5, 3.4])
             }
         }
         if let fable = group.fable, let fableShare = fable.share(at: now) {
-            stroke(path(series(group.key + UsageHistory.fableSuffix, fable, endShare: fableShare)), color: palette.fable, width: 1.5)
+            // Fable runs on its own window, so its curve and current dot use that window's elapsed time.
+            let fableElapsed = fable.pace(at: now) ?? elapsed
+            stroke(path(series(fable: true, fable, elapsed: fableElapsed, endShare: fableShare)), color: palette.fable,
+                   width: 1.5)
             palette.fable.setFill()
-            NSBezierPath(ovalIn: NSRect(x: x(elapsed) - 2.3, y: y(fableShare) - 2.3, width: 4.6, height: 4.6)).fill()
+            NSBezierPath(ovalIn: NSRect(x: x(fableElapsed) - 2.3, y: y(fableShare) - 2.3, width: 4.6, height: 4.6)).fill()
         }
         stroke(path(usage), color: color, width: 2)
-        if let end, end.0 > elapsed + 0.005 {
+        if let end {
             let ring = NSBezierPath(ovalIn: NSRect(x: x(end.0) - 2.6, y: y(end.1) - 2.6, width: 5.2, height: 5.2))
             palette.plate.setFill()
             ring.fill()
@@ -533,8 +558,7 @@ final class UsageOverlayView: NSView {
                        in: rect, top: top, palette: palette, dim: !live)
         // The last speed stays on screen, dimmed, while the Spark is offline or idle.
         let rest = " · \(status.stateText(at: now)) · \(status.waiting) waiting"
-        let model = fitted(status.models.first ?? "Model unavailable", rest: rest, width: rect.width - 2 * Self.inset)
-        drawSubtitle(bold: model, rest: rest, in: rect, top: top, palette: palette)
+        drawSubtitle(bold: status.models.first ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
 
         let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
         let plot = NSRect(x: chart.minX, y: chart.minY + 5, width: width, height: 60)
@@ -591,15 +615,44 @@ final class UsageOverlayView: NSView {
         (0...7).map { $0 == 0 ? "now" : now.addingTimeInterval(Double($0) * 86400).formatted(.dateTime.weekday(.abbreviated)) }
     }
 
+    private static let badgeSpacing: CGFloat = 22
+    private static let tierHeight: CGFloat = 22
+
+    private static func timelineCaption(_ palette: DocksidePalette?) -> NSAttributedString {
+        NSAttributedString(string: "WEEKLY RESETS", attributes: [
+            .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold),
+            .foregroundColor: palette?.tertiary ?? NSColor.clear, .kern: 0.6])
+    }
+
+    /// The rightmost a top-row badge's center may sit: left of the caption's band.
+    private static func badgeLimit(stripWidth: CGFloat) -> CGFloat {
+        stripWidth - timelineCaption(nil).size().width + 0.6 - 8 - 10
+    }
+
+    /// Badges that fit one row without crossing the caption; more badges stack in further tiers.
+    private static func badgeSlots(stripWidth: CGFloat) -> Int {
+        max(1, Int((badgeLimit(stripWidth: stripWidth) - 12) / badgeSpacing) + 1)
+    }
+
+    private static func timelineTiers(stripWidth: CGFloat, count: Int) -> Int {
+        max(1, Int((Double(count) / Double(badgeSlots(stripWidth: stripWidth))).rounded(.up)))
+    }
+
+    static func timelineHeight(width: CGFloat, count: Int) -> CGFloat {
+        timelineHeight + tierHeight * CGFloat(timelineTiers(stripWidth: width, count: count) - 1)
+    }
+
     private func drawTimeline(in strip: NSRect, now: Date, palette: DocksidePalette) {
         stroke(segment(NSPoint(x: strip.minX, y: strip.minY + 0.25), NSPoint(x: strip.maxX, y: strip.minY + 0.25)),
                color: palette.border, width: 0.5)
-        let caption = NSAttributedString(string: "WEEKLY RESETS", attributes: [
-            .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold), .foregroundColor: palette.tertiary, .kern: 0.6])
+        let caption = Self.timelineCaption(palette)
         let captionLeft = strip.maxX - caption.size().width + 0.6
         caption.draw(at: NSPoint(x: captionLeft, y: strip.minY + 5))
 
-        let x0 = strip.minX + 12, x1 = strip.maxX - 12, axisY = strip.minY + 37
+        let badges = resetBadges(now: now)
+        let tiers = Self.timelineTiers(stripWidth: strip.width, count: badges.count)
+        let tierShift = Self.tierHeight * CGFloat(tiers - 1)
+        let x0 = strip.minX + 12, x1 = strip.maxX - 12, axisY = strip.minY + 37 + tierShift
         func x(_ hours: Double) -> CGFloat { x0 + (x1 - x0) * CGFloat(hours / 168) }
         stroke(segment(NSPoint(x: x0, y: axisY), NSPoint(x: x1, y: axisY)), color: palette.border, width: 1)
         let font = NSFont.systemFont(ofSize: 8.5, weight: .medium)
@@ -609,29 +662,38 @@ final class UsageOverlayView: NSView {
             stroke(segment(NSPoint(x: tick, y: axisY - 3), NSPoint(x: tick, y: axisY + 3)), color: palette.border, width: 1)
             let label = labels[day]
             switch day {
-            case 0: line(label, x: tick, centerY: strip.minY + 47.5, width: 40, font: font, color: palette.tertiary)
-            case 7: line(label, x: tick - 40, centerY: strip.minY + 47.5, width: 40, font: font, color: palette.tertiary,
+            case 0: line(label, x: tick, centerY: axisY + 10.5, width: 40, font: font, color: palette.tertiary)
+            case 7: line(label, x: tick - 40, centerY: axisY + 10.5, width: 40, font: font, color: palette.tertiary,
                          alignment: .right)
-            default: line(label, x: tick - 20, centerY: strip.minY + 47.5, width: 40, font: font, color: palette.tertiary,
+            default: line(label, x: tick - 20, centerY: axisY + 10.5, width: 40, font: font, color: palette.tertiary,
                           alignment: .center)
             }
         }
 
-        let badges = resetBadges(now: now)
-        let spacing: CGFloat = 22
+        // Badges deal out across the tiers in reset order, so each tier is a sparse row. A tier's badges slide
+        // right to keep their spacing and stay left of the caption's band, then back left from the edge.
+        let spacing = Self.badgeSpacing
+        let limit = x0 - 12 + Self.badgeLimit(stripWidth: strip.width)
         var positions = badges.map { x($0.hours) }
-        for index in positions.indices.dropFirst() { positions[index] = max(positions[index], positions[index - 1] + spacing) }
-        if let last = positions.indices.last {
-            // Badges stay clear of the caption's band, so a reset near the right edge slides left of it.
-            positions[last] = min(positions[last], captionLeft - 8 - 10)
-            for index in positions.indices.reversed().dropFirst() { positions[index] = min(positions[index], positions[index + 1] - spacing) }
+        for tier in 0..<tiers {
+            let members = badges.indices.filter { $0 % tiers == tier }
+            for (previous, index) in zip(members, members.dropFirst()) {
+                positions[index] = max(positions[index], positions[previous] + spacing)
+            }
+            if let last = members.last {
+                positions[last] = min(positions[last], limit)
+                for (next, index) in zip(members.dropFirst().reversed(), members.reversed().dropFirst()) {
+                    positions[index] = min(positions[index], positions[next] - spacing)
+                }
+            }
         }
-        for (badge, position) in zip(badges, positions) {
-            stroke(segment(NSPoint(x: x(badge.hours), y: axisY), NSPoint(x: position, y: strip.minY + 29)),
+        func centerY(_ index: Int) -> CGFloat { axisY - 18 - Self.tierHeight * CGFloat(index % tiers) }
+        for (index, badge) in badges.enumerated() {
+            stroke(segment(NSPoint(x: x(badge.hours), y: axisY), NSPoint(x: positions[index], y: centerY(index) + 10)),
                    color: palette.secondary, width: 1)
         }
-        for (badge, position) in zip(badges, positions) {
-            let center = NSPoint(x: position, y: strip.minY + 19)
+        for (index, badge) in badges.enumerated() {
+            let center = NSPoint(x: positions[index], y: centerY(index))
             let circle = NSBezierPath(ovalIn: NSRect(x: center.x - 10, y: center.y - 10, width: 20, height: 20))
             palette.tileSolid.setFill()
             circle.fill()

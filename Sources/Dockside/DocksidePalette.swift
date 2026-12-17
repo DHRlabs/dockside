@@ -59,14 +59,21 @@ struct DocksidePalette {
         case .openrouter: return pair(0x9AA7C7, 0x56648A)
         case .feed(let hex):
             guard var base = feedColor(hex) else { return primary }
-            if let (hue, saturation, brightness) = base.hsb, saturation > 0.20, hue < 0.045 || hue > 0.94 {
-                // Keep the orange tint outside red even where a chart stroke blends into the plate.
+            if let (hue, saturation, brightness) = base.hsb, saturation > 0.20, Self.inRedBand(hue) {
+                // Red, red-orange and magenta-red feed colors become a warm amber, clear of the red band even
+                // where a chart stroke blends into the plate.
                 base = NSColor(srgbRed: max(0.60, brightness), green: max(0.36, brightness * 0.64),
                                blue: max(0.20, brightness * 0.31), alpha: 1)
             }
             return dark ? base : deepened(base, contrast: 3)
         }
     }
+
+    /// Hues a feed color may not keep: magenta-red, red and red-orange. Claude's own approved orange (hue 0.044
+    /// light, 0.046 dark) is a built-in provider color, never a feed color, so this band does not touch it.
+    static let redBand: (floor: CGFloat, ceiling: CGFloat) = (0.92, 0.050)
+
+    private static func inRedBand(_ hue: CGFloat) -> Bool { hue < redBand.ceiling || hue > redBand.floor }
 
     /// The lighter luminous tint of a provider's color, for its five-hour window.
     func fiveHour(_ provider: UsageReading.Provider) -> NSColor {
