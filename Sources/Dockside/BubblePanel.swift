@@ -224,6 +224,7 @@ final class BubblePanel: NSPanel {
     private var alignment = DockAlignment.beside
     private var sparkHistory = MinuteSamples<Double?>(capacity: 130)
     let usageHistory: UsageHistory
+    private var historySource = UsageHistory.sourceID(nil)
     private var lastSparkSampleTime: Date?
     private var closeTimer: Timer?
     private var location: DockLocation?
@@ -263,19 +264,23 @@ final class BubblePanel: NSPanel {
         orderOut(nil)
     }
 
-    func update(_ readings: [UsageReading]) {
+    /// `feed` names where the readings came from (the usage feed URL, or nil for this Mac's own pollers);
+    /// the saved history is bound to a hash of it.
+    func update(_ readings: [UsageReading], feed: String? = nil) {
         self.readings = readings
         bubbleReadings = readings.filter { !$0.hoverOnly }
+        historySource = UsageHistory.sourceID(feed)
         recordHistory(readings)
         updateContents()
     }
 
     private func recordHistory(_ readings: [UsageReading], at now: Date = Date()) {
         for group in Self.groups(readings) {
-            for (suffix, reading) in [("", group.weekly), ("#fable", group.fable)] {
+            for (suffix, reading) in [("", group.weekly), (UsageHistory.fableSuffix, group.fable)] {
                 guard let reading, reading.isCurrent(at: now), let used = reading.used, let reset = reading.resetsAt,
                       let duration = reading.duration else { continue }
-                usageHistory.record(key: group.key + suffix, used: used, resetsAt: reset, duration: duration, at: now)
+                usageHistory.record(key: group.key + suffix, used: used, resetsAt: reset, duration: duration,
+                                    source: historySource, at: now)
             }
         }
         usageHistory.prune(now: now)
@@ -309,7 +314,7 @@ final class BubblePanel: NSPanel {
     private func updateContents() {
         bubbleView.update(bubbleReadings, spark: spark)
         hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory)
+                         history: usageHistory, source: historySource)
         if let location {
             let previousFrame = frame
             place(leftOf: location)
@@ -403,7 +408,7 @@ final class BubblePanel: NSPanel {
         bubbleView.refreshUsageDisplay()
         if hoverCard.isVisible, let location {
             hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory)
+                         history: usageHistory, source: historySource)
             placeHoverCard(at: location)
         }
         scheduleUsageDisplayRefresh()
@@ -434,7 +439,7 @@ final class BubblePanel: NSPanel {
     private func showHoverCard() {
         guard isVisible, let location else { return }
         hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory)
+                         history: usageHistory, source: historySource)
         placeHoverCard(at: location)
         hoverCard.show()
     }
@@ -610,9 +615,14 @@ final class UsageMetersView: NSView {
             drawText("↻\(banked)", in: NSRect(x: left + 4 * s, y: iconBox.minY - 0.5 * s, width: 24 * s, height: 13 * s),
                      font: font, color: palette.resetText)
         }
-        if group.weekly != nil, let fiveHour = group.fiveHour {
+        if group.weekly == nil {
+            // A five-hour-only account shows its 5h reading where the weekly one would be; name it.
+            drawText("5h", in: NSRect(x: cell.maxX - 20 * s, y: top - 17.5 * s, width: 20 * s, height: 12 * s),
+                     font: .systemFont(ofSize: 9 * s, weight: .semibold), color: palette.legible(palette.fiveHour(group.barProvider)),
+                     alignment: .right)
+        } else if let fiveHour = group.fiveHour, let fraction = fiveHour.share(at: now) {
             drawPie(at: NSPoint(x: cell.maxX - 5.5 * s, y: top - 11 * s), radius: 4.5 * s,
-                    fraction: fiveHour.share(at: now) ?? 0, color: palette.fiveHour(group.barProvider), palette: palette)
+                    fraction: fraction, color: palette.fiveHour(group.barProvider), palette: palette)
         }
         let share = lead.share(at: now)
         let digits = share == nil ? "--" : String(format: "%.0f", locale: .current, lead.used ?? 0)
@@ -647,13 +657,7 @@ final class UsageMetersView: NSView {
         let color = meterFillColor(for: reading, palette: palette)
         let share = reading.share(at: now) ?? 0
         let pace = reading.pace(at: now)
-        let path: NSBezierPath
-        switch theme {
-        case .material: path = CockpitDraw.barPath(bar, segments: 1, gap: 0, rounded: false)
-        case .glass: path = CockpitDraw.barPath(bar, segments: 1, gap: 0, rounded: true)
-        case .ticks: path = CockpitDraw.barPath(bar, segments: 10, gap: 1.2 * s, rounded: true)
-        case .pixel: path = CockpitDraw.barPath(bar, segments: 10, gap: 1.7 * s, rounded: false)
-        }
+        let path = CockpitDraw.themedBarPath(bar, theme: theme, scale: s)
         CockpitDraw.fillUsageBar(bar, clip: path, share: share, pace: pace, lit: color, ghost: palette.ghost(color))
         guard let pace else { return }
         CockpitDraw.paceNeedle(x: bar.minX + min(bar.width - 1, max(1, bar.width * pace)), centerY: bar.midY,

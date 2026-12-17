@@ -137,17 +137,6 @@ struct UsageReading: Equatable {
         return "\(remainder)m"
     }
 
-    /// The reset countdown in its largest unit only: "3d", "2h", "47m".
-    func compactReset(at now: Date = Date()) -> String? {
-        guard isCurrent(at: now), let resetsAt else { return nil }
-        let remaining = resetsAt.timeIntervalSince(now)
-        guard remaining > 0, let roundedMinutes = Int(exactly: (remaining / 60).rounded(.towardZero)) else { return nil }
-        let minutes = max(1, roundedMinutes)
-        if minutes >= 24 * 60 { return "\(minutes / (24 * 60))d" }
-        if minutes >= 60 { return "\(minutes / 60)h" }
-        return "\(minutes)m"
-    }
-
     func verdictLine(at now: Date = Date()) -> String? {
         guard isCurrent(at: now), let used, let pace = pace(at: now) else { return nil }
         let delta = Int(abs((used - pace * 100).rounded()))
@@ -459,7 +448,7 @@ struct SparkStatus: Codable, Equatable {
         tpsAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .tpsAt))
         running = max(0, try container.decodeIfPresent(Int.self, forKey: .running) ?? 0)
         waiting = max(0, try container.decodeIfPresent(Int.self, forKey: .waiting) ?? 0)
-        reportedLanesTotal = try container.decodeIfPresent(Int.self, forKey: .lanesTotal).map { max(1, $0) }
+        reportedLanesTotal = try container.decodeIfPresent(Int.self, forKey: .lanesTotal).map { max(0, $0) }
         reportedLanesOurs = try container.decodeIfPresent(Int.self, forKey: .lanesOurs).map { max(0, $0) }
         checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
     }
@@ -481,6 +470,7 @@ struct SparkStatus: Codable, Equatable {
 
     func stateText(at now: Date) -> String {
         guard reachable else { return "offline" }
+        if lanesTotal == 0 { return "no lanes" }
         if running > 0 { return "\(running) of \(lanesTotal) busy" }
         guard let idleSince, now.timeIntervalSince(idleSince) >= 60 else { return "idle" }
         return "idle \(Int(now.timeIntervalSince(idleSince) / 60))m"

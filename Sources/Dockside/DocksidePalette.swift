@@ -59,7 +59,7 @@ struct DocksidePalette {
         case .openrouter: return pair(0x9AA7C7, 0x56648A)
         case .feed(let hex):
             guard var base = feedColor(hex) else { return primary }
-            if let (hue, saturation, brightness) = base.hsb, saturation > 0.34, hue < 0.045 || hue > 0.94 {
+            if let (hue, saturation, brightness) = base.hsb, saturation > 0.20, hue < 0.045 || hue > 0.94 {
                 // Keep the orange tint outside red even where a chart stroke blends into the plate.
                 base = NSColor(srgbRed: max(0.60, brightness), green: max(0.36, brightness * 0.64),
                                blue: max(0.20, brightness * 0.31), alpha: 1)

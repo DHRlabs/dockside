@@ -46,6 +46,7 @@ enum SparkDrawing {
     static func drawLaneRow(_ status: SparkStatus, in bar: NSRect, gap: CGFloat, shareGap: CGFloat, rounded: Bool,
                             palette: DocksidePalette, running: Int? = nil) {
         let total = min(status.lanesTotal, 12)
+        guard total > 0 else { return }
         let owned = min(status.lanesOurs, total)
         let share = (1..<total).contains(owned) ? shareGap : 0
         let width = (bar.width - gap * CGFloat(total - 1) - share) / CGFloat(total)
@@ -60,6 +61,7 @@ enum SparkDrawing {
 
     static func pinched(_ status: SparkStatus, center: NSPoint, height: CGFloat, palette: DocksidePalette) {
         let count = min(4, status.lanesTotal)
+        guard count > 0 else { return }
         let step = min(7, height / CGFloat(count))
         let tick = step * 0.7
         let start = center.y - (CGFloat(count - 1) * step + tick) / 2
@@ -94,13 +96,14 @@ enum SparkDrawing {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    static func speedColor(_ status: SparkStatus, palette: DocksidePalette) -> NSColor {
+    private static func speedColor(_ status: SparkStatus, palette: DocksidePalette) -> NSColor {
         status.reachable && status.running > 0 && status.tps != nil ? palette.primary : palette.secondary
     }
 
     private static func drawLaneSquares(_ status: SparkStatus, x: CGFloat, y: CGFloat, size: CGFloat, gap: CGFloat,
                                         shareGap: CGFloat, palette: DocksidePalette) {
         let count = min(4, status.lanesTotal)
+        guard count > 0 else { return }
         let ownShare = min(status.lanesTotal, status.lanesOurs)
         let ourBoundary = Int((CGFloat(ownShare) / CGFloat(status.lanesTotal) * CGFloat(count)).rounded())
         let extra = (1..<count).contains(ourBoundary) ? shareGap : 0
@@ -118,8 +121,8 @@ enum SparkDrawing {
         return Int((busy * CGFloat(count)).rounded(.up))
     }
 
-    static func drawLane(_ rect: NSRect, radius: CGFloat, status: SparkStatus, lit: Bool,
-                                 palette: DocksidePalette) {
+    private static func drawLane(_ rect: NSRect, radius: CGFloat, status: SparkStatus, lit: Bool,
+                                palette: DocksidePalette) {
         let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
         if status.reachable {
             let color = palette.spark

@@ -57,6 +57,16 @@ enum CockpitDraw {
         return path
     }
 
+    /// The bar silhouette each theme gives a usage bar: flat, pill, rounded ticks or square pixels.
+    static func themedBarPath(_ rect: NSRect, theme: DocksideTheme, scale s: CGFloat) -> NSBezierPath {
+        switch theme {
+        case .material: barPath(rect, segments: 1, gap: 0, rounded: false)
+        case .glass: barPath(rect, segments: 1, gap: 0, rounded: true)
+        case .ticks: barPath(rect, segments: 10, gap: 1.2 * s, rounded: true)
+        case .pixel: barPath(rect, segments: 10, gap: 1.7 * s, rounded: false)
+        }
+    }
+
     /// A crisp white pace needle with rounded caps and a soft dark halo so it reads on light and glass plates.
     static func paceNeedle(x: CGFloat, centerY: CGFloat, height: CGFloat, width: CGFloat, palette: DocksidePalette) {
         let needle = NSRect(x: x - width / 2, y: centerY - height / 2, width: width, height: height)
@@ -92,14 +102,13 @@ enum CockpitDraw {
 /// A bold tabular number with a small muted unit on the same baseline, centered on `centerX`.
 /// Shrinks to fit `width` instead of letting the unit grow.
 func drawBigNumber(_ digits: String, unit: String?, centerX: CGFloat, baseline: CGFloat, width: CGFloat,
-                   scale s: CGFloat, color: NSColor, unitColor: NSColor, digitSize: CGFloat, unitSize: CGFloat,
-                   digitWeight: NSFont.Weight = .bold, kern: CGFloat = -0.4) {
+                   scale s: CGFloat, color: NSColor, unitColor: NSColor, digitSize: CGFloat, unitSize: CGFloat) {
     var fit: CGFloat = 1
     while true {
-        let digitFont = NSFont.monospacedDigitSystemFont(ofSize: digitSize * s * fit, weight: digitWeight)
+        let digitFont = NSFont.monospacedDigitSystemFont(ofSize: digitSize * s * fit, weight: .bold)
         let unitFont = NSFont.systemFont(ofSize: unitSize * s * fit, weight: .semibold)
         let text = NSMutableAttributedString(string: digits, attributes: [
-            .font: digitFont, .foregroundColor: color, .kern: kern * s * fit])
+            .font: digitFont, .foregroundColor: color, .kern: -0.4 * s * fit])
         if let unit {
             text.append(NSAttributedString(string: unit, attributes: [.font: unitFont, .foregroundColor: unitColor,
                                                                       .kern: 0]))

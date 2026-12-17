@@ -255,6 +255,9 @@ private func checkPolling(url: URL, session: URLSession?) async -> (busy: SparkS
     let nullTotal = await poll(.http(200, #"{"spark":{"reachable":false,"tps":9.5,"lanes_total":null,"lanes_ours":0}}"#))!
     check(nullTotal.lanesTotal == 5 && nullTotal.lanesOurs == 0,
           "An explicit zero owned lanes updates independently of a null total")
+    let zeroLanes = await poll(.http(200, #"{"spark":{"reachable":true,"tps":9.5,"lanes_total":0,"lanes_ours":0}}"#))!
+    check(zeroLanes.lanesTotal == 0 && zeroLanes.stateText(at: Date()) == "no lanes",
+          "A Spark reporting zero lanes keeps zero instead of clamping to one lane")
 
     for failure in [Reply.disconnect, .http(503, ""), .http(200, "{"), .http(200, "{\"accounts\":[]}")] {
         let recovered = await poll(.spark(models: hostedModels))!
