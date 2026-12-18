@@ -3,6 +3,12 @@ import AppKit
 extension BubblePanel {
     fileprivate var usageOverlay: HoverCardPanel { hoverCard }
     fileprivate func speedSamples(at now: Date) -> [MinuteSamples<Double?>.Sample] { sparkHistory.samples(at: now) }
+    fileprivate func windowedSpeedSamples(at now: Date) -> [MinuteSamples<Double?>.Sample] { sparkSamples(at: now) }
+    fileprivate func storedSpeedSamples(at now: Date) -> [MinuteSamples<Double?>.Sample] {
+        sparkHistory.samples(at: now, window: 24 * 3600)
+    }
+    fileprivate func openHoverCard() { showHoverCard() }
+    fileprivate func pointerLeftHoverCard() { hoverCardChanged(false) }
 }
 
 extension SystemStatsView {
@@ -41,6 +47,9 @@ private enum OverlaySettingsCheck {
                 try verifyIconlessPills()
                 verifyPaceAndProjection()
                 verifySparkOverlay()
+                try verifySplitLanes()
+                try await verifySplitZoom()
+                try await verifyV073Repairs()
                 try verifyRound2()
                 verifyLightTextContrast()
                 try await verifySettings()
@@ -68,7 +77,7 @@ private enum OverlaySettingsCheck {
         return try JSONDecoder().decode(SparkStatus.self, from: Data(json.utf8))
     }
 
-    private static func usage(at now: Date) -> [UsageReading] {
+    private static func usage(at now: Date, telemetry: AccountTelemetry? = nil) -> [UsageReading] {
         let seats: [(String, UsageReading.Provider)] = [
             ("Claude", .claude), ("Team", .feed(colorHex: "#3EAD84")),
             ("Studio", .feed(colorHex: "#5297CF")), ("Codex", .codex), ("Gemini", .gemini)
@@ -83,17 +92,20 @@ private enum OverlaySettingsCheck {
             let week = UsageReading(label: name, provider: provider, duration: 7 * 86400,
                                     used: index == 0 ? 76 : Double(22 + index * 9),
                                     resetsAt: date, observedAt: now, stateIsOK: true, account: name,
-                                    isWeekly: true, bankedResets: resets, isAnthropicFeedAccount: anthropic)
+                                    isWeekly: true, bankedResets: resets, isAnthropicFeedAccount: anthropic,
+                                    telemetry: index == 0 ? telemetry : nil)
             var readings = [week]
             if index < 4 {
                 readings.append(UsageReading(label: name + " 5h", provider: provider, duration: 5 * 3600,
                                              used: 37, resetsAt: now + 2 * 3600, observedAt: now,
-                                             stateIsOK: true, account: name, isAnthropicFeedAccount: anthropic))
+                                             stateIsOK: true, account: name, isAnthropicFeedAccount: anthropic,
+                                             telemetry: index == 0 ? telemetry : nil))
             }
             if anthropic {
                 readings.append(UsageReading(label: name + " Fable", provider: provider, duration: 7 * 86400,
                                              used: 18, resetsAt: date, observedAt: now, stateIsOK: true,
-                                             hoverOnly: true, account: name, isAnthropicFeedAccount: true))
+                                             hoverOnly: true, account: name, isAnthropicFeedAccount: true,
+                                             telemetry: index == 0 ? telemetry : nil))
             }
             return readings
         }
@@ -151,7 +163,7 @@ private enum OverlaySettingsCheck {
                      && !labels.contains { $0.contains("+") }, "Timeline labels must be real weekdays: \(labels)")
         precondition(words.components(separatedBy: "Fable 18%").count == 4)
         precondition(words.contains("Full reset · expires") && words.contains("Sample Model") && words.contains("Resets "))
-        precondition(words.contains("last 15 minutes"), words)
+        precondition(words.contains("last 30 minutes"), words)
         let bubbleWords = bubble.accessibilityValue() as? String ?? ""
         precondition(bubbleWords.contains("5h") && bubbleWords.contains("1 banked reset") && !bubbleWords.contains("Fable"))
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -974,7 +986,7 @@ private enum OverlaySettingsCheck {
 
         // A long model name shortens before the occupancy text does.
         let long = status("""
-            {"reachable":true,"models":["\(String(repeating: "sample-model-name-", count: 6))"],"tps":41.8,
+            {"reachable":true,"models":["\(String(repeating: "samplemodelname", count: 8))"],"tps":41.8,
              "tps_at":"\(time)","checked_at":"\(time)","running":2,"waiting":1,"lanes_total":6,"lanes_ours":3}
             """)
         let rest = " · \(long.stateText(at: now)) · \(long.waiting) waiting"
@@ -1010,6 +1022,700 @@ private enum OverlaySettingsCheck {
             meters.stage = stage
             _ = render(meters)
         }
+    }
+
+    // MARK: v0.7.3 split telemetry
+
+    private static func sparkJSON(running: Int, waiting: Int, total: Int, reachable: Bool = true, tps: Double = 41.8,
+                                  at date: Date, model: String = "sample-model-flash-1017") -> SparkStatus {
+        let time = UsageDate.format(date)
+        return status("""
+            {"reachable":\(reachable),"models":["\(model)"],"tps":\(tps),"tps_at":"\(time)","checked_at":"\(time)",
+             "running":\(running),"waiting":\(waiting),"lanes_total":\(total),"lanes_ours":\(min(3, total))}
+            """)
+    }
+
+    /// Runs of `color` along the one row (or column) of `region` that holds the most of them, as pixel ranges.
+    private static func colorRuns(_ image: NSBitmapImageRep, _ color: NSColor, region: NSRect,
+                                  horizontal: Bool) -> [Range<Int>] {
+        guard let expected = color.usingColorSpace(.sRGB) else { return [] }
+        let scale = CGFloat(image.pixelsWide) / image.size.width
+        let rows = pixelRange(region.minY, region.maxY, scale: scale, limit: image.pixelsHigh)
+        let columns = pixelRange(region.minX, region.maxX, scale: scale, limit: image.pixelsWide)
+        var rgba = [Int](repeating: 0, count: 4)
+        func lit(_ x: Int, _ y: Int) -> Bool {
+            image.getPixel(&rgba, atX: x, y: y)
+            return rgba[3] > 204 && abs(CGFloat(rgba[0]) / 255 - expected.redComponent) < 0.06
+                && abs(CGFloat(rgba[1]) / 255 - expected.greenComponent) < 0.06
+                && abs(CGFloat(rgba[2]) / 255 - expected.blueComponent) < 0.06
+        }
+        var best: [Range<Int>] = []
+        for line in horizontal ? Array(rows) : Array(columns) {
+            var runs: [Range<Int>] = []
+            var start: Int?
+            let span = horizontal ? columns : rows
+            for position in span {
+                let on = horizontal ? lit(position, line) : lit(line, position)
+                if on, start == nil { start = position }
+                if !on, let begin = start { runs.append(begin..<position); start = nil }
+            }
+            if let begin = start { runs.append(begin..<span.upperBound) }
+            if runs.count > best.count { best = runs }
+        }
+        return best
+    }
+
+    private static func requireUniform(_ runs: [Range<Int>], count: Int, _ what: String) {
+        precondition(runs.count == count, "\(what): expected \(count) lanes, found \(runs.count): \(runs)")
+        let sizes = runs.map(\.count)
+        precondition((sizes.max() ?? 0) - (sizes.min() ?? 0) <= 1, "\(what): lane sizes differ \(sizes)")
+        let gaps = zip(runs, runs.dropFirst()).map { $1.lowerBound - $0.upperBound }
+        precondition(gaps.allSatisfy { $0 > 0 } && (gaps.max() ?? 0) - (gaps.min() ?? 0) <= 1,
+                     "\(what): lane gaps differ \(gaps), a center gap must not stand out")
+    }
+
+    private static func verifySplitLanes() throws {
+        let now = Date()
+        // Lane math: Auto follows the reported count, a manual count clamps to 1...12, busy sessions past the last
+        // drawn lane roll into the waiting count, and an offline Spark never claims a queue.
+        let auto = SparkLanes(sparkJSON(running: 2, waiting: 1, total: 6, at: now), setting: 0)
+        precondition((auto.reported, auto.shown, auto.lit, auto.hiddenBusy, auto.extraWaiting) == (6, 6, 2, 0, 1), "\(auto)")
+        let fewer = SparkLanes(sparkJSON(running: 5, waiting: 1, total: 6, at: now), setting: 2)
+        precondition((fewer.shown, fewer.lit, fewer.hiddenBusy, fewer.extraWaiting) == (2, 2, 3, 4), "\(fewer)")
+        let more = SparkLanes(sparkJSON(running: 2, waiting: 0, total: 4, at: now), setting: 9)
+        precondition((more.shown, more.lit, more.hiddenBusy, more.extraWaiting) == (9, 2, 0, 0), "\(more)")
+        precondition(SparkLanes(sparkJSON(running: 0, waiting: 0, total: 30, at: now), setting: 0).shown == 12
+                     && SparkLanes(sparkJSON(running: 0, waiting: 0, total: 4, at: now), setting: 99).shown == 12
+                     && SparkLanes(sparkJSON(running: 0, waiting: 0, total: 4, at: now), setting: 1).shown == 1)
+        let down = SparkLanes(sparkJSON(running: 3, waiting: 2, total: 6, reachable: false, at: now), setting: 2)
+        precondition(down.lit == 0 && down.extraWaiting == 0 && down.hiddenBusy == 0, "\(down)")
+
+        // Every stage draws its lanes with one gap, whatever the lane count (the old drawing left a wider center gap).
+        let icon: NSImage? = nil
+        for dark in [true, false] {
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+            let palette = DocksidePalette(dark: dark)
+            let scale = 4
+            for total in [4, 6, 8] {
+                let busy = sparkJSON(running: total, waiting: 0, total: total, at: now)
+                let cell = NSRect(x: 0, y: 0, width: 90, height: 50)
+                let normal = drawImage(size: cell.size, scale: scale, appearance: appearance) { _ in
+                    SparkDrawing.normal(busy, in: cell, scale: 1, theme: .glass, palette: palette, icon: icon, at: now)
+                }
+                requireUniform(colorRuns(normal, palette.spark, region: NSRect(x: 0, y: 20, width: 90, height: 12),
+                                         horizontal: true), count: total, "Normal stage, \(total) lanes, dark=\(dark)")
+            }
+            let busy = sparkJSON(running: 4, waiting: 0, total: 4, at: now)
+            let compactCell = NSRect(x: 0, y: 0, width: 60, height: 50)
+            let compact = drawImage(size: compactCell.size, scale: scale, appearance: appearance) { _ in
+                SparkDrawing.compact(busy, in: compactCell, scale: 1, palette: palette, icon: icon)
+            }
+            requireUniform(colorRuns(compact, palette.spark, region: NSRect(x: 0, y: 38, width: 60, height: 10),
+                                     horizontal: true), count: 4, "Compact stage, dark=\(dark)")
+            let microSize = NSSize(width: 40, height: 20)
+            let micro = drawImage(size: microSize, scale: scale, appearance: appearance) { _ in
+                SparkDrawing.micro(busy, center: NSPoint(x: 20, y: 10), palette: palette)
+            }
+            requireUniform(colorRuns(micro, palette.spark, region: NSRect(x: 0, y: 4, width: 40, height: 12),
+                                     horizontal: true), count: 4, "Micro stage, dark=\(dark)")
+            let pinchedSize = NSSize(width: 40, height: 50)
+            let pinched = drawImage(size: pinchedSize, scale: scale, appearance: appearance) { _ in
+                SparkDrawing.pinched(busy, center: NSPoint(x: 20, y: 25), height: 50, palette: palette)
+            }
+            requireUniform(colorRuns(pinched, palette.spark, region: NSRect(x: 14, y: 0, width: 12, height: 50),
+                                     horizontal: false), count: 4, "Pinched stage, dark=\(dark)")
+
+            // The "+N" pill: solid Spark green with its own ink, beside the bolt; absent when nothing waits.
+            let ink = SparkDrawing.pillInk(palette)
+            func pillCell(running: Int, waiting: Int, setting: Int = 0) -> NSBitmapImageRep {
+                let status = sparkJSON(running: running, waiting: waiting, total: 6, at: now)
+                let cell = NSRect(x: 0, y: 0, width: 90, height: 50)
+                return drawImage(size: cell.size, scale: scale, appearance: appearance) { _ in
+                    SparkDrawing.normal(status, lanes: setting, in: cell, scale: 1, theme: .glass, palette: palette,
+                                        icon: icon, at: now)
+                }
+            }
+            let pillRegion = NSRect(x: 14, y: 3, width: 36, height: 15)
+            let queued = pillCell(running: 2, waiting: 3)
+            precondition(hasColor(palette.spark, in: queued, region: pillRegion) && hasColor(ink, in: queued, region: pillRegion, tolerance: 0.05),
+                         "Waiting sessions draw a solid green +N pill with its own ink (dark=\(dark))")
+            let quiet = pillCell(running: 2, waiting: 0)
+            precondition(!hasColor(palette.spark, in: quiet, region: pillRegion) && !hasColor(ink, in: quiet, region: pillRegion, tolerance: 0.05),
+                         "No waiting sessions means no pill (dark=\(dark))")
+            let rolled = pillCell(running: 5, waiting: 0, setting: 2)
+            precondition(hasColor(palette.spark, in: rolled, region: pillRegion),
+                         "Busy sessions past the last drawn lane count toward the pill (dark=\(dark))")
+            precondition(firstRedPixel(queued) == nil && firstRedPixel(rolled) == nil, "The pill is never red (dark=\(dark))")
+        }
+
+        // The words match: the overlay subtitle and accessibility value carry busy, queued and the waiting count.
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { panel.stop() }
+        panel.update([])
+        panel.updateSpark(sparkJSON(running: 5, waiting: 1, total: 6, at: now), at: now)
+        panel.setSparkDisplay(lanes: 2, historyMinutes: 30)
+        let words = panel.usageOverlay.card.accessibilityValue() as? String ?? ""
+        precondition(words.contains("+4") || words.contains("4 waiting") || words.contains("4 queued"), words)
+        panel.setSparkDisplay(lanes: 0, historyMinutes: 30)
+        print("PASS Spark lanes keep one gap in every stage, the +N pill shows waiting and rolled-up sessions, and Auto and manual counts add up")
+    }
+
+    private static func mouseEvent(_ type: NSEvent.EventType, in view: NSView, at point: NSPoint) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil), modifierFlags: [],
+                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: view.window?.windowNumber ?? 0,
+                           context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+    }
+
+    private static func pressEscape(in window: NSWindow, until condition: () -> Bool) async {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                     context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+                                     isARepeat: false, keyCode: 53)!
+        NSApp.postEvent(event, atStart: false)
+        await pump(until: condition)
+    }
+
+    private static func settle(_ seconds: TimeInterval) async {
+        let end = Date() + seconds
+        while Date() < end {
+            pumpAppKit()
+            await Task.yield()
+        }
+    }
+
+    private static func verifySplitZoom() async throws {
+        let now = Date()
+        let machine = MachineWindow(
+            used: 76, tokens: 9_000_000,
+            machines: [MachineShare(name: "laptop", tokens: 6_000_000, share: 0.667, percent: 50.7),
+                       MachineShare(name: "mini", tokens: 3_000_000, share: 0.333, percent: 25.3)],
+            history: [PastWindow(startsAt: now - 14 * 86400, resetsAt: now - 7 * 86400, used: 64, tokens: 7_000_000),
+                      PastWindow(startsAt: now - 21 * 86400, resetsAt: now - 14 * 86400, used: 48, tokens: 5_000_000)])
+        let telemetry = AccountTelemetry(
+            verdict: "back_off", reason: "0.3 days ahead", headroomRatio: 0.62, source: "fixture", ageSeconds: 132,
+            machineUsage: MachineUsage(sevenDay: machine, fiveHour: machine),
+            drawGuard: DrawGuard(allowed: true, sweep: true, sweepHours: 24, reserveFor: ["mini", "laptop"],
+                                 hoursLeft: 16.2, fiveHourMax: 50))
+        let readings = usage(at: now, telemetry: telemetry)
+        let history = UsageHistory(file: nil)
+        seedHistory(history, readings.filter { $0.account != "Claude" }, at: now)
+        // The telemetry account has no reading before day three, so its chart opens with a dashed lead-in.
+        if let weekly = readings.first(where: { $0.account == "Claude" && $0.isWeekly }), let reset = weekly.resetsAt {
+            let start = reset.addingTimeInterval(-7 * 86400)
+            for step in 0..<10 {
+                history.record(account: "Claude", fable: false, used: 30 + Double(step) * 5, resetsAt: reset,
+                               duration: 7 * 86400, source: UsageHistory.sourceID(nil),
+                               at: start.addingTimeInterval(3 * 86400 + Double(step) * 7200))
+            }
+        }
+        let panel = BubblePanel(usageHistory: history)
+        defer { panel.stop() }
+        panel.update(readings)
+        for minute in stride(from: 130, through: 0, by: -1) {
+            let at = now - Double(minute) * 60
+            panel.updateSpark(sparkJSON(running: 3, waiting: 2, total: 6, tps: 30 + Double(minute % 17), at: at), at: at)
+        }
+        panel.place(leftOf: dock)
+        panel.setSparkDisplay(lanes: 0, historyMinutes: 30)
+
+        // Spark History: -30 min by default, up to -2 hr, with every sample kept in a 600-sample buffer.
+        precondition(UsageOverlayView.axisLabel(30) == "−30 min" && UsageOverlayView.axisLabel(120) == "−2 hr"
+                     && UsageOverlayView.axisLabel(75) == "−1h 15m" && UsageOverlayView.axisLabel(15) == "−15 min")
+        let thirty = panel.windowedSpeedSamples(at: now).count
+        precondition((29...31).contains(thirty), "30 minutes keeps about 31 minute samples, saw \(thirty)")
+        panel.setSparkDisplay(lanes: 0, historyMinutes: 120)
+        let twoHours = panel.windowedSpeedSamples(at: now).count
+        precondition((119...121).contains(twoHours), "120 minutes keeps about 121 minute samples, saw \(twoHours)")
+        panel.setSparkDisplay(lanes: 0, historyMinutes: 30)
+        let buffer = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { buffer.stop() }
+        var buffered = now
+        for minute in 1...700 {
+            buffered = now + Double(minute) * 60
+            buffer.updateSpark(sparkJSON(running: 3, waiting: 2, total: 6, at: buffered), at: buffered)
+        }
+        precondition(buffer.storedSpeedSamples(at: buffered).count == 600, "The Spark buffer holds exactly 600 samples")
+        precondition(UsageOverlayView.axisLabel(30) == "−30 min")
+
+        // Click-to-zoom, with the pointer held where it is so the check can also prove the overlay stays put.
+        let away = NSPoint(x: 1800, y: 900)
+        var pointer = away
+        panel.pointerLocation = { pointer }
+        panel.openHoverCard()
+        let overlay = panel.usageOverlay
+        let card = overlay.card
+        card.now = now
+        precondition(overlay.isVisible && card.zoom == nil && !overlay.isWatchingEscape)
+        let key = card.groups.first { $0.telemetry != nil }!.key
+        let overviewWidth = card.frame.width
+        let overviewFrame = overlay.frame
+        func center(_ rect: NSRect) -> NSPoint { NSPoint(x: rect.midX, y: rect.midY) }
+        func click(_ point: NSPoint) { card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: point)) }
+        func move(_ point: NSPoint) { card.mouseMoved(with: mouseEvent(.mouseMoved, in: card, at: point)) }
+
+        let tile = card.zoomTargets().first { !$0.isBadge && $0.zoom == .account(key) }!
+        // Clicking happens with the pointer over the card, so the pointer is held on the tile.
+        pointer = NSPoint(x: overlay.frame.midX, y: overlay.frame.minY + 20)
+        move(center(tile.rect))
+        precondition(card.hoverTarget == .tile(.account(key)), "Hovering a tile highlights it")
+        click(center(tile.rect))
+        precondition(card.zoom == .account(key) && card.frame.width == 644 && overlay.isWatchingEscape,
+                     "Clicking a tile zooms to 644 points and watches Esc")
+        var images: [String: NSBitmapImageRep] = [:]
+        for dark in [true, false] {
+            let mode = dark ? "dark" : "light"
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let image = render(card)
+            images["account-" + mode] = image
+            try save(image, name: "zoom-account-" + mode)
+            precondition(firstRedPixel(image, minimumChroma: 60) == nil, "Account zoom has no red (\(mode)) \(String(describing: firstRedPixel(image, minimumChroma: 60)))")
+            precondition(hasColor(DocksidePalette(dark: dark).amber, in: image), "The back-off verdict chip is amber (\(mode))")
+        }
+        // Hover scrub: measured history shows a reading, the dashed lead-in says there is none yet.
+        let chart = card.zoomChart(.account(key))
+        let plotWidth = chart.width - 34 - 10
+        let early = NSPoint(x: chart.minX + 34 + plotWidth * 0.05, y: chart.midY)
+        let later = NSPoint(x: chart.minX + 34 + plotWidth * 0.6, y: chart.midY)
+        move(early)
+        precondition(card.scrub != nil && card.scrubLines(at: early).contains { $0.contains("no reading yet") },
+                     "The lead-in scrub says there is no reading yet: \(card.scrubLines(at: early))")
+        move(later)
+        let measured = card.scrubLines(at: later)
+        precondition(measured.contains { $0.contains("%") && !$0.contains("no reading") } && measured.contains { $0.contains("Even pace") },
+                     "A measured scrub shows usage and the even pace: \(measured)")
+        for dark in [true, false] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            precondition(firstRedPixel(render(card), minimumChroma: 60) == nil, "The scrub tooltip has no red")
+        }
+        // The Esc key leaves the zoom; so does the "← All" pill.
+        await pressEscape(in: overlay) { card.zoom == nil }
+        precondition(card.zoom == nil && card.frame.width == overviewWidth && !overlay.isWatchingEscape && overlay.isVisible,
+                     "Esc returns to the overview and stops watching: zoom=\(String(describing: card.zoom)) width=\(card.frame.width)/\(overviewWidth) watching=\(overlay.isWatchingEscape) visible=\(overlay.isVisible)")
+        click(center(tile.rect))
+        precondition(card.zoom == .account(key))
+        move(center(card.backRect))
+        precondition(card.hoverTarget == .back)
+        click(center(card.backRect))
+        precondition(card.zoom == nil && !overlay.isWatchingEscape, "The back pill returns to the overview")
+        // A timeline badge opens the same account.
+        guard let badge = card.zoomTargets().first(where: { $0.isBadge }) else { preconditionFailure("No timeline badges") }
+        move(center(badge.rect))
+        precondition(card.hoverTarget == .badge(badge.zoom))
+        click(center(badge.rect))
+        precondition(card.zoom == badge.zoom && card.frame.width == 644)
+        await pressEscape(in: overlay) { card.zoom == nil }
+        precondition(card.zoom == nil)
+
+        // Spark zoom: lanes, queue, a settings pill, and the chosen history length on the axis.
+        let sparkTile = card.zoomTargets().first { $0.zoom == .spark }!
+        click(center(sparkTile.rect))
+        precondition(card.zoom == .spark && card.frame.width == 644)
+        var openedSettings = false
+        panel.onOpenSparkSettings = { openedSettings = true }
+        for dark in [true, false] {
+            let mode = dark ? "dark" : "light"
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let image = render(card)
+            try save(image, name: "zoom-spark-" + mode)
+            precondition(firstRedPixel(image, minimumChroma: 60) == nil, "Spark zoom has no red (\(mode))")
+            precondition(hasColor(DocksidePalette(dark: dark).spark, in: image), "Spark zoom uses Spark green (\(mode))")
+        }
+        let sparkChart = card.zoomChart(.spark)
+        let sparkPoint = NSPoint(x: sparkChart.minX + 34, y: sparkChart.midY)
+        precondition(card.scrubLines(at: sparkPoint).first == "−30 min", "\(card.scrubLines(at: sparkPoint))")
+        panel.setSparkDisplay(lanes: 0, historyMinutes: 120)
+        precondition(card.sparkMinutes == 120 && card.scrubLines(at: sparkPoint).first == "−120 min",
+                     "The Spark zoom follows Spark History: \(card.scrubLines(at: sparkPoint))")
+        panel.setSparkDisplay(lanes: 0, historyMinutes: 30)
+        guard let config = card.configRect else { preconditionFailure("The Spark zoom must offer a lanes settings pill") }
+        move(center(config))
+        precondition(card.hoverTarget == .config)
+        click(center(config))
+        precondition(openedSettings, "The lanes pill opens Settings")
+        await pressEscape(in: overlay) { card.zoom == nil }
+        precondition(card.zoom == nil)
+
+        // The overlay never closes under a pointer that has not moved, but does close for one that really left.
+        // The zoom is shorter than the overview, so a pointer in the overview's top strip ends up outside the zoomed card.
+        pointer = NSPoint(x: overviewFrame.midX, y: overviewFrame.maxY - 6)
+        click(center(tile.rect))
+        precondition(card.zoom == .account(key))
+        precondition(!overlay.frame.contains(pointer), "The zoomed card must leave the pointer outside: \(overlay.frame) vs \(pointer)")
+        panel.pointerLeftHoverCard()
+        await settle(0.9)
+        precondition(overlay.isVisible && card.zoom == .account(key),
+                     "A pointer that did not move since the zoom must not close the overlay")
+        panel.pointerLocation = { NSPoint(x: overlay.frame.midX, y: overlay.frame.midY) }
+        panel.pointerLeftHoverCard()
+        await settle(0.6)
+        precondition(overlay.isVisible, "A pointer over the overlay keeps it open")
+        panel.pointerLocation = { NSPoint(x: 1700, y: 800) }
+        panel.pointerLeftHoverCard()
+        await pump(until: { !overlay.isVisible })
+        precondition(card.zoom == nil && !overlay.isWatchingEscape, "Leaving resets the zoom and removes the Esc monitor")
+
+        // Esc while a close is already pending must not cancel it: the overlay still goes away.
+        panel.pointerLocation = { pointer }
+        pointer = away
+        panel.openHoverCard()
+        pointer = NSPoint(x: overlay.frame.midX, y: overlay.frame.minY + 20)
+        click(center(tile.rect))
+        precondition(card.zoom == .account(key) && overlay.isWatchingEscape)
+        pointer = away
+        panel.pointerLeftHoverCard()
+        await pressEscape(in: overlay) { card.zoom == nil }
+        await pump(until: { !overlay.isVisible })
+        precondition(!overlay.isVisible && card.zoom == nil && !overlay.isWatchingEscape,
+                     "Esc during a pending close must not strand the overlay open")
+        // Esc with the pointer already outside (no leave event came) schedules its own close.
+        pointer = away
+        panel.openHoverCard()
+        pointer = NSPoint(x: overlay.frame.midX, y: overlay.frame.minY + 20)
+        click(center(tile.rect))
+        precondition(card.zoom == .account(key) && overlay.isWatchingEscape)
+        pointer = away
+        await pressEscape(in: overlay) { card.zoom == nil }
+        await pump(until: { !overlay.isVisible })
+        precondition(!overlay.isVisible && card.zoom == nil,
+                     "Esc with the pointer already outside must not strand the overlay open")
+        // Hiding resets the zoom too, and Esc then does nothing.
+        panel.pointerLocation = { away }
+        panel.openHoverCard()
+        click(center(tile.rect))
+        precondition(card.zoom != nil && overlay.isWatchingEscape)
+        overlay.hide()
+        precondition(card.zoom == nil && !overlay.isWatchingEscape, "Hiding the overlay resets the zoom")
+        panel.openHoverCard()
+        precondition(card.zoom == nil && card.frame.width == overviewWidth, "The next hover opens on the overview")
+        overlay.hide()
+        print("PASS click-to-zoom opens account, badge and Spark views, scrubs the chart, and Esc, back, leaving and hiding all return to the overview")
+    }
+
+    // MARK: v0.7.3 adversarial repairs
+
+    private static func hostileSpark(at date: Date) -> SparkStatus {
+        let time = UsageDate.format(date)
+        return status("""
+            {"reachable":true,"models":["sample-model-flash-1017"],"tps":1e20,"tps_at":"\(time)","checked_at":"\(time)",
+             "running":9223372036854775807,"waiting":9223372036854775807,"lanes_total":1e20,"lanes_ours":-3}
+            """)
+    }
+
+    private static func bubbleWords(_ panel: BubblePanel) -> String {
+        let bubble = descendants(panel.contentView!).compactMap { $0 as? BubbleView }.first
+        return bubble?.accessibilityValue() as? String ?? ""
+    }
+
+    private static func verifyV073Repairs() async throws {
+        let now = Date()
+        let away = NSPoint(x: 1800, y: 900)
+
+        // Findings 1 and 3: out-of-range telemetry is dropped at decode, never reaches the cache, and can never trap a draw.
+        let hostile = """
+            {"used":42,"tokens":-5,"machines":{"a":{"tokens":1,"share":1e308,"percent":1e308},
+              "b":{"tokens":9223372036854775807,"share":0.4,"percent":40},"c":{"tokens":2,"share":2,"percent":200},
+              "d":{"tokens":3,"share":-1}},
+             "history":[{"used":1e20,"tokens":1},{"used":100.1,"tokens":2},{"used":-4,"tokens":3},{"used":105.5,"tokens":4},
+                        {"used":50,"tokens":5}]}
+            """
+        let decoded = try JSONDecoder().decode(MachineWindow.self, from: Data(hostile.utf8))
+        precondition(decoded.history.map(\.used) == [100, 50], "Past windows keep 0...105 clamped to 100: \(decoded.history.map(\.used))")
+        precondition(decoded.machines.map(\.name) == ["b"] && decoded.tokens == 0,
+                     "Out-of-range shares and negative tokens are dropped: \(decoded.machines.map(\.name)) \(decoded.tokens)")
+        let guardJSON = #"{"allowed":true,"reserve":-1,"hours_left":1e308,"sweep_hours":2,"five_hour_max":1e20}"#
+        let guardInfo = try JSONDecoder().decode(DrawGuard.self, from: Data(guardJSON.utf8))
+        precondition(guardInfo.reserve == nil && guardInfo.hoursLeft == nil && guardInfo.fiveHourMax == nil && guardInfo.sweepHours == 2)
+        _ = try JSONEncoder().encode(decoded)
+
+        let extreme = AccountTelemetry(
+            verdict: "back_off", reason: "extreme", headroomRatio: 1e300, source: "fixture", ageSeconds: Int.max,
+            observedAt: now,
+            machineUsage: MachineUsage(
+                sevenDay: MachineWindow(used: 1e20, tokens: Int.max,
+                                        machines: [MachineShare(name: "x", tokens: Int.max, share: 1e308, percent: 1e308),
+                                                   MachineShare(name: "y", tokens: 42, share: 0.5, percent: nil)],
+                                        history: [PastWindow(startsAt: now, resetsAt: now, used: 1e20, tokens: Int.max),
+                                                  PastWindow(startsAt: nil, resetsAt: nil, used: -1e20, tokens: -1)]),
+                fiveHour: nil),
+            drawGuard: DrawGuard(allowed: true, sweep: true, sweepHours: 1e308, reserve: 1e308, hoursLeft: 1e308,
+                                 fiveHourMax: 1e308))
+        let wild = hostileSpark(at: now)
+        precondition(wild.tps == nil && wild.running == 100_000 && wild.waiting == 100_000 && wild.lanesTotal == 100_000
+                     && wild.lanesOurs == 0, "Spark counts clamp and an absurd speed is dropped")
+        let wildLanes = SparkLanes(wild, setting: 0, running: Int.max)
+        precondition(wildLanes.extraWaiting == 100_000 + 99_988 && wildLanes.lit == 12, "Lane math never overflows: \(wildLanes)")
+        precondition(status(#"{"reachable":true,"tps":-1,"running":-9,"waiting":2.6e0}"#).tps == nil)
+        let fast = sparkJSON(running: 2, waiting: 3, total: 6, tps: 1_000_000, at: now)
+        precondition(fast.tps == 1_000_000)
+
+        let icon: NSImage? = nil
+        for dark in [true, false] {
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+            let palette = DocksidePalette(dark: dark)
+            let cell = NSRect(x: 0, y: 0, width: 90, height: 50)
+            _ = drawImage(size: cell.size, scale: 2, appearance: appearance) { _ in
+                SparkDrawing.normal(wild, in: cell, scale: 1, theme: .glass, palette: palette, icon: icon, at: now)
+                SparkDrawing.compact(wild, in: cell, scale: 1, palette: palette, icon: icon)
+                SparkDrawing.pinched(wild, center: NSPoint(x: 20, y: 25), height: 50, palette: palette)
+                SparkDrawing.micro(wild, center: NSPoint(x: 20, y: 10), palette: palette)
+            }
+        }
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { panel.stop() }
+        panel.pointerLocation = { away }
+        panel.update(usage(at: now, telemetry: extreme))
+        panel.place(leftOf: dock)
+        panel.updateSpark(wild, at: now)
+        panel.updateSpark(fast, at: now)
+        panel.openHoverCard()
+        let overlay = panel.usageOverlay
+        let card = overlay.card
+        card.now = now + 10
+        let key = card.groups.first { $0.telemetry != nil }!.key
+        let extremeGroup = card.groups.first { $0.key == key }!
+        precondition(!card.accountFooterText(extremeGroup, now: now + 10).isEmpty)
+        card.zoomTo(.account(key))
+        for dark in [true, false] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let image = render(card)
+            try save(image, name: "zoom-account-extreme-" + (dark ? "dark" : "light"))
+        }
+        card.now = now
+        card.zoomTo(.spark)
+        for dark in [true, false] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            _ = render(card)
+        }
+        card.exitZoom()
+        print("PASS extreme past windows, shares, counts and speeds decode safely, never trap a draw and encode for the cache")
+
+        // Finding 10 and 4: the cached age keeps counting, and a source with an age keeps both for the footer.
+        let aging = AccountTelemetry(source: "fixture", ageSeconds: 100, observedAt: now)
+        precondition(aging.hasDetail && aging.age(at: now) == 100 && aging.age(at: now + 90) == 190 && aging.age(at: now - 50) == 100,
+                     "The age advances with time since receipt and never goes backward")
+        let agedReadings = usage(at: now, telemetry: aging)
+        panel.update(agedReadings)
+        let agedGroup = card.groups.first { $0.telemetry != nil }!
+        let first = card.accountFooterText(agedGroup, now: now)
+        let later = card.accountFooterText(agedGroup, now: now + 300)
+        precondition(first.contains("fixture") && first != later && later.contains("fixture"),
+                     "The zoomed footer ages with the clock and keeps its source: \(first) -> \(later)")
+        print("PASS the cached age advances and the zoomed footer keeps its source and a live age")
+
+        // Finding 5: the queue never lies about how many sessions the boxes and the "+N more" label cover.
+        for queued in 1...80 {
+            for startX in stride(from: 60.0, through: 200.0, by: 7.0) {
+                let right = UsageOverlayView.padding + UsageOverlayView.zoomLeft
+                let layout = UsageOverlayView.queueLayout(queued: queued, startX: CGFloat(startX), rightEdge: right)
+                precondition(layout.shown + layout.remaining == queued && layout.shown <= UsageOverlayView.queueBoxLimit,
+                             "Queue \(queued) at \(startX): \(layout)")
+                let end = CGFloat(startX) + CGFloat(layout.shown) * (UsageOverlayView.queueBoxWidth + UsageOverlayView.queueBoxGap)
+                    - UsageOverlayView.queueBoxGap
+                if layout.shown > 0 { precondition(end <= right, "Boxes stay inside the column: \(layout) \(startX)") }
+            }
+        }
+        panel.updateSpark(sparkJSON(running: 2, waiting: 12, total: 6, at: now), at: now)
+        card.zoomTo(.spark)
+        card.now = now
+        for dark in [true, false] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let image = render(card)
+            try save(image, name: "zoom-spark-queue-12-" + (dark ? "dark" : "light"))
+            guard let drawn = card.drawnQueue else { preconditionFailure("The 12-deep queue must draw") }
+            precondition(drawn.shown + drawn.remaining == 12 && drawn.remaining > 0 && drawn.shown > 0,
+                         "12 queued sessions: \(drawn.shown) boxes + \(drawn.remaining) more must equal 12")
+        }
+        print("PASS the Spark queue draws N boxes and +M more with N + M equal to the sessions waiting")
+
+        // Finding 6: a stale Spark counts as offline and clears busy lanes and the queue on the bubble, overview and zoom.
+        let fresh = sparkJSON(running: 3, waiting: 5, total: 6, at: now)
+        let stale = sparkJSON(running: 3, waiting: 5, total: 6, at: now - 400)
+        precondition(!stale.normalized(at: now).reachable, "A stale Spark normalizes to offline")
+        let freshLanes = SparkLanes(fresh.normalized(at: now), setting: 0)
+        let staleLanes = SparkLanes(stale.normalized(at: now), setting: 0)
+        precondition(freshLanes.lit == 3 && freshLanes.extraWaiting == 5 && staleLanes.lit == 0 && staleLanes.extraWaiting == 0)
+        let activeNoSpeed = status("""
+            {"reachable":true,"models":["sample-model-flash-1017"],"tps":null,"checked_at":"\(UsageDate.format(now))",
+             "running":2,"waiting":0,"lanes_total":6,"lanes_ours":3}
+            """)
+        precondition(!card.isLive(activeNoSpeed, at: now), "An active Spark without a current speed is not live")
+        panel.updateSpark(fresh, at: now)
+        precondition(bubbleWords(panel).contains("5 waiting"), "A fresh Spark shows its queue on the bubble: \(bubbleWords(panel))")
+        precondition((card.accessibilityValue() as? String ?? "").contains("5 waiting"))
+        panel.updateSpark(stale, at: now)
+        precondition(!bubbleWords(panel).contains("waiting"), "A stale Spark hides the +N queue on the bubble: \(bubbleWords(panel))")
+        let overviewWords = card.accessibilityValue() as? String ?? ""
+        precondition(!overviewWords.contains("5 waiting") && !overviewWords.contains("3 busy"),
+                     "A stale Spark clears the overview card: \(overviewWords)")
+        card.zoomTo(.spark)
+        card.now = now
+        let chart = card.zoomChart(.spark)
+        let laneRegion = NSRect(x: UsageOverlayView.padding, y: chart.maxY + 38, width: UsageOverlayView.zoomLeft, height: 140)
+        for dark in [true, false] {
+            let palette = DocksidePalette(dark: dark)
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            precondition(card.sparkStateText(stale, at: now) == "offline" && card.sparkStateText(fresh, at: now).contains("busy"))
+            let staleImage = render(card)
+            try save(staleImage, name: "zoom-spark-stale-" + (dark ? "dark" : "light"))
+            precondition(!hasColor(palette.spark, in: staleImage, region: laneRegion),
+                         "A stale Spark zoom draws no busy lanes and no queue (dark=\(dark))")
+            precondition(card.drawnQueue == nil, "A stale Spark zoom draws no queue boxes")
+        }
+        panel.updateSpark(fresh, at: now)
+        card.appearance = NSAppearance(named: .darkAqua)
+        precondition(hasColor(DocksidePalette(dark: true).spark, in: render(card), region: laneRegion),
+                     "A fresh Spark zoom draws busy lanes")
+        card.exitZoom()
+        // A reading whose 60-second live speed is about to expire drops Live without a poll, and still arms offline expiry.
+        let speedNow = Date()
+        let expiringSpeed = status("""
+            {"reachable":true,"models":["sample-model-flash-1017"],"tps":38.4,
+             "tps_at":"\(UsageDate.format(speedNow - 59))","checked_at":"\(UsageDate.format(speedNow))",
+             "running":2,"waiting":0,"lanes_total":6,"lanes_ours":3}
+            """)
+        precondition(card.isLive(expiringSpeed, at: speedNow), "A 59-second speed reading starts live")
+        panel.updateSpark(expiringSpeed, at: speedNow)
+        card.now = nil
+        await settle(1.8)
+        precondition(!card.isLive(expiringSpeed, at: Date()), "Past 60 s the speed reading is no longer live")
+        // Scrubbing an empty point on an active Spark says "No speed reading", not "No running sessions".
+        panel.updateSpark(activeNoSpeed, at: now)
+        card.zoomTo(.spark)
+        card.now = now
+        let emptyScrub = card.scrubLines(at: NSPoint(x: chart.minX + 34, y: chart.midY))
+        precondition(emptyScrub.contains("No speed reading") && !emptyScrub.contains("No running sessions"),
+                     "Scrubbing an empty active point says No speed reading: \(emptyScrub)")
+        card.exitZoom()
+        // A reading that is about to go stale clears by itself, with no new poll.
+        let aboutToExpire = sparkJSON(running: 3, waiting: 4, total: 6, at: Date() - 178)
+        panel.updateSpark(aboutToExpire, at: Date())
+        precondition(bubbleWords(panel).contains("4 waiting"), "A reading inside its freshness window still shows: \(bubbleWords(panel))")
+        await settle(3.2)
+        precondition(!bubbleWords(panel).contains("waiting"), "The stale timer clears the queue without a poll: \(bubbleWords(panel))")
+        print("PASS a stale Spark clears busy lanes and the queue on the bubble, overview and zoom, and clears itself on a timer")
+
+        // Finding 9: the compact Spark cell carries a +N badge clear of the bolt and the speed.
+        for dark in [true, false] {
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+            let palette = DocksidePalette(dark: dark)
+            let cell = NSRect(x: 0, y: 0, width: 46, height: 50)
+            func compact(_ status: SparkStatus, lanes: Int = 0) -> NSBitmapImageRep {
+                drawImage(size: cell.size, scale: 4, appearance: appearance) { _ in
+                    SparkDrawing.compact(status, lanes: lanes, in: cell, scale: 1, palette: palette, icon: icon)
+                }
+            }
+            let badgeRegion = NSRect(x: 16, y: 0, width: 30, height: 18)
+            let withQueue = compact(sparkJSON(running: 2, waiting: 3, total: 6, at: now))
+            precondition(hasColor(palette.spark, in: withQueue, region: badgeRegion)
+                         && hasColor(SparkDrawing.pillInk(palette), in: withQueue, region: badgeRegion, tolerance: 0.05),
+                         "Compact Spark draws a +N badge when sessions wait (dark=\(dark))")
+            precondition(!hasColor(palette.spark, in: compact(sparkJSON(running: 2, waiting: 0, total: 6, at: now)), region: badgeRegion),
+                         "Compact Spark draws no badge with an empty queue (dark=\(dark))")
+            precondition(hasColor(palette.spark, in: compact(sparkJSON(running: 5, waiting: 0, total: 6, at: now), lanes: 2), region: badgeRegion),
+                         "Compact Spark badge counts busy sessions past the last lane (dark=\(dark))")
+            precondition(SparkDrawing.fitWaitingPill(100_000, maxWidth: cell.width - 18, height: 11, fontSize: 8)?.label == "99+",
+                         "Compact Spark pill falls back to exact 99+ text for oversized queues")
+            precondition(hasColor(palette.spark, in: compact(sparkJSON(running: 2, waiting: 100_000, total: 6, at: now)), region: badgeRegion),
+                         "Compact Spark badge falls back to 99+ for oversized queues instead of disappearing (dark=\(dark))")
+            precondition(!hasColor(palette.spark, in: compact(stale.normalized(at: now)), region: badgeRegion),
+                         "Compact Spark badge hides for a stale reading (dark=\(dark))")
+        }
+        print("PASS the compact Spark cell shows a +N badge for waiting and rolled-up sessions")
+    }
+
+    private static func verifyStatsRepairs(_ stats: SystemStatsView, overlay: StatsHoverPanel) async throws {
+        let card = overlay.card
+        let base = Date().addingTimeInterval(600)
+        func reading(_ step: Int, cpu: Double? = 55, gpu: Double? = 40, memory: Double? = 60, temperature: Double? = 58)
+            -> SystemStatsReading {
+            SystemStatsReading(cpuPercent: cpu, gpuPercent: gpu, memoryPercent: memory, temperatureCelsius: temperature,
+                               topGPUApp: ("Sample App", 23), swapUsedBytes: 2_147_483_648, sampledAt: base + Double(step) * 2)
+        }
+        func center(_ rect: NSRect) -> NSPoint { NSPoint(x: rect.midX, y: rect.midY) }
+        func click(_ point: NSPoint) { card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: point)) }
+        stats.pointerLocation = { NSEvent.mouseLocation }
+        for step in 0..<20 { stats.update(reading(step)) }
+        stats.beginHover()
+        await pump(until: { overlay.isVisible })
+        let metrics = card.tiles.map(\.metric)
+        func tileRect(_ metric: SystemStatsView.Metric) -> NSRect { card.tileRect(at: metrics.firstIndex(of: metric)!) }
+
+        // Finding 12: a stats refresh never tears the Esc monitors down and rebuilds them.
+        click(center(tileRect(.cpu)))
+        precondition(card.zoom == .cpu && overlay.isWatchingEscape)
+        let installs = overlay.escapeInstallCount
+        for step in 20..<26 { stats.update(reading(step)) }
+        precondition(overlay.isWatchingEscape && overlay.escapeInstallCount == installs,
+                     "Refreshing stats must not reinstall the Esc monitors: \(installs) -> \(overlay.escapeInstallCount)")
+        card.exitZoom()
+        precondition(!overlay.isWatchingEscape)
+
+        // Finding 11: the footer names the real 2-second poll, and the axis names its end points.
+        precondition(StatsOverlayView.samplingNote == "One reading every 2 s")
+        for (unit, low, high) in [(TemperatureUnit.celsius, "25°C", "120°C"), (.fahrenheit, "77°F", "248°F")] {
+            stats.setTemperatureUnit(unit)
+            stats.update(reading(26))
+            let tile = card.tiles.first { $0.metric == .temperature }!
+            precondition(tile.axis(tile.range.lowerBound) == low && tile.axis(tile.range.upperBound) == high,
+                         "The temperature axis reads \(low) to \(high), saw \(tile.axis(tile.range.lowerBound)) to \(tile.axis(tile.range.upperBound))")
+        }
+        // GPU and Temperature zoom render cleanly in both appearances.
+        for metric in [SystemStatsView.Metric.gpu, .temperature] {
+            click(center(tileRect(metric)))
+            precondition(card.zoom == metric)
+            for dark in [true, false] {
+                card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let image = render(card)
+                try save(image, name: "zoom-\(metric == .gpu ? "gpu" : "temperature")-" + (dark ? "dark" : "light"))
+                if metric == .temperature {
+                    // The thermal band legitimately runs to red; the curve must still draw in its own band color.
+                    precondition(hasColor(DocksidePalette(dark: dark).thermal(58), in: image),
+                                 "Temperature zoom draws the thermal curve (dark=\(dark))")
+                } else {
+                    precondition(firstRedPixel(image, minimumChroma: 60) == nil, "\(metric) zoom has no red (dark=\(dark))")
+                }
+            }
+            card.exitZoom()
+        }
+        print("PASS the stats zoom names its 2-second poll, labels 25°C to 120°C and 77°F to 248°F, and GPU and Temperature zoom render cleanly")
+
+        // Finding 7: a reading that is missing now shows a dash, never 0%, 25°C or an all-free memory bar.
+        stats.setTemperatureUnit(.celsius)
+        stats.update(SystemStatsReading(topGPUApp: nil, swapUsedBytes: nil, sampledAt: base + 60))
+        for metric in metrics {
+            let tile = card.tiles.first { $0.metric == metric }!
+            let cells = card.summaryCells(tile)
+            precondition(tile.liveValue == nil && cells[0].0 == "Live" && cells[0].1 == "—",
+                         "\(metric) must show a dash for Live, saw \(cells)")
+            precondition(cells[1].1 != "—" && cells[3].1 != "—", "Peak and Min still come from valid samples: \(cells)")
+        }
+        precondition(card.detail.memory == nil, "A failed memory sample must leave the RAM split unavailable")
+        for metric in metrics {
+            click(center(tileRect(metric)))
+            for dark in [true, false] {
+                card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                let image = render(card)
+                precondition(metric == .temperature || firstRedPixel(image, minimumChroma: 60) == nil,
+                             "\(metric) zoom with a missing reading has no red (dark=\(dark))")
+            }
+            card.exitZoom()
+        }
+        stats.update(reading(40))
+        let live = card.tiles.first { $0.metric == .cpu }!
+        precondition(card.summaryCells(live)[0].1 == "55%", "A present reading shows its value: \(card.summaryCells(live))")
+        precondition(card.detail.memory.map { $0.free == $0.physical } != true && card.detail.memory != nil)
+        print("PASS unavailable CPU, GPU, RAM and Temperature readings show a dash instead of 0%, 25°C or all-free memory")
+
+        // Finding 12: quitting orders out the right strip and its overlay, Esc monitor and timers.
+        click(center(tileRect(.cpu)))
+        precondition(card.zoom == .cpu && overlay.isWatchingEscape && overlay.isVisible)
+        stats.visibilityChanged(reset: true)
+        precondition(!overlay.isVisible && !overlay.isWatchingEscape && card.zoom == nil,
+                     "Ordering the strip out must close the stats overlay and its Esc monitor")
+        let strip = DockStripPanel()
+        strip.stop()
+        precondition(!strip.isVisible)
+        print("PASS quitting orders out the stats strip, its overlay and its Esc monitor")
     }
 
     // MARK: Round 2 regressions
@@ -1346,6 +2052,7 @@ private enum OverlaySettingsCheck {
         let controller = SettingsWindowController(settings: settings, onChange: {
             changes += 1
             usagePanel.setAlignment(settings.alignment)
+            usagePanel.setSparkDisplay(lanes: settings.sparkLanes, historyMinutes: settings.sparkHistoryMinutes)
             usagePanel.place(leftOf: settings.enabled(.aiUsage) ? dock : nil)
             stats.setSettings(settings)
             stats.setTemperatureUnit(settings.unit)
@@ -1394,7 +2101,7 @@ private enum OverlaySettingsCheck {
         login.state = .on
         precondition(login.sendAction(login.action, to: login.target) && simulatedLogin)
         change(.aiUsage, to: true)
-        let align = descendants(content).compactMap { $0 as? NSPopUpButton }.first!
+        let align = descendants(content).compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.contains("Centered") }!
         let leftBeside = usagePanel.frame
         let rightBeside = strip.frame
         align.selectItem(withTitle: "Centered")
@@ -1411,6 +2118,86 @@ private enum OverlaySettingsCheck {
         align.selectItem(withTitle: "Beside Dock")
         precondition(align.sendAction(align.action, to: align.target))
         precondition(usagePanel.frame == leftBeside && strip.frame == rightBeside && strip.hostedKeys == [button.key])
+
+        // Spark Lanes and Spark History sit under Show Spark: Auto and 30 min by default, dim while Spark is off.
+        func labeled<Control: NSView>(_ label: String, as _: Control.Type) -> Control {
+            descendants(content).compactMap { $0 as? Control }.first { $0.accessibilityLabel() == label }!
+        }
+        let lanesPicker = labeled("Spark Lanes", as: NSPopUpButton.self)
+        let lanesStepper = labeled("Spark Lanes stepper", as: NSStepper.self)
+        let historySlider = labeled("Spark History", as: NSSlider.self)
+        let sparkSwitch = descendants(content).compactMap { $0 as? NSSwitch }
+            .first { $0.identifier?.rawValue == DocksideSettings.Toggle.spark.rawValue }!
+        func top(_ view: NSView) -> CGFloat { view.convert(view.bounds, to: nil).maxY }
+        precondition(top(sparkSwitch) > top(lanesPicker) && top(lanesPicker) > top(historySlider),
+                     "Spark Lanes and Spark History sit directly under Show Spark, in that order")
+        precondition(settings.sparkLanes == 0 && settings.sparkHistoryMinutes == 30 && historySlider.integerValue == 30
+                     && lanesPicker.titleOfSelectedItem == "Auto" && defaults.object(forKey: DocksideSettings.sparkLanesKey) == nil,
+                     "Spark defaults are Auto lanes and 30 minutes")
+        precondition(!lanesPicker.isEnabled && !lanesStepper.isEnabled && !historySlider.isEnabled,
+                     "The Spark rows are disabled while Show Spark is off")
+        change(.spark, to: true)
+        precondition(lanesPicker.isEnabled && lanesStepper.isEnabled && historySlider.isEnabled)
+        let card = usagePanel.usageOverlay.card
+        precondition(card.sparkLanes == 0 && card.sparkMinutes == 30)
+        lanesPicker.selectItem(withTitle: "4 lanes")
+        precondition(lanesPicker.sendAction(lanesPicker.action, to: lanesPicker.target) && settings.sparkLanes == 4
+                     && defaults.integer(forKey: DocksideSettings.sparkLanesKey) == 4 && lanesStepper.integerValue == 4
+                     && card.sparkLanes == 4, "Picking a lane count saves it and updates the bubble and overlay live")
+        lanesStepper.integerValue = 7
+        precondition(lanesStepper.sendAction(lanesStepper.action, to: lanesStepper.target) && settings.sparkLanes == 7
+                     && lanesPicker.titleOfSelectedItem == "7 lanes" && card.sparkLanes == 7, "The stepper sets any count")
+        lanesStepper.integerValue = 12
+        precondition(lanesStepper.sendAction(lanesStepper.action, to: lanesStepper.target) && settings.sparkLanes == 12)
+        lanesStepper.integerValue = 40
+        precondition(lanesStepper.sendAction(lanesStepper.action, to: lanesStepper.target) && settings.sparkLanes == 12,
+                     "Lane counts stop at 12")
+        let reportedCaption = SettingsWindowController.lanesCaption(setting: 2, reported: 6)
+        precondition(reportedCaption.contains("2 of 6") && reportedCaption.contains("+N")
+                     && SettingsWindowController.lanesCaption(setting: 9, reported: 6).contains("idle")
+                     && SettingsWindowController.lanesCaption(setting: 0, reported: 6).contains("6 now"))
+        lanesPicker.selectItem(withTitle: "Auto")
+        precondition(lanesPicker.sendAction(lanesPicker.action, to: lanesPicker.target) && settings.sparkLanes == 0
+                     && card.sparkLanes == 0, "Auto returns to the lanes the Spark reports")
+        historySlider.integerValue = 120
+        precondition(historySlider.sendAction(historySlider.action, to: historySlider.target)
+                     && settings.sparkHistoryMinutes == 120 && card.sparkMinutes == 120
+                     && defaults.integer(forKey: DocksideSettings.sparkHistoryKey) == 120
+                     && descendants(content).compactMap { $0 as? NSTextField }.contains { $0.stringValue == "2 hr" },
+                     "The history slider reaches 2 hr and shows it")
+        historySlider.integerValue = 5
+        precondition(historySlider.sendAction(historySlider.action, to: historySlider.target)
+                     && settings.sparkHistoryMinutes == 15, "Spark History never goes below 15 minutes")
+        historySlider.integerValue = 50
+        precondition(historySlider.sendAction(historySlider.action, to: historySlider.target)
+                     && settings.sparkHistoryMinutes == 45 && card.sparkMinutes == 45,
+                     "Spark History snaps to 15-minute steps")
+        // The saved values survive closing and reopening Settings, and outside changes show on reopening.
+        window.performClose(nil)
+        controller.open()
+        precondition(labeled("Spark History", as: NSSlider.self).integerValue == 45
+                     && labeled("Spark Lanes", as: NSPopUpButton.self).titleOfSelectedItem == "Auto")
+        defaults.set(5, forKey: DocksideSettings.sparkLanesKey)
+        defaults.set(60, forKey: DocksideSettings.sparkHistoryKey)
+        window.performClose(nil)
+        controller.open()
+        precondition(labeled("Spark Lanes", as: NSPopUpButton.self).titleOfSelectedItem == "5 lanes"
+                     && labeled("Spark History", as: NSSlider.self).integerValue == 60
+                     && labeled("Spark Lanes stepper", as: NSStepper.self).integerValue == 5,
+                     "Reopening Settings shows the saved Spark values")
+        settings.setSparkLanes(0)
+        settings.setSparkHistoryMinutes(30)
+        usagePanel.setSparkDisplay(lanes: 0, historyMinutes: 30)
+        controller.syncSparkRows()
+        change(.spark, to: false)
+        let reportedController = SettingsWindowController(settings: settings, onChange: {}, loginEnabled: { false },
+                                                          onLogin: { _ in true }, reportedLanes: { 6 })
+        reportedController.open()
+        let reportedPicker = descendants(reportedController.window!.contentView!).compactMap { $0 as? NSPopUpButton }
+            .first { $0.accessibilityLabel() == "Spark Lanes" }!
+        precondition(reportedPicker.titleOfSelectedItem == "Auto (6)", "Auto shows the lanes the Spark reports")
+        reportedController.window!.close()
+        controller.open()
 
         buttonNamed("Accounts & Feed").performClick(nil)
         func field(_ label: String) -> NSTextField {
@@ -1492,6 +2279,8 @@ private enum OverlaySettingsCheck {
         try await Task.sleep(for: .seconds(3))
         sampler.stop()
         precondition(realSamples.count >= 2 && realSamples.contains { $0.cpuPercent != nil })
+        precondition((1.5...2.6).contains(realSamples[1].sampledAt.timeIntervalSince(realSamples[0].sampledAt)),
+                     "System Stats polls every 2 seconds")
         let now = Date()
         for index in 0..<34 {
             let wave = Double((index * 7) % 25)
@@ -1535,9 +2324,103 @@ private enum OverlaySettingsCheck {
         precondition(filteredRefresh?.isValid == true)
         let filtered = overlay.card.accessibilityValue() as? String ?? ""
         precondition(filtered.components(separatedBy: "60-second peak").count == 4 && !filtered.contains("GPU"), filtered)
+        try await verifyStatsZoom(stats, overlay: overlay)
+        change(.gpu, to: true)
+        try await verifyStatsRepairs(stats, overlay: overlay)
         stats.setStage(.normal, location: nil)
         precondition(refresh?.isValid == false && filteredRefresh?.isValid == false
                      && stats.topAppsRefresh == nil && !overlay.isVisible)
+    }
+
+    private static func verifyStatsZoom(_ stats: SystemStatsView, overlay: StatsHoverPanel) async throws {
+        let card = overlay.card
+        let away = NSPoint(x: 1800, y: 900)
+        // Clicks happen with the pointer over the card, so the pointer is held there.
+        var pointer = NSPoint(x: overlay.frame.midX, y: overlay.frame.minY + 20)
+        stats.pointerLocation = { pointer }
+        precondition(overlay.isVisible && card.zoom == nil && !overlay.isWatchingEscape)
+        let overviewWidth = card.frame.width
+        func center(_ rect: NSRect) -> NSPoint { NSPoint(x: rect.midX, y: rect.midY) }
+        func click(_ point: NSPoint) { card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: point)) }
+        func move(_ point: NSPoint) { card.mouseMoved(with: mouseEvent(.mouseMoved, in: card, at: point)) }
+        let metrics = card.tiles.map(\.metric)
+        precondition(metrics.contains(.cpu) && metrics.contains(.ram), "\(metrics)")
+        func tileRect(_ metric: SystemStatsView.Metric) -> NSRect { card.tileRect(at: metrics.firstIndex(of: metric)!) }
+
+        move(center(tileRect(.cpu)))
+        precondition(card.hoverMetric == .cpu, "Hovering a stats tile highlights it")
+        click(center(tileRect(.cpu)))
+        precondition(card.zoom == .cpu && card.frame.width == 560 && overlay.isWatchingEscape,
+                     "Clicking CPU zooms to 560 points and watches Esc: \(String(describing: card.zoom)) \(card.frame.size) \(overlay.isWatchingEscape) hover=\(String(describing: card.hoverMetric)) rect=\(tileRect(.cpu)) pref=\(card.preferredSize) panel=\(overlay.frame) tiles=\(card.tiles.count)")
+        for dark in [true, false] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let image = render(card)
+            if dark { try save(image, name: "zoom-cpu-dark") }
+            precondition(firstRedPixel(image, minimumChroma: 60) == nil, "CPU zoom has no red (dark=\(dark))")
+        }
+        let chart = card.chartRect
+        let inside = NSPoint(x: chart.maxX - 30, y: chart.midY)
+        move(inside)
+        precondition(card.scrub != nil && card.scrubLines(at: inside).first.map { $0.hasPrefix("−") || $0 == "now" } == true,
+                     "Scrubbing the chart names the time: \(card.scrubLines(at: inside))")
+        move(center(card.backRect))
+        precondition(card.hoverBack)
+        click(center(card.backRect))
+        precondition(card.zoom == nil && card.frame.width == overviewWidth && !overlay.isWatchingEscape && overlay.isVisible,
+                     "← All stats returns to the tiles")
+
+        click(center(tileRect(.ram)))
+        precondition(card.zoom == .ram && card.frame.width == 560)
+        for dark in [true, false] {
+            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let image = render(card)
+            try save(image, name: "zoom-ram-" + (dark ? "dark" : "light"))
+            precondition(firstRedPixel(image, minimumChroma: 60) == nil, "RAM zoom has no red (dark=\(dark))")
+        }
+        let ramLines = card.scrubLines(at: inside)
+        precondition(ramLines.contains { $0.contains("GB") }, "The RAM scrub reads in gigabytes: \(ramLines)")
+        await pressEscape(in: overlay) { card.zoom == nil }
+        precondition(card.zoom == nil && !overlay.isWatchingEscape, "Esc returns from the zoom")
+
+        // A pointer that has not moved since the card changed size keeps the overlay; one that really left closes it.
+        click(center(tileRect(.cpu)))
+        precondition(card.zoom == .cpu)
+        pointer = NSPoint(x: overlay.frame.minX + 6, y: overlay.frame.midY)
+        click(center(card.backRect))
+        precondition(card.zoom == nil && !overlay.frame.contains(pointer),
+                     "The overview must leave the pointer outside: \(overlay.frame) vs \(pointer)")
+        overlay.onHover?(false)
+        await settle(0.9)
+        precondition(overlay.isVisible, "An unmoved pointer must not close the overlay")
+        stats.pointerLocation = { NSPoint(x: overlay.frame.midX, y: overlay.frame.midY) }
+        overlay.onHover?(false)
+        await settle(0.6)
+        precondition(overlay.isVisible, "A pointer over the overlay keeps it open")
+        stats.pointerLocation = { NSPoint(x: 1700, y: 800) }
+        overlay.onHover?(false)
+        await pump(until: { !overlay.isVisible })
+        precondition(card.zoom == nil && !overlay.isWatchingEscape, "Leaving closes the overlay and resets the zoom")
+        // Esc while a close is already pending must not cancel it, and Esc with the pointer already outside closes too.
+        for pending in [true, false] {
+            stats.pointerLocation = { NSEvent.mouseLocation }
+            stats.beginHover()
+            await pump(until: { overlay.isVisible })
+            pointer = NSPoint(x: overlay.frame.midX, y: overlay.frame.minY + 20)
+            stats.pointerLocation = { pointer }
+            click(center(tileRect(.cpu)))
+            precondition(card.zoom == .cpu && overlay.isWatchingEscape)
+            pointer = away
+            if pending { overlay.onHover?(false) }
+            await pressEscape(in: overlay) { card.zoom == nil }
+            await pump(until: { !overlay.isVisible })
+            precondition(!overlay.isVisible && card.zoom == nil && !overlay.isWatchingEscape,
+                         "Esc must not strand the stats overlay open (close pending: \(pending))")
+        }
+        stats.pointerLocation = { NSEvent.mouseLocation }
+        stats.beginHover()
+        await pump(until: { overlay.isVisible })
+        precondition(card.zoom == nil && card.frame.width == overviewWidth, "The next hover opens on the tiles")
+        print("PASS System Stats tiles zoom to CPU and RAM detail, scrub, return with the pill and Esc, and stay open under a still pointer")
     }
 
     private static func type(_ text: String, into field: NSTextField, in window: NSWindow) {
@@ -1750,14 +2633,16 @@ private enum OverlaySettingsCheck {
         return hue > -0.105 && hue < 0.025
     }
 
-    private static func firstRedPixel(_ image: NSBitmapImageRep) -> (x: Int, y: Int, rgba: [Int])? {
+    /// `minimumChroma` 60 ignores the low-chroma tint of a translucent Claude-orange chart fill over the plate and
+    /// still catches any saturated red bar, line, chip or pill.
+    private static func firstRedPixel(_ image: NSBitmapImageRep, minimumChroma: Int = 32) -> (x: Int, y: Int, rgba: [Int])? {
         var rgba = [Int](repeating: 0, count: 4)
         for y in 0..<image.pixelsHigh {
             for x in 0..<image.pixelsWide {
                 image.getPixel(&rgba, atX: x, y: y)
                 // Low-chroma antialiasing can shift the apparent hue of Claude orange near a neutral edge.
                 let chroma = rgba[0] - min(rgba[1], rgba[2])
-                if rgba[3] > 204, chroma >= 32, isRed(CGFloat(rgba[0]), CGFloat(rgba[1]), CGFloat(rgba[2])) {
+                if rgba[3] > 204, chroma >= minimumChroma, isRed(CGFloat(rgba[0]), CGFloat(rgba[1]), CGFloat(rgba[2])) {
                     return (x, y, rgba)
                 }
             }

@@ -92,6 +92,8 @@ struct UsageReading: Equatable {
     let isAnthropicFeedAccount: Bool
     /// Measured points of this window the feed supplied, oldest first; nil when the feed sent none.
     let series: [UsageSamplePoint]?
+    /// Optional feed detail for the account (verdict, machines, draw guard); nil when the feed sent none.
+    let telemetry: AccountTelemetry?
     /// True when the reading came from the usage feed rather than this Mac's own pollers.
     private(set) var isFromFeed = false
 
@@ -104,7 +106,8 @@ struct UsageReading: Equatable {
     init(label: String, provider: Provider, duration: TimeInterval?, used: Double?,
          resetsAt: Date?, observedAt: Date?, stateIsOK: Bool, hoverOnly: Bool = false,
          account: String? = nil, isWeekly: Bool = false, bankedResets: [BankedReset]? = nil,
-         isAnthropicFeedAccount: Bool = false, series: [UsageSamplePoint]? = nil) {
+         isAnthropicFeedAccount: Bool = false, series: [UsageSamplePoint]? = nil,
+         telemetry: AccountTelemetry? = nil) {
         self.label = label
         self.provider = provider
         self.duration = duration
@@ -118,6 +121,7 @@ struct UsageReading: Equatable {
         self.bankedResets = bankedResets
         self.isAnthropicFeedAccount = isAnthropicFeedAccount
         self.series = series?.isEmpty == true ? nil : series
+        self.telemetry = telemetry
     }
 
     /// The provider whose service color fills this reading's bar: every Anthropic seat uses Claude's,
@@ -179,10 +183,10 @@ struct UsageReading: Equatable {
 
     static func empty(_ label: String, provider: Provider, duration: TimeInterval? = nil,
                       account: String? = nil, bankedResets: [BankedReset]? = nil,
-                      isAnthropicFeedAccount: Bool = false) -> UsageReading {
+                      isAnthropicFeedAccount: Bool = false, telemetry: AccountTelemetry? = nil) -> UsageReading {
         UsageReading(label: label, provider: provider, duration: duration, used: nil,
                      resetsAt: nil, observedAt: nil, stateIsOK: false, account: account, bankedResets: bankedResets,
-                     isAnthropicFeedAccount: isAnthropicFeedAccount)
+                     isAnthropicFeedAccount: isAnthropicFeedAccount, telemetry: telemetry)
     }
 }
 
@@ -466,6 +470,17 @@ struct SparkStatus: Codable, Equatable {
     /// A successful reading older than this no longer counts as live.
     static let staleAfter: TimeInterval = 180
     static let speedSampleAge: ClosedRange<TimeInterval> = -30...60
+    /// Counts and speeds past these are not Spark readings; counts clamp, a speed is dropped.
+    static let maxCount = 100_000
+    static let speedBounds: ClosedRange<Double> = 0...1_000_000
+
+    /// A count clamped to 0...`maxCount`; a whole number too big for an Int or a decimal still clamps.
+    private static func count(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Int? {
+        if let value = try? container.decodeIfPresent(Int.self, forKey: key) { return min(maxCount, max(0, value)) }
+        guard let value = try? container.decodeIfPresent(Double.self, forKey: key) else { return nil }
+        guard value.isFinite else { return nil }
+        return Int(min(Double(maxCount), max(0, value.rounded())))
+    }
 
     private enum CodingKeys: String, CodingKey {
         case reachable, models, tps, running, waiting
@@ -476,12 +491,14 @@ struct SparkStatus: Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         reachable = try container.decode(Bool.self, forKey: .reachable)
         models = try container.decodeIfPresent([String].self, forKey: .models) ?? []
-        tps = try container.decodeIfPresent(Double.self, forKey: .tps)
+        tps = (try? container.decodeIfPresent(Double.self, forKey: .tps)).flatMap {
+            $0.isFinite && Self.speedBounds.contains($0) ? $0 : nil
+        }
         tpsAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .tpsAt))
-        running = max(0, try container.decodeIfPresent(Int.self, forKey: .running) ?? 0)
-        waiting = max(0, try container.decodeIfPresent(Int.self, forKey: .waiting) ?? 0)
-        reportedLanesTotal = try container.decodeIfPresent(Int.self, forKey: .lanesTotal).map { max(0, $0) }
-        reportedLanesOurs = try container.decodeIfPresent(Int.self, forKey: .lanesOurs).map { max(0, $0) }
+        running = Self.count(container, .running) ?? 0
+        waiting = Self.count(container, .waiting) ?? 0
+        reportedLanesTotal = Self.count(container, .lanesTotal)
+        reportedLanesOurs = Self.count(container, .lanesOurs)
         checkedAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .checkedAt))
     }
 
@@ -499,6 +516,13 @@ struct SparkStatus: Codable, Equatable {
     }
 
     var speedText: String? { tps.map { $0.formatted(.number.precision(.fractionLength(1))) } }
+
+    /// The model's name without its brand prefix and build suffix, for tight rows.
+    var shortModel: String? {
+        guard let model = models.first else { return nil }
+        let parts = model.split(separator: "-").map(String.init)
+        return parts.count > 2 ? parts[1..<3].joined(separator: " ") : model
+    }
 
     func stateText(at now: Date) -> String {
         guard reachable else { return "offline" }
@@ -530,6 +554,15 @@ struct SparkStatus: Codable, Equatable {
         }
         return previous?.offline(keeping: nil)
     }
+
+    /// What is on screen at `now`: a reachable status whose reading went stale counts as offline.
+    func normalized(at now: Date) -> SparkStatus {
+        guard reachable, isStale(at: now) else { return self }
+        return offline(keeping: nil)
+    }
+
+    /// The moment this reading stops counting as live, when it carries a check time.
+    var staleAt: Date? { checkedAt.map { $0.addingTimeInterval(Self.staleAfter) } }
 
     func isStale(at now: Date) -> Bool {
         checkedAt.map { now.timeIntervalSince($0) > Self.staleAfter } ?? false
@@ -1241,7 +1274,8 @@ enum UsageClient {
                                    observedAt: UsageDate.parse(window.measuredAt) ?? observedAt,
                                    stateIsOK: account.state == "ok", hoverOnly: order == 2,
                                    account: accountID, isWeekly: order == 1, bankedResets: account.resets,
-                                   isAnthropicFeedAccount: isAnthropic, series: UsageSamplePoint.points(window.series))
+                                   isAnthropicFeedAccount: isAnthropic, series: UsageSamplePoint.points(window.series),
+                                   telemetry: account.telemetry)
             if let prior = rowsByOrder[order], prior.isCurrent(at: now) || !row.isCurrent(at: now) { continue }
             rowsByOrder[order] = row
         }
@@ -1251,7 +1285,7 @@ enum UsageClient {
         // one empty meter, and the Fable row follows it in the hover card only.
         guard rows.contains(where: { !$0.hoverOnly }) else {
             return [UsageReading.empty(displayName, provider: provider, account: accountID, bankedResets: account.resets,
-                                       isAnthropicFeedAccount: isAnthropic)] + rows
+                                       isAnthropicFeedAccount: isAnthropic, telemetry: account.telemetry)] + rows
         }
         return rows
     }
@@ -1444,16 +1478,37 @@ private struct LadderAccount: Decodable {
     let label: String?
     let dormant: Bool?
     let source: String?
+    /// True when the feed sent any non-null `source`, even one that is not a string.
+    let hasSource: Bool
     let fiveHour: UsageElement<Window>?
     let sevenDay: UsageElement<Window>?
     let fable: UsageElement<Window>?
     let primary: UsageElement<Window>?
     let secondary: UsageElement<Window>?
     let resets: [UsageElement<BankedReset>]?
+    /// Optional verdict, machine split and draw guard; decoded apart so it never affects the windows.
+    let telemetry: AccountTelemetry?
 
     private enum CodingKeys: String, CodingKey {
         case key, family, label, dormant, source, fable, primary, secondary, resets
         case fiveHour = "five_hour", sevenDay = "seven_day"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decode(String.self, forKey: .key)
+        family = try container.decode(Family.self, forKey: .family)
+        label = try container.decodeIfPresent(String.self, forKey: .label)
+        dormant = try container.decodeIfPresent(Bool.self, forKey: .dormant)
+        source = try? container.decodeIfPresent(String.self, forKey: .source)
+        hasSource = container.contains(.source) && (try? container.decodeNil(forKey: .source)) == false
+        fiveHour = try container.decodeIfPresent(UsageElement<Window>.self, forKey: .fiveHour)
+        sevenDay = try container.decodeIfPresent(UsageElement<Window>.self, forKey: .sevenDay)
+        fable = try container.decodeIfPresent(UsageElement<Window>.self, forKey: .fable)
+        primary = try container.decodeIfPresent(UsageElement<Window>.self, forKey: .primary)
+        secondary = try container.decodeIfPresent(UsageElement<Window>.self, forKey: .secondary)
+        resets = try container.decodeIfPresent([UsageElement<BankedReset>].self, forKey: .resets)
+        telemetry = AccountTelemetry.read(from: decoder)
     }
 
     enum Family: String, Decodable {
@@ -1503,7 +1558,7 @@ private struct LadderAccount: Decodable {
         guard family != .spark else { return nil }
         let isClaude = family == .claude
         let name = isClaude ? seat?.feedName ?? label ?? family.displayName : family.displayName
-        let hasReading = isClaude || (dormant != true && source != nil)
+        let hasReading = isClaude || (dormant != true && hasSource)
         var windows: [FeedWindow] = []
         if hasReading {
             windows = [fiveHour?.value?.feedWindow(label: "5 hours", minutes: 300),
@@ -1522,7 +1577,7 @@ private struct LadderAccount: Decodable {
         return FeedAccount(name: name, maker: isClaude ? "Anthropic" : nil,
                            state: hasReading ? "ok" : "no reading", at: generatedAt,
                            color: isClaude ? seat?.color : nil, windows: windows,
-                           resets: resets?.compactMap(\.value))
+                           resets: resets?.compactMap(\.value), telemetry: telemetry)
     }
 }
 
@@ -1583,13 +1638,15 @@ struct FeedAccount: Codable {
     let color: String?
     let windows: [FeedWindow]?
     let resets: [BankedReset]?
+    /// Optional verdict, machine split and draw guard; kept with the cached feed.
+    let telemetry: AccountTelemetry?
 
     private enum CodingKeys: String, CodingKey {
-        case name, maker, state, at, color, windows, resets
+        case name, maker, state, at, color, windows, resets, telemetry
     }
 
     fileprivate init(name: String, maker: String?, state: String, at: String?, color: String?,
-                     windows: [FeedWindow], resets: [BankedReset]?) {
+                     windows: [FeedWindow], resets: [BankedReset]?, telemetry: AccountTelemetry? = nil) {
         self.name = name
         self.maker = maker
         self.state = state
@@ -1597,10 +1654,12 @@ struct FeedAccount: Codable {
         self.color = color
         self.windows = windows
         self.resets = resets
+        self.telemetry = telemetry
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        telemetry = try? container.decodeIfPresent(AccountTelemetry.self, forKey: .telemetry)
         name = try container.decodeIfPresent(String.self, forKey: .name)
         maker = try? container.decodeIfPresent(String.self, forKey: .maker)
         state = try container.decodeIfPresent(String.self, forKey: .state)

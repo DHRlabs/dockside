@@ -425,8 +425,14 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         let image = render(hover.card, dark: dark)
         try write(image, name: "hover-\(scheme)", to: directory)
         let info = hover.card.accessibilityValue() as? String ?? ""
-        check(info.contains(model) && info.contains("8") && info.contains("last 15 minutes"),
+        check(info.contains(model) && info.contains("8") && info.contains("last 30 minutes"),
               "Spark overlay exposes model, occupancy and its minute history (\(scheme))")
+        hover.card.sparkMinutes = 120
+        hover.update([readings[3]], spark: eight, sparkSamples: samples)
+        check((hover.card.accessibilityValue() as? String ?? "").contains("last 2 hours"),
+              "Spark overlay follows the Spark History setting (\(scheme))")
+        hover.card.sparkMinutes = DocksideSettings.sparkHistoryDefault
+        hover.update([readings[3]], spark: eight, sparkSamples: samples)
         hover.update([readings[3]], spark: eight, sparkSamples: [])
         check(render(hover.card, dark: dark).tiffRepresentation != image.tiffRepresentation,
               "Spark poll samples appear in the actual chart (\(scheme))")

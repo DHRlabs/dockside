@@ -54,6 +54,8 @@ public struct SystemStatsReading: Sendable {
     public var temperatureCelsius: Double?
     // The app that used the most GPU time since the last sample, with its share of the GPU.
     public var topGPUApp: (name: String, percent: Double)?
+    // The apps using the most GPU time since the last sample, largest first.
+    public var topGPUApps: [(name: String, percent: Double)]
     public var physicalMemoryBytes: UInt64
     public var compressedBytes: UInt64?
     public var swapUsedBytes: UInt64?
@@ -68,6 +70,7 @@ public struct SystemStatsReading: Sendable {
         memoryPercent: Double? = nil,
         temperatureCelsius: Double? = nil,
         topGPUApp: (name: String, percent: Double)? = nil,
+        topGPUApps: [(name: String, percent: Double)] = [],
         swapUsedBytes: UInt64? = nil,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
         compressedBytes: UInt64? = nil,
@@ -81,6 +84,7 @@ public struct SystemStatsReading: Sendable {
         self.memoryPercent = Self.percentage(memoryPercent)
         self.temperatureCelsius = temperatureCelsius.flatMap { SystemStatsTemperature.isValid($0) ? $0 : nil }
         self.topGPUApp = topGPUApp
+        self.topGPUApps = topGPUApps.isEmpty ? (topGPUApp.map { [$0] } ?? []) : topGPUApps
         self.physicalMemoryBytes = physicalMemoryBytes
         self.compressedBytes = compressedBytes
         self.swapUsedBytes = swapUsedBytes
@@ -133,6 +137,12 @@ enum TemperatureUnit: String, CaseIterable {
 
     func displayDegrees(_ celsius: Double) -> Double {
         resolved() == .fahrenheit ? celsius * 9 / 5 + 32 : celsius
+    }
+
+    /// A fixed scale point such as the 120°C end of the chart axis, which is not a sensor reading.
+    func label(_ celsius: Double) -> String {
+        let degrees = displayDegrees(celsius)
+        return "\(degrees.isFinite ? Int(min(10_000, max(-10_000, degrees)).rounded()) : 0)" + suffix
     }
 
     func formatted(_ celsius: Double?) -> String {
@@ -314,18 +324,29 @@ public enum TopProcesses {
     // arrive while a read runs wait for it and share its result instead of starting their own.
     private static let cpuQueue = DispatchQueue(label: "Dockside.top-processes.cpu")
     private static let memoryQueue = DispatchQueue(label: "Dockside.top-processes.memory")
-    private static var cpuCache = Cache<(name: String, percent: Double)>()
-    private static var memoryCache = Cache<(name: String, bytes: UInt64)>()
+    private static var cpuCache = Cache<[(name: String, percent: Double)]>()
+    private static var memoryCache = Cache<[(name: String, bytes: UInt64)]>()
+    private static let kept = 8
 
     static func topCPU() -> (name: String, percent: Double)? {
-        cpuQueue.sync { cpuCache.read(readCPU) }
+        topCPUApps(limit: 1)?.first
     }
 
     static func topMemory() -> (name: String, bytes: UInt64)? {
-        memoryQueue.sync { memoryCache.read(readMemory) }
+        topMemoryApps(limit: 1)?.first
     }
 
-    private static func readCPU() -> (name: String, percent: Double)? {
+    /// The apps using the most CPU, largest first.
+    static func topCPUApps(limit: Int) -> [(name: String, percent: Double)]? {
+        cpuQueue.sync { cpuCache.read(readCPU) }.map { Array($0.prefix(limit)) }
+    }
+
+    /// The apps with the largest memory footprint, largest first.
+    static func topMemoryApps(limit: Int) -> [(name: String, bytes: UInt64)]? {
+        memoryQueue.sync { memoryCache.read(readMemory) }.map { Array($0.prefix(limit)) }
+    }
+
+    private static func readCPU() -> [(name: String, percent: Double)]? {
         guard let data = Subprocess.readOutput(at: "/bin/ps", arguments: ["-Aeo", "pcpu=,comm="],
                                                timeout: .seconds(3)) else { return nil }
         var cpu: [String: Double] = [:]
@@ -335,10 +356,11 @@ public enum TopProcesses {
             let name = appName(String(fields[1]))
             cpu[name, default: 0] += percent
         }
-        return cpu.max { $0.value < $1.value }.map { (name: $0.key, percent: $0.value) }
+        let ranked = cpu.sorted { $0.value > $1.value }.prefix(kept).map { (name: $0.key, percent: $0.value) }
+        return ranked.isEmpty ? nil : ranked
     }
 
-    private static func readMemory() -> (name: String, bytes: UInt64)? {
+    private static func readMemory() -> [(name: String, bytes: UInt64)]? {
         let count = Int(proc_listallpids(nil, 0))
         guard count > 0 else { return nil }
         var pids = [pid_t](repeating: 0, count: count + 64)
@@ -352,7 +374,8 @@ public enum TopProcesses {
             let name = appName(String(decoding: path.prefix(Int(length)), as: UTF8.self))
             memory[name, default: 0] += bytes
         }
-        return memory.max { $0.value < $1.value }.map { (name: $0.key, bytes: $0.value) }
+        let ranked = memory.sorted { $0.value > $1.value }.prefix(kept).map { (name: $0.key, bytes: $0.value) }
+        return ranked.isEmpty ? nil : ranked
     }
 
     // The app a process belongs to: the outermost ".app" in its path, else the executable's own name.
@@ -380,6 +403,7 @@ private final class SystemStatsSampler: @unchecked Sendable {
     private var hasGPUClientCounters = false
     private var previousVM: VMSample?
     private var topGPUApp: (name: String, percent: Double)?
+    private var topGPUApps: [(name: String, percent: Double)] = []
     private var smoothedCPU = SmoothedMetric()
     private var smoothedGPU = SmoothedMetric()
     private var smoothedTemperature = SmoothedMetric()
@@ -433,6 +457,7 @@ private final class SystemStatsSampler: @unchecked Sendable {
             memoryPercent: used.flatMap { physicalMemory > 0 ? 100 * Double($0) / Double(physicalMemory) : nil },
             temperatureCelsius: smoothed,
             topGPUApp: topGPUApp,
+            topGPUApps: topGPUApps,
             swapUsedBytes: swap?.xsu_used,
             physicalMemoryBytes: physicalMemory,
             compressedBytes: vm.map { UInt64($0.stats.compressor_page_count) * pageSize },
@@ -509,6 +534,7 @@ private final class SystemStatsSampler: @unchecked Sendable {
 
     private func readGPUPercent(now: TimeInterval) -> Double? {
         topGPUApp = nil
+        topGPUApps = []
         guard let clients = readGPUClients() else {
             previousGPUAt = nil
             previousClientGPU = [:]
@@ -522,7 +548,8 @@ private final class SystemStatsSampler: @unchecked Sendable {
         for (id, delta) in deltas where delta > 0 {
             if let app = clients[id]?.app, !app.isEmpty { byApp[app, default: 0] += Double(delta) }
         }
-        topGPUApp = byApp.max { $0.value < $1.value }.map { ($0.key, min(100, $0.value * scale)) }
+        topGPUApps = byApp.sorted { $0.value > $1.value }.prefix(5).map { (name: $0.key, percent: min(100, $0.value * scale)) }
+        topGPUApp = topGPUApps.first
         return min(100, deltas.values.reduce(0.0) { $0 + Double($1) } * scale)
     }
 

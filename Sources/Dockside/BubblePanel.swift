@@ -31,6 +31,9 @@ final class BubblePanel: NSPanel {
         var lead: UsageReading? { weekly ?? fiveHour }
         var readings: [UsageReading] { [fiveHour, weekly, fable].compactMap { $0 } }
 
+        /// The feed's optional verdict, machine split and draw guard for the account.
+        var telemetry: AccountTelemetry? { readings.lazy.compactMap(\.telemetry).first }
+
         /// The weekly reading to show, or nil when the account is five-hour-only: it has no weekly window,
         /// or its weekly reading is empty while the five-hour one is live.
         func displayedWeekly(at now: Date) -> UsageReading? {
@@ -228,7 +231,15 @@ final class BubblePanel: NSPanel {
     private let bubbleView = BubbleView()
     private let hoverCard = HoverCardPanel()
     private var alignment = DockAlignment.beside
-    private var sparkHistory = MinuteSamples<Double?>(capacity: 130)
+    /// Holds the longest Spark History window (2 hours) at one reading per 15 seconds, with headroom.
+    private var sparkHistory = MinuteSamples<Double?>(capacity: 600)
+    private var sparkLanes = 0
+    private var sparkHistoryMinutes = DocksideSettings.sparkHistoryDefault
+    /// Where the pointer is; replaced in checks that cannot move the real one.
+    var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
+    /// The pointer position when the zoom last changed; a pointer that has not moved since is not leaving.
+    private var zoomPointer: NSPoint?
+    var onOpenSparkSettings: (() -> Void)?
     let usageHistory: UsageHistory
     private var historyFeed: String?
     private var lastSparkSampleTime: Date?
@@ -239,6 +250,7 @@ final class BubblePanel: NSPanel {
     /// The bubble row and compact view leave out the hover-only rows.
     private var bubbleReadings: [UsageReading] = []
     private var spark: SparkStatus?
+    private var sparkStaleTimer: Timer?
     private var theme: DocksideTheme = .material
     private var openTimer: Timer?
     private var usageDisplayTimer: Timer?
@@ -262,6 +274,8 @@ final class BubblePanel: NSPanel {
         ignoresMouseEvents = false
         isReleasedWhenClosed = false
         hoverCard.onHover = { [weak self] in self?.hoverCardChanged($0) }
+        hoverCard.onZoomChange = { [weak self] in self?.hoverCardZoomChanged() }
+        hoverCard.card.onOpenSettings = { [weak self] in self?.onOpenSparkSettings?() }
         bubbleView.onHover = { [weak self] inside in self?.bubbleHoverChanged(inside) }
         accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
@@ -315,7 +329,55 @@ final class BubblePanel: NSPanel {
             lastSparkSampleTime = nil
         }
         spark = status
+        scheduleSparkStaleRefresh()
         updateContents()
+    }
+
+    /// The Spark as it is on screen now: a reading past its freshness window shows no busy lanes and no queue on
+    /// every surface (bubble, overview and zoom).
+    private var liveSpark: SparkStatus? { spark?.normalized(at: Date()) }
+
+    /// Redraws at the next Spark freshness boundary (60 s live-speed expiry or 180 s offline cutoff), so the
+    /// Live label and offline state update without waiting for a poll.
+    private func scheduleSparkStaleRefresh() {
+        sparkStaleTimer?.invalidate()
+        sparkStaleTimer = nil
+        guard let spark, spark.reachable else { return }
+        let now = Date()
+        let speedStaleAt: Date? = if spark.running > 0, spark.tps != nil, let speedAt = spark.tpsAt ?? spark.checkedAt {
+            speedAt.addingTimeInterval(SparkStatus.speedSampleAge.upperBound)
+        } else {
+            nil
+        }
+        guard let boundary = [speedStaleAt, spark.staleAt].compactMap({ $0 }).filter({ $0 > now }).min() else { return }
+        let delay = boundary.timeIntervalSince(now) + 0.25
+        sparkStaleTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.sparkStaleTimer = nil
+                self.updateContents()
+                self.scheduleSparkStaleRefresh()
+            }
+        }
+    }
+
+    /// The Spark Lanes (0 is Auto) and Spark History (minutes) settings.
+    func setSparkDisplay(lanes: Int, historyMinutes: Int) {
+        let minutes = DocksideSettings.snapHistory(historyMinutes)
+        guard lanes != sparkLanes || minutes != sparkHistoryMinutes else { return }
+        sparkLanes = lanes
+        sparkHistoryMinutes = minutes
+        bubbleView.setSparkLanes(lanes)
+        hoverCard.card.sparkLanes = lanes
+        hoverCard.card.sparkMinutes = minutes
+        updateContents()
+    }
+
+    /// The lanes the Spark reports, for Settings' Auto label.
+    var sparkReportedLanes: Int? { spark.map(\.lanesTotal) }
+
+    private func sparkSamples(at now: Date = Date()) -> [MinuteSamples<Double?>.Sample] {
+        sparkHistory.samples(at: now, window: TimeInterval(sparkHistoryMinutes * 60))
     }
 
     func setAlignment(_ alignment: DockAlignment) {
@@ -325,9 +387,9 @@ final class BubblePanel: NSPanel {
     }
 
     private func updateContents() {
-        bubbleView.update(bubbleReadings, spark: spark)
-        hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory, feed: historyFeed)
+        bubbleView.update(bubbleReadings, spark: liveSpark)
+        hoverCard.update(readings, spark: liveSpark, sparkSamples: sparkSamples(), history: usageHistory,
+                         feed: historyFeed)
         if let location {
             let previousFrame = frame
             place(leftOf: location)
@@ -353,6 +415,12 @@ final class BubblePanel: NSPanel {
     }
 
     func stop() {
+        location = nil
+        hideHoverCard()
+        sparkStaleTimer?.invalidate()
+        sparkStaleTimer = nil
+        usageDisplayTimer?.invalidate()
+        usageDisplayTimer = nil
         orderOut(nil)
         glassSettingsTimer?.invalidate()
         glassSettingsTimer = nil
@@ -420,8 +488,8 @@ final class BubblePanel: NSPanel {
     private func refreshUsageDisplay() {
         bubbleView.refreshUsageDisplay()
         if hoverCard.isVisible, let location {
-            hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory, feed: historyFeed)
+            hoverCard.update(readings, spark: liveSpark, sparkSamples: sparkSamples(), history: usageHistory,
+                             feed: historyFeed)
             placeHoverCard(at: location)
         }
         scheduleUsageDisplayRefresh()
@@ -445,14 +513,46 @@ final class BubblePanel: NSPanel {
         closeTimer?.invalidate()
         guard !inside, hoverCard.isVisible else { return }
         closeTimer = Timer.scheduledTimer(withTimeInterval: 0.24, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hideHoverCard() }
+            MainActor.assumeIsolated { self?.closeHoverCardIfAway() }
         }
+    }
+
+    /// A pointer still over the card or the bubble keeps it open, as does one that has not moved since the
+    /// card changed size under it; only a pointer that has really left closes it.
+    private func closeHoverCardIfAway() {
+        let pointer = pointerLocation()
+        guard hoverCard.isVisible else { return }
+        if hoverCard.frame.contains(pointer) || frame.contains(pointer) { return }
+        if let zoomPointer, zoomPointer == pointer {
+            closeTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.closeHoverCardIfAway() }
+            }
+            return
+        }
+        hideHoverCard()
+    }
+
+    /// The card changed size (zoom in, zoom out, or Esc). A pointer that was over the card or bubble before the
+    /// resize, or one that has not moved since an earlier resize under it, keeps it open until the pointer moves; a pointer already outside, or a close already pending, is left
+    /// to dismiss the card as scheduled.
+    private func hoverCardZoomChanged() {
+        let pointer = pointerLocation()
+        let wasInside = hoverCard.frame.contains(pointer) || frame.contains(pointer) || zoomPointer == pointer
+        if wasInside {
+            zoomPointer = pointer
+            closeTimer?.invalidate()
+            closeTimer = nil
+        } else {
+            zoomPointer = nil
+            if closeTimer?.isValid != true { hoverCardChanged(false) }
+        }
+        if let location { placeHoverCard(at: location) }
     }
 
     private func showHoverCard() {
         guard isVisible, let location else { return }
-        hoverCard.update(readings, spark: spark, sparkSamples: sparkHistory.samples(at: Date(), window: 900),
-                         history: usageHistory, feed: historyFeed)
+        hoverCard.update(readings, spark: liveSpark, sparkSamples: sparkSamples(), history: usageHistory,
+                         feed: historyFeed)
         placeHoverCard(at: location)
         hoverCard.show()
     }
@@ -468,6 +568,7 @@ final class BubblePanel: NSPanel {
         closeTimer = nil
         openTimer?.invalidate()
         openTimer = nil
+        zoomPointer = nil
         hoverCard.hide()
     }
 
@@ -529,7 +630,7 @@ private final class BubbleView: NSView {
             let dates = resets.map(\.expiryDateText).formatted(.list(type: .and))
             return "\(group.name): \(count) banked \(noun), expiring \(dates)"
         }
-        let spark = meters.spark.map { SparkDrawing.accessibilityText($0, at: now) }
+        let spark = meters.spark.map { SparkDrawing.accessibilityText($0, lanes: meters.sparkLanes, at: now) }
         setAccessibilityValue((usage + banked + [spark].compactMap { $0 }).joined(separator: ". "))
         meters.needsDisplay = true
     }
@@ -537,6 +638,11 @@ private final class BubbleView: NSView {
     func setStage(_ stage: DockStage) {
         meters.stage = stage
         meters.needsDisplay = true
+    }
+
+    func setSparkLanes(_ lanes: Int) {
+        meters.sparkLanes = lanes
+        refreshUsageDisplay()
     }
 
     func setTheme(_ theme: DocksideTheme) {
@@ -557,6 +663,8 @@ private final class BubbleView: NSView {
 final class UsageMetersView: NSView {
     var readings: [UsageReading] = []
     var spark: SparkStatus?
+    /// The Spark Lanes setting: 0 follows the reported lanes, 1...12 shows that many.
+    var sparkLanes = 0
     var theme: DocksideTheme = .material
     var stage: DockStage = .normal
     /// Fixed clock for the countdown text; nil reads the current time at each draw.
@@ -600,7 +708,7 @@ final class UsageMetersView: NSView {
             if !groups.isEmpty {
                 CockpitDraw.divider(at: x - layout.gap / 2, height: height, scale: s, color: palette.border)
             }
-            SparkDrawing.normal(spark, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
+            SparkDrawing.normal(spark, lanes: sparkLanes, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
                                 scale: s, theme: theme, palette: palette,
                                 icon: BubblePanel.AccountIcon.images[.spark], at: now)
         }
@@ -717,7 +825,8 @@ final class UsageMetersView: NSView {
             let width = BubblePanel.compactCellWidth
             let center = count == 0 ? bounds.midX : bounds.maxX - 8 - width / 2
             let cell = NSRect(x: center - width / 2, y: 0, width: width, height: height)
-            SparkDrawing.compact(spark, in: cell, scale: scale, palette: palette, icon: BubblePanel.AccountIcon.images[.spark])
+            SparkDrawing.compact(spark, lanes: sparkLanes, in: cell, scale: scale, palette: palette,
+                                 icon: BubblePanel.AccountIcon.images[.spark])
         }
         let accountWidth = bounds.width - (spark == nil ? 0 : BubblePanel.compactSparkWidth)
         guard let layout = BubblePanel.compactMeterLayout(available: accountWidth, count: count) else { return }
@@ -855,7 +964,7 @@ final class UsageMetersView: NSView {
             }
             if let spark {
                 let center = bounds.midY - CGFloat(count - 1) / 2 * step
-                SparkDrawing.micro(spark, center: NSPoint(x: bounds.midX, y: center), palette: palette)
+                SparkDrawing.micro(spark, lanes: sparkLanes, center: NSPoint(x: bounds.midX, y: center), palette: palette)
             }
             return
         }
@@ -877,7 +986,7 @@ final class UsageMetersView: NSView {
         let accountWidth = bounds.width - (spark == nil ? 0 : BubblePanel.pinchedSparkWidth)
         if let spark {
             let center = groups.isEmpty ? bounds.midX : accountWidth + BubblePanel.pinchedSparkWidth / 2 - 1
-            SparkDrawing.pinched(spark, center: NSPoint(x: center, y: bounds.midY),
+            SparkDrawing.pinched(spark, lanes: sparkLanes, center: NSPoint(x: center, y: bounds.midY),
                                  height: max(0, bounds.height - 18), palette: palette)
         }
         guard !groups.isEmpty else { return }

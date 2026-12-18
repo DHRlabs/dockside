@@ -68,3 +68,56 @@ func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, rang
     drawSegment()
     ctx.restoreGState()
 }
+
+/// One line of a chart tooltip: an optional color swatch, a label, and a bold value.
+struct TooltipLine {
+    var color: NSColor?
+    var label: String
+    var value: String?
+
+    var text: String { value.map { label.isEmpty ? $0 : "\(label) \($0)" } ?? label }
+}
+
+/// Draws a scrub tooltip beside the pointer line at `x`, flipping to the left near the chart's right edge.
+/// The first line is the bold heading. Flipped coordinates.
+func drawChartTooltip(_ lines: [TooltipLine], at x: CGFloat, in rect: NSRect, palette: DocksidePalette) {
+    let font = NSFont.systemFont(ofSize: 10.5)
+    let boldFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+    func width(_ index: Int, _ tip: TooltipLine) -> CGFloat {
+        let head = ceil(textSize(tip.label, font: index == 0 ? boldFont : font).width)
+        let value = tip.value.map { ceil(textSize(" " + $0, font: boldFont).width) } ?? 0
+        return head + value + (tip.color == nil ? 0 : 12)
+    }
+    let contentWidth = lines.enumerated().map { width($0.offset, $0.element) }.max() ?? 60
+    let tipWidth = contentWidth + 16
+    let height = CGFloat(lines.count) * 15 + 12
+    var left = x + 12
+    if left + tipWidth > rect.maxX { left = x - 12 - tipWidth }
+    let tip = NSRect(x: max(rect.minX, left), y: rect.minY + 26, width: tipWidth, height: height)
+    let path = NSBezierPath(roundedRect: tip, xRadius: 8, yRadius: 8)
+    palette.plate.setFill()
+    path.fill()
+    palette.border.withAlphaComponent(0.5).setStroke()
+    path.lineWidth = 0.75
+    path.stroke()
+    for (index, row) in lines.enumerated() {
+        let centerY = tip.minY + 13.5 + CGFloat(index) * 15
+        var cursor = tip.minX + 8
+        if let swatch = row.color {
+            swatch.setFill()
+            NSBezierPath(roundedRect: NSRect(x: cursor, y: centerY - 3.5, width: 7, height: 7), xRadius: 2, yRadius: 2).fill()
+            cursor += 12
+        }
+        let rowFont = index == 0 ? boldFont : font
+        let headWidth = ceil(textSize(row.label, font: rowFont).width)
+        let textHeight = ceil(rowFont.ascender - rowFont.descender)
+        drawText(row.label, in: NSRect(x: cursor, y: centerY - textHeight / 2, width: headWidth + 2, height: textHeight),
+                 font: rowFont, color: index == 0 ? palette.primary : palette.secondary)
+        if let value = row.value {
+            let valueHeight = ceil(boldFont.ascender - boldFont.descender)
+            drawText(value, in: NSRect(x: cursor + headWidth + 4, y: centerY - valueHeight / 2,
+                                       width: tip.maxX - cursor - headWidth - 8, height: valueHeight),
+                     font: boldFont, color: palette.primary)
+        }
+    }
+}

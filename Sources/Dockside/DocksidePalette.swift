@@ -45,6 +45,8 @@ struct DocksidePalette {
     /// NVIDIA green; the light value holds 3:1 against the light plate.
     var spark: NSColor { pair(0x76B900, 0x568A00) }
     var resetText: NSColor { pair(0x8E8E93, 0x66666D) }
+    /// The caution tone for a held or backed-off verdict; never red.
+    var amber: NSColor { pair(0xFFB020, 0xA86400) }
 
     // MARK: AI providers. Weekly is the rich color; five-hour is its lighter luminous tint.
 

@@ -390,6 +390,12 @@ final class DockStripPanel: NSPanel {
         orderOut(nil)
     }
 
+    /// Quit: hides the strip and the stats overlay with its hover panel, Esc monitors and timers.
+    func stop() {
+        location = nil
+        orderOut(nil)
+    }
+
     func hideDuringTrackingError() {
         location = nil
         orderOut(nil)

@@ -136,6 +136,16 @@ struct SystemStatsCheck {
             }
         }
         print("Concurrent CPU and RAM hover reads passed")
+        let cpuApps = TopProcesses.topCPUApps(limit: 5) ?? []
+        let ramApps = TopProcesses.topMemoryApps(limit: 5) ?? []
+        precondition(!cpuApps.isEmpty && cpuApps.count <= 5 && Set(cpuApps.map(\.name)).count == cpuApps.count
+                     && zip(cpuApps, cpuApps.dropFirst()).allSatisfy { $0.percent >= $1.percent },
+                     "The zoomed CPU view needs a ranked list of distinct apps")
+        precondition(!ramApps.isEmpty && ramApps.count <= 5 && Set(ramApps.map(\.name)).count == ramApps.count
+                     && zip(ramApps, ramApps.dropFirst()).allSatisfy { $0.bytes >= $1.bytes },
+                     "The zoomed RAM view needs a ranked list of distinct apps")
+        precondition(TopProcesses.topCPU()?.name != nil && TopProcesses.topMemory()?.name != nil)
+        print("Ranked top-app lists passed")
 
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
