@@ -41,8 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stripPanel.onInvoke = { [weak self] key in self?.buttonHost.invoke(key) }
         buttonHost = DockButtonHost { [weak self] buttons in self?.stripPanel.update(buttons) }
         stripPanel.onHostedButtonsChanged = { [weak self] keys in self?.buttonHost.setHostedButtons(keys) }
+        panel.onOpenSparkSettings = { [weak self] in self?.showSettings(section: .general) }
         usagePoller = UsagePoller(onSpark: { [weak self] status in
             self?.panel.updateSpark(status)
+            self?.settingsWindow?.syncSparkRows()
         }) { [weak self] readings in
             guard let self else { return }
             self.panel.update(readings, feed: UsageClient.feedURL(in: self.settings.defaults)?.absoluteString)
@@ -97,11 +99,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        dockTracker?.stop()
-        panel?.stop()
-        buttonHost?.stop()
-        systemStatsPoller?.stop()
         usagePoller?.stop()
+        systemStatsPoller?.stop()
+        dockTracker?.stop()
+        buttonHost?.stop()
+        panel?.stop()
+        stripPanel?.stop()
         if let localeObserver { NotificationCenter.default.removeObserver(localeObserver) }
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
     }
@@ -109,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applySettings() {
         panel.setTheme(settings.theme)
         panel.setAlignment(settings.alignment)
+        panel.setSparkDisplay(lanes: settings.sparkLanes, historyMinutes: settings.sparkHistoryMinutes)
         stripPanel.setTheme(settings.theme)
         stripPanel.setTemperatureUnit(settings.unit)
         stripPanel.setSettings(settings)
@@ -155,7 +159,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    @objc func openSettings(_ sender: Any?) {
+    @objc func openSettings(_ sender: Any?) { showSettings(section: nil) }
+
+    private func showSettings(section: SettingsWindowController.Section?) {
         if settingsWindow == nil {
             settingsWindow = SettingsWindowController(settings: settings, onChange: { [weak self] in
                 self?.applySettings()
@@ -163,9 +169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 SMAppService.mainApp.status == .enabled
             }, onLogin: { [weak self] enabled in
                 self?.setOpenAtLogin(enabled) ?? false
+            }, reportedLanes: { [weak self] in
+                self?.panel.sparkReportedLanes
             })
         }
-        settingsWindow?.open()
+        settingsWindow?.open(section: section)
     }
 
     @objc func selectTemperatureUnit(_ sender: NSMenuItem) {

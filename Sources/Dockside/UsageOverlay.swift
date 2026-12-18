@@ -9,6 +9,9 @@ final class HoverCardPanel: NSPanel {
         get { scroll.onHover }
         set { scroll.onHover = newValue }
     }
+    /// Called after the card zooms in or out; the owner places the panel for the new size.
+    var onZoomChange: (() -> Void)?
+    private let escape = EscapeKeyMonitor()
 
     init() {
         backdrop = GlassBackdropView(contentView: scroll, cornerRadius: 14)
@@ -26,7 +29,28 @@ final class HoverCardPanel: NSPanel {
         hasShadow = true
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
+        acceptsMouseMovedEvents = true
+        card.onZoomChange = { [weak self] in self?.cardZoomChanged() }
     }
+
+    private func cardZoomChanged() {
+        scroll.contentView.scroll(to: .zero)
+        updateEscape()
+        onZoomChange?()
+    }
+
+    /// Esc leaves the zoom, watched only while the card is on screen and zoomed.
+    private func updateEscape() {
+        let wanted = isVisible && card.zoom != nil
+        if wanted, !escape.isRunning {
+            escape.start { [weak self] in self?.card.exitZoom() }
+        } else if !wanted, escape.isRunning {
+            escape.stop()
+        }
+    }
+
+    var isWatchingEscape: Bool { escape.isRunning }
+    var escapeInstallCount: Int { escape.installCount }
 
     func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample],
                 history: UsageHistory? = nil, feed: String? = nil) {
@@ -55,9 +79,17 @@ final class HoverCardPanel: NSPanel {
         guard frame.height > 0 else { return }
         scroll.contentView.scroll(to: .zero)
         orderFrontRegardless()
+        updateEscape()
     }
 
     func hide() { orderOut(nil) }
+
+    /// Hiding always leaves the zoom, so the next hover opens on the overview.
+    override func orderOut(_ sender: Any?) {
+        card.resetZoom()
+        escape.stop()
+        super.orderOut(sender)
+    }
 }
 
 @MainActor
@@ -78,32 +110,50 @@ private final class OverlayScrollView: NSScrollView {
 
 @MainActor
 final class UsageOverlayView: NSView {
-    private typealias Group = BubblePanel.UsageGroup
+    typealias Group = BubblePanel.UsageGroup
     static let padding: CGFloat = 14
-    private static let gap: CGFloat = 8
+    static let gap: CGFloat = 8
     private static let inset: CGFloat = 10
     private static let chartHeight: CGFloat = 80
     private static let timelineHeight: CGFloat = 56
     private static let sparkTileHeight: CGFloat = 177
-    private static let week: TimeInterval = 7 * 86400
-    private static let sparkWindow: TimeInterval = 900
+    static let week: TimeInterval = 7 * 86400
     /// A measured series that starts after this fraction of the window gets a dashed lead-in from the origin.
     static let leadInThreshold = 0.08
 
-    private var groups: [Group] = []
-    private var spark: SparkStatus?
-    private var sparkSamples: [MinuteSamples<Double?>.Sample] = []
+    var groups: [Group] = []
+    var spark: SparkStatus?
+    var sparkSamples: [MinuteSamples<Double?>.Sample] = []
+    /// The queue boxes and "+N more" count the Spark zoom last drew, nil when nothing was queued.
+    var drawnQueue: (shown: Int, remaining: Int)?
     var history: UsageHistory?
     /// The usage feed URL readings came from, if any; each reading's saved history is bound to where it came from.
     var historyFeed: String?
     var theme: DocksideTheme = .material
     var now: Date?
+    /// The Spark Lanes setting (0 is Auto) and the Spark History length in minutes.
+    var sparkLanes = 0 { didSet { if sparkLanes != oldValue { needsDisplay = true } } }
+    var sparkMinutes = DocksideSettings.sparkHistoryDefault { didSet { if sparkMinutes != oldValue { needsDisplay = true } } }
+    /// The tile, badge or detail the card is zoomed into; nil shows the overview.
+    var zoom: Zoom?
+    var onZoomChange: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
+    /// The pointer over a clickable tile or button, and over a zoomed chart.
+    var hoverTarget: Hover?
+    var scrub: NSPoint?
+    var configRect: NSRect?
     override var isFlipped: Bool { true }
 
     func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample]) {
         groups = BubblePanel.groups(readings)
         self.spark = spark
         self.sparkSamples = sparkSamples
+        if let zoom, !isZoomAvailable(zoom) {
+            self.zoom = nil
+            hoverTarget = nil
+            scrub = nil
+            onZoomChange?()
+        }
         let now = self.now ?? Date()
         let accounts = groups.map { group in
             ([group.name] + group.readings.map { reading in
@@ -112,10 +162,12 @@ final class UsageOverlayView: NSView {
                     .compactMap { $0 }.joined(separator: " ")
             } + (group.lead?.availableResets(at: now).map(\.expiryLine) ?? [])).joined(separator: ", ")
         }
-        let sparkText = spark.map { status in
+        let sparkText = spark.map { $0.normalized(at: now) }.map { status in
             let speed = status.speedText.map { "\($0) tokens per second \(isLive(status, at: now) ? "live" : "last")" }
-            let model = SparkDrawing.accessibilityText(status, at: now, includesSpeed: false)
-            return ([model, "\(status.lanesTotal) lanes", speed, "last 15 minutes"].compactMap { $0 }).joined(separator: ", ")
+            let model = SparkDrawing.accessibilityText(status, lanes: sparkLanes, at: now, includesSpeed: false)
+            let lanes = SparkLanes(status, setting: sparkLanes)
+            return ([model, "\(lanes.shown) lanes", speed, "last \(DocksideSettings.historySpoken(sparkMinutes))"]
+                .compactMap { $0 }).joined(separator: ", ")
         }
         setAccessibilityElement(true)
         setAccessibilityLabel("AI Usage")
@@ -130,12 +182,13 @@ final class UsageOverlayView: NSView {
     }
 
     func fit(maxWidth: CGFloat) -> NSSize {
+        if let zoom { return zoomSize(zoom, maxWidth: maxWidth) }
         let count = min(3, max(1, groups.count + (spark == nil ? 0 : 1)))
         let width = min(maxWidth, max(476, CGFloat(count) * 200 + CGFloat(count - 1) * Self.gap + 2 * Self.padding))
         return NSSize(width: width, height: layout(width: width, at: now ?? Date()).height)
     }
 
-    private struct Layout {
+    struct Layout {
         var height: CGFloat
         var tiles: [NSRect]
         var timeline: NSRect?
@@ -198,7 +251,7 @@ final class UsageOverlayView: NSView {
             + CGFloat(15 * ((group.fiveHour == nil ? 0 : 1) + fableOrExpiryRows)) + 14 + 8
     }
 
-    private func layout(width: CGFloat, at now: Date) -> Layout {
+    func layout(width: CGFloat, at now: Date) -> Layout {
         let columns = columns(for: width)
         let pad = Self.padding, gap = Self.gap
         let cardWidth = (width - 2 * pad - CGFloat(columns - 1) * gap) / CGFloat(columns)
@@ -233,13 +286,21 @@ final class UsageOverlayView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let now = self.now ?? Date()
         let palette = docksidePalette
+        if let zoom {
+            drawZoom(zoom, now: now, palette: palette)
+            return
+        }
         let layout = layout(width: bounds.width, at: now)
         drawHeader(palette: palette)
         for (group, rect) in zip(groups, layout.tiles) where needsToDraw(rect) {
             drawAccount(group, in: rect, now: now, palette: palette)
+            if hoverTarget == .tile(.account(group.key)) { drawTileHover(rect, palette: palette) }
         }
         if let spark, layout.tiles.count > groups.count, let rect = layout.tiles.last {
-            if dirtyRect.intersects(rect) { drawSpark(spark, in: rect, now: now, palette: palette) }
+            if dirtyRect.intersects(rect) {
+                drawSpark(spark, in: rect, now: now, palette: palette)
+                if hoverTarget == .tile(.spark) { drawTileHover(rect, palette: palette) }
+            }
         } else if groups.isEmpty {
             drawText("Waiting for usage readings",
                      in: NSRect(x: Self.padding, y: Self.headerHeight(width: bounds.width) + 8, width: bounds.width - 2 * Self.padding, height: 18),
@@ -247,17 +308,40 @@ final class UsageOverlayView: NSView {
         }
         if let timeline = layout.timeline, needsToDraw(timeline) {
             drawTimeline(in: timeline, now: now, palette: palette)
+            if case .badge(let target)? = hoverTarget,
+               let badge = zoomTargets().first(where: { $0.isBadge && $0.zoom == target }) {
+                drawBadgeHover(badge.rect, palette: palette)
+            }
         }
     }
 
-    private func line(_ text: String, x: CGFloat, centerY: CGFloat, width: CGFloat, font: NSFont, color: NSColor,
+    // MARK: Pointer
+
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas where area.owner === self { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero,
+                                       options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) { pointerMoved(to: convert(event.locationInWindow, from: nil)) }
+    override func mouseEntered(with event: NSEvent) { pointerMoved(to: convert(event.locationInWindow, from: nil)) }
+    override func mouseExited(with event: NSEvent) { pointerMoved(to: nil) }
+    override func cursorUpdate(with event: NSEvent) { pointerMoved(to: convert(event.locationInWindow, from: nil)) }
+    override func mouseDown(with event: NSEvent) { click(at: convert(event.locationInWindow, from: nil)) }
+
+    func line(_ text: String, x: CGFloat, centerY: CGFloat, width: CGFloat, font: NSFont, color: NSColor,
                       alignment: NSTextAlignment = .left) {
         let height = ceil(font.ascender - font.descender)
         drawText(text, in: NSRect(x: x, y: centerY - height / 2, width: width, height: height), font: font,
                  color: color, alignment: alignment)
     }
 
-    private func stroke(_ path: NSBezierPath, color: NSColor, width: CGFloat, dash: [CGFloat] = []) {
+    func stroke(_ path: NSBezierPath, color: NSColor, width: CGFloat, dash: [CGFloat] = []) {
         path.lineWidth = width
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
@@ -266,7 +350,7 @@ final class UsageOverlayView: NSView {
         path.stroke()
     }
 
-    private func segment(_ from: NSPoint, _ to: NSPoint) -> NSBezierPath {
+    func segment(_ from: NSPoint, _ to: NSPoint) -> NSBezierPath {
         let path = NSBezierPath()
         path.move(to: from)
         path.line(to: to)
@@ -313,7 +397,8 @@ final class UsageOverlayView: NSView {
 
     /// The tile's top row: icon, name, optional banked chip, and the big number on the right.
     private func drawTileHeader(icon: (Group?, NSImage?), name: String, banked: Int, digits: String, unit: String?,
-                                in rect: NSRect, top: CGFloat, palette: DocksidePalette, dim: Bool = false) {
+                                in rect: NSRect, top: CGFloat, palette: DocksidePalette, dim: Bool = false,
+                                waiting: Int = 0) {
         let x = rect.minX + Self.inset, right = rect.maxX - Self.inset
         let centerY = top + 10
         let big = bigNumber(digits, unit: unit, palette: palette, color: dim ? palette.secondary : nil)
@@ -342,6 +427,11 @@ final class UsageOverlayView: NSView {
         let available = right - bigSize.width - 8 - cursor - (banked > 0 ? chipWidth + 6 : 0)
         let nameWidth = min(ceil(textSize(name, font: nameFont).width), max(0, available))
         line(name, x: cursor, centerY: centerY, width: nameWidth + 1, font: nameFont, color: palette.primary)
+        if waiting > 0 {
+            SparkDrawing.drawWaitingPill(waiting, x: cursor + nameWidth + 6, centerY: centerY, height: 16,
+                                         maxRight: right - bigSize.width - 6, fontSize: 10.5, radius: 5,
+                                         palette: palette)
+        }
         if banked > 0 {
             let chip = NSRect(x: cursor + nameWidth + 6, y: centerY - 8, width: chipWidth, height: 16)
             palette.ghostWhite.setFill()
@@ -351,7 +441,7 @@ final class UsageOverlayView: NSView {
         }
     }
 
-    private func drawTile(_ rect: NSRect, palette: DocksidePalette) {
+    func drawTile(_ rect: NSRect, palette: DocksidePalette) {
         palette.tile.setFill()
         NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
     }
@@ -430,8 +520,8 @@ final class UsageOverlayView: NSView {
         line(reset, x: x, centerY: rowTop + 8, width: width, font: .systemFont(ofSize: 10), color: palette.tertiary)
     }
 
-    private static let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
-    private static let extraFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+    static let percentFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+    static let extraFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
 
     /// Column positions inside a 5h or Fable row, from the row's left edge. The percent column holds a
     /// full "100%" and the note column its widest text, so neither truncates; the bar takes what is left.
@@ -468,7 +558,7 @@ final class UsageOverlayView: NSView {
              font: Self.extraFont, color: palette.tertiary, alignment: .right)
     }
 
-    private func drawBullet(_ reading: UsageReading, in bar: NSRect, color: NSColor, now: Date, palette: DocksidePalette) {
+    func drawBullet(_ reading: UsageReading, in bar: NSRect, color: NSColor, now: Date, palette: DocksidePalette) {
         let path = CockpitDraw.themedBarPath(bar, theme: theme, scale: 1)
         let pace = reading.pace(at: now)
         CockpitDraw.fillUsageBar(bar, clip: path, share: reading.share(at: now) ?? 0, pace: pace, lit: color,
@@ -479,6 +569,35 @@ final class UsageOverlayView: NSView {
     }
 
     // MARK: Trajectory chart
+
+    /// One series against its own window: the measured points, then the current reading at that window's
+    /// elapsed time. A series that starts near the window start is solid from the left edge; one that
+    /// starts later gets a faint dashed lead-in, so a week tracked only since midweek never looks like a
+    /// ruler-straight solid line.
+    struct Curve {
+        var leadIn: [(Double, Double)]
+        var measured: [(Double, Double)]
+    }
+
+    func trajectoryCurve(_ group: Group, fable: Bool, reading: UsageReading, elapsed: Double, endShare: Double,
+                         weekDuration: TimeInterval) -> Curve {
+        let saved = reading.resetsAt.flatMap { date in
+            history?.points(account: group.key, fable: fable, resetsAt: date, duration: reading.duration ?? weekDuration,
+                            source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed))
+        } ?? []
+        var measured = saved.filter { $0.x >= 0 && $0.x < elapsed }
+        if let last = measured.last, last.x > 0, last.y == endShare,
+           (elapsed - last.x) * (reading.duration ?? weekDuration) <= 1 {
+            measured.removeLast()
+        }
+        measured.append((elapsed, endShare))
+        let first = measured[0]
+        if first.x == 0 { return Curve(leadIn: [], measured: measured) }
+        if first.x <= Self.leadInThreshold {
+            return Curve(leadIn: [], measured: [(0, 0)] + measured)
+        }
+        return Curve(leadIn: [(0, 0), first], measured: measured)
+    }
 
     private func drawTrajectory(_ group: Group, in rect: NSRect, now: Date, palette: DocksidePalette) {
         let width = rect.width, plotTop: CGFloat = 5, plotHeight: CGFloat = 60
@@ -508,31 +627,9 @@ final class UsageOverlayView: NSView {
         stroke(segment(NSPoint(x: x(elapsed), y: rect.minY + plotTop), NSPoint(x: x(elapsed), y: rect.minY + plotTop + plotHeight)),
                color: palette.border, width: 0.75)
 
-        /// One series against its own window: the measured points, then the current reading at that window's
-        /// elapsed time. A series that starts near the window start is solid from the left edge; one that
-        /// starts later gets a faint dashed lead-in, so a week tracked only since midweek never looks like a
-        /// ruler-straight solid line.
-        struct Curve {
-            var leadIn: [(Double, Double)]
-            var measured: [(Double, Double)]
-        }
         func curve(fable: Bool, _ reading: UsageReading, elapsed: Double, endShare: Double) -> Curve {
-            let saved = reading.resetsAt.flatMap { date in
-                history?.points(account: group.key, fable: fable, resetsAt: date, duration: reading.duration ?? duration,
-                                source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed))
-            } ?? []
-            var measured = saved.filter { $0.x >= 0 && $0.x < elapsed }
-            if let last = measured.last, last.x > 0, last.y == endShare,
-               (elapsed - last.x) * (reading.duration ?? duration) <= 1 {
-                measured.removeLast()
-            }
-            measured.append((elapsed, endShare))
-            let first = measured[0]
-            if first.x == 0 { return Curve(leadIn: [], measured: measured) }
-            if first.x <= Self.leadInThreshold {
-                return Curve(leadIn: [], measured: [(0, 0)] + measured)
-            }
-            return Curve(leadIn: [(0, 0), first], measured: measured)
+            trajectoryCurve(group, fable: fable, reading: reading, elapsed: elapsed, endShare: endShare,
+                            weekDuration: duration)
         }
         func path(_ points: [(Double, Double)]) -> NSBezierPath {
             let path = NSBezierPath()
@@ -603,26 +700,29 @@ final class UsageOverlayView: NSView {
 
     // MARK: Spark
 
-    private func drawSpark(_ status: SparkStatus, in rect: NSRect, now: Date, palette: DocksidePalette) {
+    private func drawSpark(_ rawStatus: SparkStatus, in rect: NSRect, now: Date, palette: DocksidePalette) {
+        let status = rawStatus.normalized(at: now)
         drawTile(rect, palette: palette)
         let top = rect.minY + 9
         let x = rect.minX + Self.inset
         let width = rect.width - 2 * Self.inset
         let live = isLive(status, at: now)
+        let lanes = SparkLanes(status, setting: sparkLanes)
+        let queued = lanes.extraWaiting
         drawTileHeader(icon: (nil, BubblePanel.AccountIcon.images[.spark]), name: "Spark", banked: 0,
                        digits: status.speedText ?? "--", unit: status.speedText != nil ? "tok/s" : nil,
-                       in: rect, top: top, palette: palette, dim: !live)
+                       in: rect, top: top, palette: palette, dim: !live, waiting: queued)
         // The last speed stays on screen, dimmed, while the Spark is offline or idle.
-        let rest = " · \(status.stateText(at: now)) · \(status.waiting) waiting"
-        drawSubtitle(bold: status.models.first ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
+        let rest = " · \(sparkStateText(status, at: now)) · \(queued) queued"
+        drawSubtitle(bold: status.shortModel ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
 
         let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
         let plot = NSRect(x: chart.minX, y: chart.minY + 5, width: width, height: 60)
         let peak = max(10, (sparkSamples.compactMap(\.value).max() ?? 0) * 1.15)
         drawMinuteChart(sparkSamples, now: now, range: 0...peak, in: plot, color: palette.spark, palette: palette,
-                        flipped: true, window: Self.sparkWindow, levels: [0, 1])
+                        flipped: true, window: TimeInterval(sparkMinutes * 60), levels: [0, 1])
         let label = NSFont.systemFont(ofSize: 8, weight: .medium)
-        line("−15 min", x: chart.minX, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary)
+        line(Self.axisLabel(sparkMinutes), x: chart.minX, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary)
         line("tok/s", x: chart.midX - 25, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary,
              alignment: .center)
         line("now", x: chart.maxX - 30, centerY: chart.minY + 72.5, width: 30, font: label, color: palette.tertiary,
@@ -631,10 +731,8 @@ final class UsageOverlayView: NSView {
         let small = NSFont.systemFont(ofSize: 10.5)
         var rowTop = chart.maxY
         line("Lanes", x: x, centerY: rowTop + 7.5, width: 30, font: small, color: palette.secondary)
-        let available = status.reachable && !status.isStale(at: now)
-        SparkDrawing.drawLaneRow(status, in: NSRect(x: x + 35, y: rowTop + 3.5, width: width - 35, height: 8), gap: 3,
-                                 shareGap: 4, rounded: theme == .glass || theme == .ticks, palette: palette,
-                                 running: available ? status.running : 0)
+        SparkDrawing.drawLaneRow(status, lanes: lanes, in: NSRect(x: x + 35, y: rowTop + 3.5, width: width - 35, height: 8),
+                                 gap: 3, rounded: theme == .glass || theme == .ticks, palette: palette)
         rowTop += 15
         let ours = min(status.lanesOurs, status.lanesTotal)
         line(status.lanesTotal == 0 ? "No lanes reported" : "\(ours) ours · \(status.lanesTotal - ours) shared",
@@ -649,7 +747,7 @@ final class UsageOverlayView: NSView {
              color: palette.tertiary)
     }
 
-    private func checkedText(_ status: SparkStatus, at now: Date) -> String {
+    func checkedText(_ status: SparkStatus, at now: Date) -> String {
         guard let checked = status.checkedAt else { return "Not checked yet" }
         let seconds = max(0, Int(now.timeIntervalSince(checked)))
         return seconds < 60 ? "Checked \(seconds) s ago" : "Checked \(seconds / 60) min ago"
@@ -657,7 +755,7 @@ final class UsageOverlayView: NSView {
 
     // MARK: Weekly resets timeline
 
-    private func resetBadges(now: Date) -> [(group: Group, hours: Double)] {
+    func resetBadges(now: Date) -> [(group: Group, hours: Double)] {
         groups.compactMap { group in
             guard let reading = group.weekly, reading.isWeekly || reading.duration == Self.week, reading.isCurrent(at: now),
                   let reset = reading.resetsAt else { return nil }
@@ -672,10 +770,10 @@ final class UsageOverlayView: NSView {
     }
 
     /// Badges are 20 points wide; two on one tier need at least this much between their centers.
-    private static let badgeSpacing: CGFloat = 22
-    private static let tierHeight: CGFloat = 22
+    static let badgeSpacing: CGFloat = 22
+    static let tierHeight: CGFloat = 22
     /// Extra top margin that lifts the axis clear of the caption when a top-tier badge sits under it.
-    private static let captionClearance: CGFloat = 10
+    static let captionClearance: CGFloat = 10
 
     private static func timelineCaption(_ palette: DocksidePalette?) -> NSAttributedString {
         NSAttributedString(string: "WEEKLY RESETS", attributes: [
@@ -685,14 +783,14 @@ final class UsageOverlayView: NSView {
 
     /// Every badge sits at its true time on the axis. Badges that would touch on one tier stack on the next
     /// tier up, still at their own time, so every stem stays vertical.
-    private struct TimelinePlan {
+    struct TimelinePlan {
         var xs: [CGFloat]
         var tiers: [Int]
         var tierCount: Int
         var captionClash: Bool
     }
 
-    private static func timelinePlan(stripWidth: CGFloat, hours: [Double]) -> TimelinePlan {
+    static func timelinePlan(stripWidth: CGFloat, hours: [Double]) -> TimelinePlan {
         let x0: CGFloat = 12, x1 = stripWidth - 12
         let xs = hours.map { min(x1, max(x0, x0 + (x1 - x0) * CGFloat($0 / 168))) }
         var tiers: [Int] = []
@@ -766,22 +864,23 @@ final class UsageOverlayView: NSView {
 
     // MARK: Text
 
-    private func isLive(_ status: SparkStatus, at now: Date) -> Bool {
-        status.reachable && status.running > 0 && !status.isStale(at: now)
+    func isLive(_ status: SparkStatus, at now: Date) -> Bool {
+        status.reachable && status.running > 0 && status.tps.map { $0.isFinite && $0 >= 0 } == true
+            && !status.isStale(at: now)
             && (status.tpsAt ?? status.checkedAt).map { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) } != false
     }
 
-    private static let dayHour = formatter("EEEj")
-    private static let dayTime = formatter("EEEjmm")
+    static let dayHour = formatter("EEEj")
+    static let dayTime = formatter("EEEjmm")
 
-    private static func formatter(_ template: String) -> DateFormatter {
+    static func formatter(_ template: String) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.setLocalizedDateFormatFromTemplate(template)
         return formatter
     }
 
     /// "full Fri 8 PM" when use at its current pace reaches 100% before the reset, else "lands 62%".
-    private func landingText(_ reading: UsageReading, at now: Date) -> String? {
+    func landingText(_ reading: UsageReading, at now: Date) -> String? {
         guard let used = reading.share(at: now), let elapsed = reading.pace(at: now), elapsed >= 0.02,
               let reset = reading.resetsAt, let duration = reading.duration else { return nil }
         let projected = used / elapsed
@@ -790,7 +889,7 @@ final class UsageOverlayView: NSView {
         return "full " + Self.dayHour.string(from: full)
     }
 
-    private func resetFooter(_ reading: UsageReading, at now: Date) -> String? {
+    func resetFooter(_ reading: UsageReading, at now: Date) -> String? {
         guard reading.isCurrent(at: now), let date = reading.resetsAt else { return nil }
         let at = Calendar.current.isDate(date, inSameDayAs: now)
             ? date.formatted(.dateTime.hour().minute()) : Self.dayTime.string(from: date)

@@ -43,7 +43,12 @@ final class SystemStatsView: NSView {
     private var hoverGeneration = 0
     private var hoverTimer: Timer?
     private var topAppsTimer: Timer?
-    private var topApps: [Metric: String] = [:]
+    private var topAppRows: [Metric: [StatsOverlayView.AppRow]] = [:]
+    private var closeTimer: Timer?
+    /// Where the pointer is; replaced in checks that cannot move the real one.
+    var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
+    /// The pointer position when the zoom last changed; a pointer that has not moved since is not leaving.
+    private var zoomPointer: NSPoint?
     private var occlusionObserver: NSObjectProtocol?
     private var displayOptionsObserver: NSObjectProtocol?
 
@@ -73,6 +78,10 @@ final class SystemStatsView: NSView {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.visibilityChanged() }
         }
+        hoverPanel.onHover = { [weak self] inside in
+            if inside { self?.closeTimer?.invalidate() } else { self?.scheduleHoverClose() }
+        }
+        hoverPanel.onZoomChange = { [weak self] in self?.hoverZoomChanged() }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -207,10 +216,57 @@ final class SystemStatsView: NSView {
         hoverGeneration += 1
         hoverTimer?.invalidate()
         hoverTimer = nil
+        closeTimer?.invalidate()
+        closeTimer = nil
+        zoomPointer = nil
         topAppsTimer?.invalidate()
         topAppsTimer = nil
-        topApps.removeAll()
+        topAppRows.removeAll()
         hoverPanel.orderOut(nil)
+    }
+
+    /// The pointer left the strip or the overlay: close after a beat unless it went back over either.
+    private func scheduleHoverClose() {
+        closeTimer?.invalidate()
+        guard hoverPanel.isVisible else { return }
+        closeTimer = Timer.scheduledTimer(withTimeInterval: 0.24, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closeHoverIfAway() }
+        }
+    }
+
+    /// A pointer still over the strip or the overlay keeps it open, as does one that has not moved since the
+    /// overlay changed size under it; only a pointer that has really left closes it.
+    private func closeHoverIfAway() {
+        guard hoverPanel.isVisible else { return }
+        let pointer = pointerLocation()
+        let strip = window.map { $0.convertToScreen(convert(bounds, to: nil)) } ?? .zero
+        if hoverPanel.frame.contains(pointer) || strip.contains(pointer) { return }
+        if let zoomPointer, zoomPointer == pointer {
+            closeTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.closeHoverIfAway() }
+            }
+            return
+        }
+        dismissHover()
+    }
+
+    /// The overlay changed size (zoom in, zoom out, or Esc). A pointer that was over the strip or overlay before the
+    /// resize keeps it open until the pointer moves; one already outside, or a close already pending, still dismisses.
+    private func hoverZoomChanged() {
+        let pointer = pointerLocation()
+        let strip = window.map { $0.convertToScreen(convert(bounds, to: nil)) } ?? .zero
+        if hoverPanel.frame.contains(pointer) || strip.contains(pointer) || zoomPointer == pointer {
+            zoomPointer = pointer
+            closeTimer?.invalidate()
+            closeTimer = nil
+        } else {
+            zoomPointer = nil
+            if closeTimer?.isValid != true { scheduleHoverClose() }
+        }
+        if hoverPanel.isVisible, let window, let location {
+            hoverPanel.place(at: window.convertPoint(toScreen: convert(NSPoint(x: bounds.midX, y: bounds.maxY), to: nil)),
+                             location: location)
+        }
     }
 
     private var availableForEffects: Bool {
@@ -758,8 +814,15 @@ final class SystemStatsView: NSView {
         .monospacedDigitSystemFont(ofSize: size, weight: weight)
     }
 
-    override func mouseEntered(with event: NSEvent) { beginHover() }
-    override func mouseExited(with event: NSEvent) { dismissHover() }
+    override func mouseEntered(with event: NSEvent) {
+        closeTimer?.invalidate()
+        beginHover()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard hoverPanel.isVisible else { return dismissHover() }
+        scheduleHoverClose()
+    }
 
     func beginHover() {
         guard hoverTimer == nil, !hoverPanel.isVisible, !metrics.isEmpty, stage != .hidden else { return }
@@ -784,15 +847,19 @@ final class SystemStatsView: NSView {
         let generation = hoverGeneration
         for metric in metrics where metric == .cpu || metric == .ram {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let text: String
+                let rows: [StatsOverlayView.AppRow]
                 if metric == .cpu {
-                    text = TopProcesses.topCPU().map { "\($0.name) (\(Int($0.percent.rounded()))%)" } ?? "Unavailable"
+                    rows = (TopProcesses.topCPUApps(limit: 5) ?? []).map {
+                        StatsOverlayView.AppRow(name: $0.name, value: $0.percent, text: "\(Int($0.percent.rounded()))%")
+                    }
                 } else {
-                    text = TopProcesses.topMemory().map { "\($0.name) (\(Self.gigabytes($0.bytes)))" } ?? "Unavailable"
+                    rows = (TopProcesses.topMemoryApps(limit: 5) ?? []).map {
+                        StatsOverlayView.AppRow(name: $0.name, value: Double($0.bytes), text: Self.gigabytes($0.bytes))
+                    }
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.hoverGeneration == generation, self.availableForEffects else { return }
-                    self.topApps[metric] = text
+                    self.topAppRows[metric] = rows
                     self.refreshHover()
                 }
             }
@@ -807,37 +874,80 @@ final class SystemStatsView: NSView {
         let palette = docksidePalette
         var tiles: [StatsOverlayView.Tile] = []
         var leaders: [(String, String)] = []
+        var detail = StatsOverlayView.Detail()
+        let physicalGB = Double(reading?.physicalMemoryBytes ?? 0) / 1_073_741_824
         for metric in metrics {
             let graph: [MinuteSamples<Double?>.Sample] = samples.map {
                 MinuteSamples<Double?>.Sample(at: $0.at, value: value(metric, in: $0.value))
             }
             let peak = graph.compactMap(\.value).max()
             let live = formatted(value(metric), for: metric)
-            let detail: String?
+            let detailText: String?
             if metric == .ram {
                 if let swap = reading?.swapUsedBytes {
                     let state = memory.isWriting ? "writing" : "idle"
-                    detail = "Swap \(Self.gigabytes(swap)) · \(state)"
+                    detailText = "Swap \(Self.gigabytes(swap)) · \(state)"
                 } else {
-                    detail = "Swap unavailable"
+                    detailText = "Swap unavailable"
                 }
             } else {
-                detail = nil
+                detailText = nil
             }
             let range = metric == .temperature ? Self.thermalFloor...SystemStatsTemperature.fullScale : 0...100
-            tiles.append(StatsOverlayView.Tile(title: metric == .temperature ? "Temperature" : metric.label,
-                                               live: live, peak: formatted(peak, for: metric), detail: detail,
-                                               samples: graph, range: range, color: accent(metric, palette: palette)))
+            let unit = temperatureUnit
+            let format: (Double) -> String
+            let axis: (Double) -> String
             switch metric {
-            case .cpu: leaders.append(("Top CPU", topApps[metric] ?? "Loading…"))
+            case .temperature:
+                format = { unit.formatted($0) }
+                axis = { unit.label($0) }
+            case .ram:
+                format = { String(format: "%.1f GB", $0 / 100 * physicalGB) }
+                axis = { String(format: "%.0f GB", $0 / 100 * physicalGB) }
+            case .cpu, .gpu:
+                format = { "\(Int($0.rounded()))%" }
+                axis = { "\(Int($0.rounded()))%" }
+            }
+            let latest = graph.last(where: { $0.value != nil })?.value
+            let current = value(metric)
+            let zoomLive = metric == .ram && physicalGB > 0 ? current.map(format) ?? live : live
+            let color = metric == .temperature ? latest.map(palette.thermal) ?? accent(metric, palette: palette)
+                : accent(metric, palette: palette)
+            tiles.append(StatsOverlayView.Tile(metric: metric, title: metric == .temperature ? "Temperature" : metric.label,
+                                               live: live, zoomLive: zoomLive, liveValue: current, peak: formatted(peak, for: metric),
+                                               detail: detailText, samples: graph, range: range, color: color,
+                                               format: format, axis: axis))
+            switch metric {
+            case .cpu:
+                let rows = topAppRows[metric]
+                detail.cpuApps = rows ?? []
+                leaders.append(("Top CPU", rows.map { $0.first.map { "\($0.name) (\($0.text))" } ?? "Unavailable" } ?? "Loading…"))
             case .gpu:
+                let apps = reading?.topGPUApps ?? []
+                detail.gpuApps = apps.map {
+                    StatsOverlayView.AppRow(name: $0.name, value: $0.percent, text: "\(Int($0.percent.rounded()))%")
+                }
                 let topGPU = reading?.topGPUApp.map { "\($0.name) (\(Int($0.percent.rounded()))%)" } ?? "Unavailable"
                 leaders.append(("Top GPU", topGPU))
-            case .ram: leaders.append(("Top RAM", topApps[metric] ?? "Loading…"))
-            case .temperature: break
+            case .ram:
+                let rows = topAppRows[metric]
+                detail.ramApps = rows ?? []
+                leaders.append(("Top RAM", rows.map { $0.first.map { "\($0.name) (\($0.text))" } ?? "Unavailable" } ?? "Loading…"))
+                // A failed memory sample leaves the split unavailable instead of reporting every byte free.
+                if let reading, reading.physicalMemoryBytes > 0, let percent = reading.memoryPercent, percent.isFinite {
+                    let used = UInt64(min(100, max(0, percent)) / 100 * Double(reading.physicalMemoryBytes))
+                    let compressed = min(used, reading.compressedBytes ?? 0)
+                    detail.memory = StatsOverlayView.MemorySplit(
+                        stage: memory.stageLabel, physical: reading.physicalMemoryBytes, appWired: used - compressed,
+                        compressed: compressed, free: reading.physicalMemoryBytes - min(reading.physicalMemoryBytes, used),
+                        swap: reading.swapUsedBytes, swapState: reading.swapUsedBytes == nil ? nil
+                            : memory.isWriting ? "writing" : "idle")
+                }
+            case .temperature:
+                detail.thermalCelsius = value(.temperature)
             }
         }
-        hoverPanel.show(tiles: tiles, apps: leaders, now: now, at: anchor, location: location)
+        hoverPanel.show(tiles: tiles, apps: leaders, detail: detail, now: now, at: anchor, location: location)
     }
 
     nonisolated private static func gigabytes(_ bytes: UInt64) -> String {

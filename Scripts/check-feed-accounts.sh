@@ -1730,6 +1730,155 @@ struct FeedAccountsCheck {
         assert(describe(codexWithSecondary(withoutDuration)) == "Codex 5h=4 Codex=10",
                "An absent duration must still use the documented secondary window")
         print("PASS malformed Ladder window metadata rejects only that window; malformed series data keeps valid windows")
+
+        // Optional account telemetry: verdict, headroom ratio, machine split and draw guard decode on their own,
+        // survive the cache round trip, and a malformed piece never touches the windows.
+        let telemetryReset = "2099-11-20T11:00:00Z"
+        let machineWindow = """
+        {"used":42.5,"tokens":9000000,"starts_at":"\(telemetryReset)","resets_at":"\(telemetryReset)",
+         "machines":{"laptop":{"tokens":6000000,"share":0.667,"percent":28.3},"mini":{"tokens":3000000,"share":0.333,"percent":14.2}},
+         "history":[{"starts_at":"\(telemetryReset)","resets_at":"\(telemetryReset)","used":55,"tokens":12000000},
+                    {"used":"bad","tokens":1},{"used":31.5,"tokens":8000000.0}]}
+        """
+        func telemetryAccount(_ extra: String) -> FeedAccount {
+            let json = """
+            {"accounts":[{"family":"claude","key":"main","label":"Sample seat","source":"fixture",
+              "seven_day":{"used":30,"resets_at":"\(telemetryReset)"},\(extra)}]}
+            """
+            return try! JSONDecoder().decode(UsageFeed.self, from: Data(json.utf8)).accounts[0]
+        }
+        let rich = telemetryAccount("""
+            "verdict":"back_off","reason":"0.3 days ahead","r":0.62,"age_seconds":132.0,
+            "machine_usage":{"seven_day":\(machineWindow),"five_hour":\(machineWindow)},
+            "draw_guard":{"allowed":false,"need":null,"sweep":true,"sweep_hours":24,"five_hour_max":50.0,
+              "reserve_for":["mini",7,"laptop"],"hours_left":16.17}
+            """)
+        let info = rich.telemetry
+        assert(info?.verdict == "back_off" && info?.verdictTitle == "Back off" && info?.headroomRatio == 0.62
+               && info?.ageSeconds == 132 && info?.reason == "0.3 days ahead", "Telemetry scalars must decode: \(String(describing: info))")
+        let week = info?.machineUsage?.sevenDay
+        assert(week?.used == 42.5 && week?.tokens == 9_000_000 && week?.machines.map(\.name) == ["laptop", "mini"]
+               && week?.machines.first?.share == 0.667, "Machines must sort by share, largest first")
+        assert(week?.history.map(\.used) == [55, 31.5] && week?.history.last?.tokens == 8_000_000,
+               "A malformed past window is dropped alone and a decimal token count decodes")
+        assert(info?.drawGuard?.allowed == false && info?.drawGuard?.sweep == true && info?.drawGuard?.reserveFor == ["mini", "laptop"]
+               && info?.drawGuard?.hoursLeft == 16.17 && info?.drawGuard?.fiveHourMax == 50, "Draw guard must decode, dropping bad list items")
+        let alias = telemetryAccount("\"spare_draw\":{\"allowed\":true,\"hours_left\":3}")
+        assert(alias.telemetry?.drawGuard?.allowed == true && alias.telemetry?.drawGuard?.hoursLeft == 3,
+               "The feed's alternate draw key must decode as the draw guard")
+        let cachedTelemetry = try! JSONDecoder().decode(FeedAccount.self, from: JSONEncoder().encode(rich))
+        assert(cachedTelemetry.telemetry == info, "The cache must keep the telemetry")
+        let broken = telemetryAccount("""
+            "verdict":7,"r":"bad","machine_usage":"bad","draw_guard":{"allowed":"yes"}
+            """)
+        assert(broken.windows?.first { $0.label == "week" }?.used == 30 && broken.telemetry?.machineUsage == nil
+               && broken.telemetry?.drawGuard == nil && broken.telemetry?.headroomRatio == nil,
+               "Malformed telemetry must leave the windows and the rest of the account intact")
+        let bare = try! JSONDecoder().decode(UsageFeed.self, from: Data("""
+            {"accounts":[{"family":"claude","key":"main","label":"Sample seat",
+              "seven_day":{"used":30,"resets_at":"\(telemetryReset)"}}]}
+            """.utf8)).accounts[0]
+        assert(bare.telemetry == nil, "An account with no source, age or other telemetry carries none")
+        assert(telemetryAccount("\"label2\":1").telemetry?.source == "fixture"
+               && telemetryAccount("\"label2\":1").telemetry?.verdict == nil, "A source alone is kept without any verdict")
+        let telemetryReadings = UsageClient.feedReadings(from: [rich], names: ["Sample seat"])
+        assert(telemetryReadings.allSatisfy { $0.telemetry == info }, "Every reading of the account must carry its telemetry")
+        print("PASS account telemetry decodes verdict, ratio, machine split and draw guard, round-trips the cache, and stays isolated from the windows")
+        // v0.7.3 repairs: a non-string source never discards windows, out-of-range telemetry never reaches the cache,
+        // and the cached age keeps counting from the moment it was received.
+        for source in ["7", "true", "{\"a\":1}", "[1,2]"] {
+            let payload = """
+            {"accounts":[{"family":"codex","key":"codex","source":\(source),
+              "primary":{"used":4,"resets_at":"\(telemetryReset)","duration_mins":300},
+              "secondary":{"used":10,"resets_at":"\(telemetryReset)","duration_mins":10080}}]}
+            """
+            assert(describe(UsageClient.feedReadings(from: accounts(payload), names: ["Codex"])) == "Codex 5h=4 Codex=10",
+                   "A non-string source (\(source)) must keep the account's valid windows")
+        }
+        let nullSource = """
+        {"accounts":[{"family":"codex","key":"codex","source":null,
+          "primary":{"used":4,"resets_at":"\(telemetryReset)","duration_mins":300}}]}
+        """
+        assert(!describe(UsageClient.feedReadings(from: accounts(nullSource), names: ["Codex"])).contains("5h=4"),
+               "A null source is still no reading")
+        let numericSource = try! JSONDecoder().decode(UsageFeed.self, from: Data("""
+            {"accounts":[{"family":"claude","key":"main","label":"Sample seat","source":7,"age_seconds":42,
+              "seven_day":{"used":30,"resets_at":"\(telemetryReset)"}}]}
+            """.utf8)).accounts[0]
+        assert(numericSource.windows?.first { $0.label == "week" }?.used == 30 && numericSource.telemetry?.ageSeconds == 42
+               && numericSource.telemetry?.source == nil, "A numeric source keeps the windows and the age")
+        let sourceAge = telemetryAccount("\"age_seconds\":42")
+        assert(sourceAge.telemetry?.source == "fixture" && sourceAge.telemetry?.ageSeconds == 42 && sourceAge.telemetry?.hasDetail == true,
+               "A source and an age alone are kept for the zoomed footer")
+        let received = sourceAge.telemetry!.observedAt!
+        let cachedAge = try! JSONDecoder().decode(FeedAccount.self, from: JSONEncoder().encode(sourceAge))
+        assert(cachedAge.telemetry?.observedAt == received && cachedAge.telemetry?.age(at: received.addingTimeInterval(90)) == 132
+               && cachedAge.telemetry?.age(at: received.addingTimeInterval(-90)) == 42,
+               "The cached age counts up from its receipt and never runs backward")
+        let noAgeFirst = telemetryAccount("\"verdict\":\"ok\"")
+        let noAgeSecond = telemetryAccount("\"verdict\":\"ok\"")
+        assert(noAgeFirst.telemetry?.observedAt == nil && noAgeFirst.telemetry == noAgeSecond.telemetry,
+               "An account without age_seconds is not timestamped, so unchanged polls compare equal")
+        let hugeAge = telemetryAccount("\"age_seconds\":9223372036854775807")
+        assert(hugeAge.telemetry?.ageSeconds == nil && hugeAge.telemetry?.observedAt == nil,
+               "Int.max age_seconds is rejected at decode")
+        assert(AccountTelemetry(ageSeconds: Int.max, observedAt: received).age(at: received.addingTimeInterval(60)) == Int.max,
+               "Direct Int.max age addition saturates instead of trapping")
+        let derived = telemetryAccount("""
+            "machine_usage":{"seven_day":{"used":40,"tokens":1000,"machines":{"laptop":{"tokens":500,"share":0.5}}}},
+            "draw_guard":{"allowed":true,"reserve":150,"five_hour_max":120}
+            """)
+        let derivedLaptop = derived.telemetry?.machineUsage?.sevenDay?.machines.first
+        assert(derivedLaptop?.share == 0.5 && derivedLaptop?.percent == 20,
+               "A missing machine percent derives from share * window.used: \(String(describing: derivedLaptop))")
+        assert(derived.telemetry?.drawGuard?.reserve == nil && derived.telemetry?.drawGuard?.fiveHourMax == nil,
+               "Draw guard percentages above 105 are rejected")
+
+        let hostile = telemetryAccount("""
+            "r":1e308,"age_seconds":-5,
+            "machine_usage":{"seven_day":{"used":1e20,"tokens":-1,
+              "machines":{"a":{"tokens":1,"share":1e308,"percent":1e308},"b":{"tokens":2,"share":0.5},"c":{"tokens":3,"share":-1,"percent":5}},
+              "history":[{"used":1e20,"tokens":1},{"used":100.1,"tokens":2},{"used":-3,"tokens":3},{"used":105.5,"tokens":4},
+                         {"used":50,"tokens":5}]}},
+            "draw_guard":{"allowed":true,"reserve":1e308,"hours_left":-1,"sweep_hours":2,"five_hour_max":1e20}
+            """)
+        let hostileWeek = hostile.telemetry?.machineUsage?.sevenDay
+        assert(hostile.windows?.first { $0.label == "week" }?.used == 30 && hostile.telemetry?.headroomRatio == nil
+               && hostile.telemetry?.ageSeconds == nil, "Out-of-range scalars are dropped, the windows stay")
+        assert(hostileWeek?.used == nil && hostileWeek?.tokens == 0 && hostileWeek?.machines.map(\.name) == ["b"]
+               && hostileWeek?.machines.first?.percent == nil && hostileWeek?.history.map(\.used) == [100, 50],
+               "Only valid shares and past windows survive, and missing window usage omits machine percent: \(String(describing: hostileWeek))")
+        let hostileGuard = hostile.telemetry?.drawGuard
+        assert(hostileGuard?.reserve == nil && hostileGuard?.hoursLeft == nil && hostileGuard?.fiveHourMax == nil
+               && hostileGuard?.sweepHours == 2, "Draw guard measures must be finite and non-negative")
+        let cacheDirectory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+            .appendingPathComponent("hostile-cache", isDirectory: true)
+        let cacheFile = cacheDirectory.appendingPathComponent("last-feed.json")
+        let cacheEndpoint = URL(string: "https://example.invalid/api/usage")!
+        _ = FeedCache(file: cacheFile).save(accounts: [hostile, rich], spark: nil, for: cacheEndpoint)
+        let reloaded = FeedCache(file: cacheFile).load(for: cacheEndpoint)
+        assert(reloaded?.accounts.count == 2 && reloaded?.accounts.first?.telemetry == hostile.telemetry,
+               "A feed with hostile numbers must still be saved to the cache")
+
+        let sparkTime = UsageDate.format(Date())
+        let wildSpark = try! JSONDecoder().decode(SparkStatus.self, from: Data("""
+            {"reachable":true,"models":["m"],"tps":1e20,"checked_at":"\(sparkTime)","running":9223372036854775807,
+             "waiting":9223372036854775807,"lanes_total":1e20,"lanes_ours":-3}
+            """.utf8))
+        assert(wildSpark.tps == nil && wildSpark.running == 100_000 && wildSpark.waiting == 100_000
+               && wildSpark.lanesTotal == 100_000 && wildSpark.lanesOurs == 0, "Spark counts clamp and an absurd speed drops")
+        let wildLanes = SparkLanes(wildSpark, setting: 0, running: Int.max)
+        assert(wildLanes.lit == 12 && wildLanes.extraWaiting == 100_000 + 99_988, "Lane math cannot overflow: \(wildLanes)")
+        let staleSpark = try! JSONDecoder().decode(SparkStatus.self, from: Data("""
+            {"reachable":true,"models":["m"],"tps":30,"checked_at":"\(UsageDate.format(Date().addingTimeInterval(-400)))",
+             "running":3,"waiting":5,"lanes_total":6}
+            """.utf8))
+        let staleLanes = SparkLanes(staleSpark.normalized(at: Date()), setting: 0)
+        assert(staleLanes.lit == 0 && staleLanes.extraWaiting == 0 && staleSpark.staleAt != nil && staleSpark.reachable,
+               "A stale Spark shows no busy lanes and no queue")
+        _ = try! JSONEncoder().encode(FeedCache.Snapshot(endpoint: Data(), accounts: [hostile], spark: wildSpark))
+        print("PASS non-string source keeps windows; hostile telemetry and Spark numbers are dropped or clamped, never trap, and cache; cached age counts up; stale Spark clears")
+
         print("Feed account checks passed")
     }
 }
