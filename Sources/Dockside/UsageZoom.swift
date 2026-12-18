@@ -47,33 +47,57 @@ extension UsageOverlayView {
         }
     }
 
-    func zoomTo(_ target: Zoom) {
+    /// Zooms into `target`; `origin` is the clicked tile or badge (in this view) the card grows from.
+    func zoomTo(_ target: Zoom, from origin: NSRect? = nil, isBadge: Bool = false) {
         guard isZoomAvailable(target), zoom != target else { return }
-        setZoom(target)
+        onZoomWillOpen?()
+        zoomOpenedFromBadge = isBadge
+        setZoom(target, origin: origin)
     }
 
     func exitZoom() {
         guard zoom != nil else { return }
-        setZoom(nil)
+        setZoom(nil, origin: nil)
     }
 
-    /// Leaves the zoom without telling the owner; used while the overlay hides.
+    /// Leaves the zoom without telling the owner or animating; used while the overlay hides.
     func resetZoom() {
+        transition.cancel()
+        zoomCanvas = nil
+        zoomOpenedFromBadge = false
         guard zoom != nil else { return }
         applyZoom(nil)
     }
 
-    private func setZoom(_ target: Zoom?) {
-        applyZoom(target)
-        onZoomChange?()
+    private func setZoom(_ target: Zoom?, origin: NSRect?) {
+        let leaving = zoom
+        let preferBadge = target == nil ? zoomOpenedFromBadge : false
+        transition.run(zoomingIn: target != nil, origin: { [self] in
+            origin ?? tileRect(for: target ?? leaving, preferBadge: preferBadge)
+        }, change: {
+            applyZoom(target)
+            onZoomChange?()
+        })
+        if target == nil { zoomOpenedFromBadge = false }
+    }
+
+    /// The overview tile or badge for `target`, read while the card shows the overview.
+    private func tileRect(for target: Zoom?, preferBadge: Bool = false) -> NSRect? {
+        guard let target, zoom == nil else { return nil }
+        let targets = zoomTargets()
+        if preferBadge, let badge = targets.first(where: { $0.zoom == target && $0.isBadge }) { return badge.rect }
+        return targets.first { $0.zoom == target && !$0.isBadge }?.rect
     }
 
     private func applyZoom(_ target: Zoom?) {
+        if target != nil, zoomCanvas == nil {
+            zoomCanvas = frame.width > 0 && frame.height > 0 ? frame.size : fit(maxWidth: zoomWidthLimit)
+        }
         zoom = target
         hoverTarget = nil
         scrub = nil
         configRect = nil
-        let size = fit(maxWidth: Self.zoomWidth)
+        let size = fit(maxWidth: zoomWidthLimit)
         if frame.size != size { setFrameSize(size) }
         needsDisplay = true
     }
@@ -152,7 +176,7 @@ extension UsageOverlayView {
         let targets = zoomTargets()
         if let hit = targets.first(where: { $0.isBadge && $0.rect.insetBy(dx: -2, dy: -2).contains(point) })
             ?? targets.first(where: { !$0.isBadge && $0.rect.contains(point) }) {
-            zoomTo(hit.zoom)
+            zoomTo(hit.zoom, from: hit.rect, isBadge: hit.isBadge)
         }
     }
 
@@ -169,7 +193,22 @@ extension UsageOverlayView {
 
     // MARK: Size
 
+    /// The zoom's size: its own content, but never smaller than the overview it opened from, so the panel keeps its
+    /// size and place and only the card inside it changes.
     func zoomSize(_ zoom: Zoom, maxWidth: CGFloat) -> NSSize {
+        let natural = zoomNaturalSize(zoom, maxWidth: maxWidth)
+        guard let canvas = zoomCanvas else { return natural }
+        return NSSize(width: min(maxWidth, max(natural.width, canvas.width)),
+                      height: max(natural.height, min(canvas.height, zoomHeightLimit)))
+    }
+
+    /// The panel's visible height: the overview's own height, clamped to the screen, kept while open.
+    func viewportHeight(maxHeight: CGFloat) -> CGFloat {
+        if let zoomCanvas { return min(zoomCanvas.height, maxHeight) }
+        return min(frame.height, maxHeight)
+    }
+
+    private func zoomNaturalSize(_ zoom: Zoom, maxWidth: CGFloat) -> NSSize {
         let now = self.now ?? Date()
         let left: CGFloat, rail: CGFloat
         switch zoom {
@@ -182,11 +221,27 @@ extension UsageOverlayView {
             left = sparkLeftHeight(spark, now: now)
             rail = Self.railHeight(sparkCards(spark, now: now, palette: docksidePalette))
         }
-        return NSSize(width: min(maxWidth, Self.zoomWidth), height: Self.zoomBodyTop + max(left, rail) + 10 + 14 + 14)
+        return NSSize(width: min(maxWidth, Self.zoomWidth), height: Self.zoomBodyTop + max(left, rail) + Self.zoomBottom)
     }
 
+    /// Space under the body for the footer line.
+    static let zoomBottom: CGFloat = 38
+
+    /// Body height the current canvas gives the zoom, below the header and above the footer.
+    private var zoomBodyHeight: CGFloat { max(0, bounds.height - Self.zoomBodyTop - Self.zoomBottom) }
+
+    private func zoomLeftHeight(_ zoom: Zoom) -> CGFloat {
+        let now = self.now ?? Date()
+        switch zoom {
+        case .account(let key): return groups.first { $0.key == key }.map(accountLeftHeight) ?? 0
+        case .spark: return spark.map { sparkLeftHeight($0, now: now) } ?? 0
+        }
+    }
+
+    /// The chart, stretched by whatever height the canvas has beyond the left column's own content.
     func zoomChart(_ zoom: Zoom) -> NSRect {
-        NSRect(x: Self.padding, y: Self.zoomBodyTop, width: Self.zoomLeft, height: Self.zoomChartHeight)
+        let extra = max(0, zoomBodyHeight - zoomLeftHeight(zoom))
+        return NSRect(x: Self.padding, y: Self.zoomBodyTop, width: Self.zoomLeft, height: Self.zoomChartHeight + extra)
     }
 
     // MARK: Text helpers
@@ -324,10 +379,12 @@ extension UsageOverlayView {
         cards.reduce(0) { $0 + $1.body + cardChrome } + CGFloat(max(0, cards.count - 1)) * 8
     }
 
+    /// The cards share any height the canvas has beyond their own, so the rail ends where the left column does.
     private func drawRail(_ cards: [RailCard], x: CGFloat, top: CGFloat, width: CGFloat, palette: DocksidePalette) {
         var y = top
+        let slack = max(0, zoomBodyHeight - Self.railHeight(cards)) / CGFloat(max(1, cards.count))
         for card in cards {
-            let rect = NSRect(x: x, y: y, width: width, height: card.body + Self.cardChrome)
+            let rect = NSRect(x: x, y: y, width: width, height: card.body + Self.cardChrome + slack)
             let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.25, dy: 0.25), xRadius: 10, yRadius: 10)
             palette.tile.setFill()
             path.fill()
@@ -569,8 +626,7 @@ extension UsageOverlayView {
         let cards = accountCards(group, now: now, palette: palette)
         drawRail(cards, x: railX, top: top, width: bounds.width - pad - railX, palette: palette)
 
-        let bodyBottom = top + max(accountLeftHeight(group), Self.railHeight(cards))
-        drawFooter(accountFooterText(group, now: now), exit: "back to all", y: bodyBottom + 17, palette: palette)
+        drawFooter(accountFooterText(group, now: now), exit: "back to all", y: bounds.height - 21, palette: palette)
         if let scrub, let tip = accountScrub(group, in: chart, at: scrub, now: now, palette: palette) {
             drawScrub(tip, in: chart, palette: palette)
         }
@@ -991,8 +1047,7 @@ extension UsageOverlayView {
         let railX = pad + Self.zoomLeft + Self.zoomColumnGap
         let cards = sparkCards(status, now: now, palette: palette)
         drawRail(cards, x: railX, top: top, width: bounds.width - pad - railX, palette: palette)
-        let bodyBottom = top + max(sparkLeftHeight(status, now: now), Self.railHeight(cards))
-        drawFooter(checkedText(status, at: now) + " · Sparks feed", exit: "back to all", y: bodyBottom + 17, palette: palette)
+        drawFooter(checkedText(status, at: now) + " · Sparks feed", exit: "back to all", y: bounds.height - 21, palette: palette)
         if let scrub, let tip = sparkScrub(status, figures: figures, in: chart, at: scrub, now: now, palette: palette) {
             drawScrub(tip, in: chart, palette: palette)
         }
