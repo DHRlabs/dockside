@@ -1,42 +1,62 @@
 import AppKit
 
-/// Click-to-zoom for the System Stats overlay: a tile opens a 560-point split-telemetry view with a 60-second
-/// chart and summary strip on the left and a breakdown of the real readings Dockside takes on the right.
+/// Click-to-zoom for the System Stats overlay: a tile opens a split-telemetry view with a 60-second chart and
+/// summary strip on the left and a breakdown of the real readings Dockside takes on the right. The overlay is
+/// 520 points wide in both views and keeps one height, so the panel itself never changes.
 extension StatsOverlayView {
-    static let zoomWidth: CGFloat = 560
+    static let panelWidth: CGFloat = 520
     static let zoomPad: CGFloat = 12
-    static let zoomLeft: CGFloat = 316
+    static let zoomLeft: CGFloat = 296
     static let zoomColumnGap: CGFloat = 12
-    static let zoomChartSize = NSSize(width: 304, height: 188)
     static let zoomBodyTop: CGFloat = 46
-    static let zoomBodyHeight: CGFloat = 240
+    /// Space under the body for the footer line.
+    static let zoomBottom: CGFloat = 36
+    /// The body height the zoom needs at least: the 188-point chart and 44-point summary strip with their gaps.
+    static let zoomMinBody: CGFloat = 240
+    static let zoomMinHeight: CGFloat = zoomBodyTop + zoomMinBody + zoomBottom
+    static let zoomChartMinHeight: CGFloat = 188
     /// The footer note: System Stats polls every 2 seconds.
     static let samplingNote = "One reading every 2 s"
 
     // MARK: Zoom state
 
-    func zoomTo(_ metric: SystemStatsView.Metric) {
+    func zoomTo(_ metric: SystemStatsView.Metric, from origin: NSRect? = nil) {
         guard zoom != metric, tiles.contains(where: { $0.metric == metric }) else { return }
-        zoom = metric
-        resetPointer()
-        resize()
-        onZoomChange?()
+        let leaving = zoom
+        transition.run(zoomingIn: true, origin: { [self] in origin ?? tileRect(for: metric, leaving: leaving) }, change: {
+            if zoomCanvas == nil { zoomCanvas = zoom == nil ? preferredSize : frame.size }
+            zoom = metric
+            resetPointer()
+            resize()
+            onZoomChange?()
+        })
     }
 
     func exitZoom() {
-        guard zoom != nil else { return }
-        zoom = nil
-        resetPointer()
-        resize()
-        onZoomChange?()
+        guard let leaving = zoom else { return }
+        transition.run(zoomingIn: false, origin: { [self] in tileRect(for: leaving, leaving: nil) }, change: {
+            zoom = nil
+            zoomCanvas = nil
+            resetPointer()
+            resize()
+            onZoomChange?()
+        })
     }
 
-    /// Leaves the zoom without telling the owner; used while the overlay hides.
+    /// Leaves the zoom without telling the owner or animating; used while the overlay hides.
     func resetZoom() {
+        transition.cancel()
         guard zoom != nil else { return }
         zoom = nil
+        zoomCanvas = nil
         resetPointer()
         resize()
+    }
+
+    /// The overview tile for `metric`, read while the card shows the overview.
+    private func tileRect(for metric: SystemStatsView.Metric, leaving: SystemStatsView.Metric?) -> NSRect? {
+        guard zoom == nil, leaving == nil, let index = tiles.firstIndex(where: { $0.metric == metric }) else { return nil }
+        return tileRect(at: index)
     }
 
     private func resetPointer() {
@@ -51,17 +71,18 @@ extension StatsOverlayView {
         needsDisplay = true
     }
 
-    func zoomSize(_ metric: SystemStatsView.Metric) -> NSSize {
-        NSSize(width: Self.zoomWidth, height: Self.zoomBodyTop + Self.zoomBodyHeight + 10 + 14 + 12)
-    }
+    /// Body height the canvas gives the zoom, between the header and the footer.
+    private var zoomBodyHeight: CGFloat { max(Self.zoomMinBody, bounds.height - Self.zoomBodyTop - Self.zoomBottom) }
 
     var backRect: NSRect {
         let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
         return NSRect(x: pad, y: 10, width: ceil(textSize("← All stats", font: font).width) + 22, height: 24)
     }
 
+    /// The chart takes the height the body has beyond the summary strip, so the strip sits at the body's bottom.
     var chartRect: NSRect {
-        NSRect(x: pad, y: Self.zoomBodyTop, width: Self.zoomChartSize.width, height: Self.zoomChartSize.height)
+        NSRect(x: pad, y: Self.zoomBodyTop, width: Self.zoomLeft,
+               height: Self.zoomChartMinHeight + zoomBodyHeight - Self.zoomMinBody)
     }
 
     // MARK: Pointer
@@ -90,7 +111,9 @@ extension StatsOverlayView {
             if backRect.contains(point) { exitZoom() }
             return
         }
-        if let index = tiles.indices.first(where: { tileRect(at: $0).contains(point) }) { zoomTo(tiles[index].metric) }
+        if let index = tiles.indices.first(where: { tileRect(at: $0).contains(point) }) {
+            zoomTo(tiles[index].metric, from: tileRect(at: index))
+        }
     }
 
     // MARK: Drawing
@@ -153,7 +176,7 @@ extension StatsOverlayView {
         }
 
         let railX = pad + Self.zoomLeft + Self.zoomColumnGap
-        let rail = NSRect(x: railX, y: Self.zoomBodyTop, width: bounds.width - pad - railX, height: Self.zoomBodyHeight)
+        let rail = NSRect(x: railX, y: Self.zoomBodyTop, width: bounds.width - pad - railX, height: zoomBodyHeight)
         let card = NSBezierPath(roundedRect: rail.insetBy(dx: 0.25, dy: 0.25), xRadius: 10, yRadius: 10)
         palette.tile.setFill()
         card.fill()
@@ -162,7 +185,7 @@ extension StatsOverlayView {
         card.stroke()
         drawBreakdown(tile, in: rail.insetBy(dx: 10, dy: 9), palette: palette)
 
-        let footY = Self.zoomBodyTop + Self.zoomBodyHeight + 17
+        let footY = bounds.height - 19
         let font = NSFont.systemFont(ofSize: 10)
         let exit = "all stats"
         let exitWidth = ceil(textSize(exit, font: font).width)
@@ -248,7 +271,7 @@ extension StatsOverlayView {
         if tile.metric == .temperature {
             drawThermalCurve(tile, in: area, palette: palette)
         } else {
-            drawMinuteChart(tile.samples, now: now, range: tile.range, in: area, color: tile.color, palette: palette,
+            drawMinuteChart(tile.samples, now: now, range: tile.range, in: area, color: tile.color(palette), palette: palette,
                             flipped: true, levels: [])
         }
         let valid = tile.samples.filter { sample in
@@ -266,7 +289,7 @@ extension StatsOverlayView {
         if let last = valid.last, let value = last.value {
             let dot = NSBezierPath(ovalIn: NSRect(x: plot.x(age: now.timeIntervalSince(last.at)) - 3.6, y: y(level(tile, value)) - 3.6,
                                                   width: 7.2, height: 7.2))
-            tile.color.setFill()
+            tile.color(palette).setFill()
             dot.fill()
             palette.primary.setStroke()
             dot.lineWidth = 1
@@ -323,9 +346,9 @@ extension StatsOverlayView {
         var lines = [TooltipLine(color: nil, label: seconds == 0 ? "now" : "−\(seconds) s", value: nil)]
         guard let value = nearest.value, value.isFinite else {
             lines.append(TooltipLine(color: nil, label: "No reading", value: nil))
-            return (lines, point.x, rect.midY, tile.color)
+            return (lines, point.x, rect.midY, tile.color(palette))
         }
-        let color = tile.metric == .temperature ? palette.thermal(value) : tile.color
+        let color = tile.metric == .temperature ? palette.thermal(value) : tile.color(palette)
         lines.append(TooltipLine(color: color, label: tile.title, value: tile.format(value)))
         return (lines, plot.x(age: now.timeIntervalSince(nearest.at)), plot.y1 - level(tile, value) * (plot.y1 - plot.y0), color)
     }
@@ -345,7 +368,7 @@ extension StatsOverlayView {
                 stroke(NSPoint(x: rect.minX, y: centerY - 10.5), NSPoint(x: rect.maxX, y: centerY - 10.5), color: palette.border,
                        width: 0.5)
             }
-            let barWidth: CGFloat = 52, valueWidth: CGFloat = 46
+            let barWidth: CGFloat = rect.width > 190 ? 52 : 36, valueWidth: CGFloat = 46
             line(row.name, x: rect.minX, centerY: centerY, width: rect.width - barWidth - valueWidth - 12,
                  font: .systemFont(ofSize: 11), color: palette.primary)
             let bar = NSRect(x: rect.maxX - valueWidth - 6 - barWidth, y: centerY - 2.5, width: barWidth, height: 5)
@@ -389,11 +412,11 @@ extension StatsOverlayView {
         switch tile.metric {
         case .cpu:
             cap("Top CPU apps", trailing: "grouped by name", x: rect.minX, y: rect.minY, width: rect.width, palette: palette)
-            appRows(detail.cpuApps, color: tile.color, in: NSRect(x: rect.minX, y: rect.minY + 20, width: rect.width,
+            appRows(detail.cpuApps, color: tile.color(palette), in: NSRect(x: rect.minX, y: rect.minY + 20, width: rect.width,
                                                                   height: rect.height - 20), empty: "Loading…", palette: palette)
         case .gpu:
             cap("Top GPU apps", trailing: "grouped by name", x: rect.minX, y: rect.minY, width: rect.width, palette: palette)
-            appRows(detail.gpuApps, color: tile.color, in: NSRect(x: rect.minX, y: rect.minY + 20, width: rect.width,
+            appRows(detail.gpuApps, color: tile.color(palette), in: NSRect(x: rect.minX, y: rect.minY + 20, width: rect.width,
                                                                   height: rect.height - 20), empty: "No GPU app activity",
                     palette: palette)
         case .ram: drawMemoryBreakdown(tile, in: rect, palette: palette)
@@ -455,7 +478,7 @@ extension StatsOverlayView {
         line(tile.axis(low), x: rect.minX, centerY: band.maxY + 9, width: 40, font: labelFont, color: palette.tertiary)
         line("cool", x: rect.minX + rect.width * 0.25, centerY: band.maxY + 9, width: 36, font: labelFont, color: palette.tertiary)
         line("warm", x: rect.minX + rect.width * 0.5, centerY: band.maxY + 9, width: 36, font: labelFont, color: palette.tertiary)
-        line("hot", x: rect.minX + rect.width * 0.72, centerY: band.maxY + 9, width: 30, font: labelFont, color: palette.tertiary)
+        line("hot", x: rect.minX + rect.width * 0.70, centerY: band.maxY + 9, width: 30, font: labelFont, color: palette.tertiary)
         line(tile.axis(high), x: rect.maxX - 40, centerY: band.maxY + 9, width: 40, font: labelFont, color: palette.tertiary,
              alignment: .right)
         guard let celsius = detail.thermalCelsius else {

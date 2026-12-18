@@ -871,7 +871,6 @@ final class SystemStatsView: NSView {
         let anchor = window.convertPoint(toScreen: convert(NSPoint(x: bounds.midX, y: bounds.maxY), to: nil))
         let now = reading?.sampledAt ?? Date()
         let samples = history.samples(at: now)
-        let palette = docksidePalette
         var tiles: [StatsOverlayView.Tile] = []
         var leaders: [(String, String)] = []
         var detail = StatsOverlayView.Detail()
@@ -911,11 +910,13 @@ final class SystemStatsView: NSView {
             let latest = graph.last(where: { $0.value != nil })?.value
             let current = value(metric)
             let zoomLive = metric == .ram && physicalGB > 0 ? current.map(format) ?? live : live
-            let color = metric == .temperature ? latest.map(palette.thermal) ?? accent(metric, palette: palette)
-                : accent(metric, palette: palette)
+            func accentColor(_ palette: DocksidePalette) -> NSColor {
+                metric == .temperature ? latest.map(palette.thermal) ?? accent(metric, palette: palette) : accent(metric, palette: palette)
+            }
+            let lightColor = accentColor(DocksidePalette(dark: false)), darkColor = accentColor(DocksidePalette(dark: true))
             tiles.append(StatsOverlayView.Tile(metric: metric, title: metric == .temperature ? "Temperature" : metric.label,
                                                live: live, zoomLive: zoomLive, liveValue: current, peak: formatted(peak, for: metric),
-                                               detail: detailText, samples: graph, range: range, color: color,
+                                               detail: detailText, samples: graph, range: range, color: { $0.dark ? darkColor : lightColor },
                                                format: format, axis: axis))
             switch metric {
             case .cpu:

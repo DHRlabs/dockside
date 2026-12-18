@@ -13,6 +13,7 @@ extension BubblePanel {
 
 extension SystemStatsView {
     fileprivate var statsOverlay: StatsHoverPanel { hoverPanel }
+    fileprivate var lastSampleTime: Date? { reading?.sampledAt }
     fileprivate var historySampleCount: Int { history.samples(at: reading?.sampledAt ?? Date()).count }
     fileprivate var pendingHover: Bool { hoverTimer != nil }
     fileprivate var topAppsRefresh: Timer? { topAppsTimer }
@@ -49,6 +50,7 @@ private enum OverlaySettingsCheck {
                 verifySparkOverlay()
                 try verifySplitLanes()
                 try await verifySplitZoom()
+                try await verifyFixedViewportZoom()
                 try await verifyV073Repairs()
                 try verifyRound2()
                 verifyLightTextContrast()
@@ -404,7 +406,7 @@ private enum OverlaySettingsCheck {
         card.now = now
         panel.update([week, fiveHour])
         card.frame.size = card.fit(maxWidth: 1000)
-        precondition(card.bounds.width == 476, "\(card.bounds.width)")
+        precondition(card.bounds.width == 644, "A one-row overview is as wide as the zoom: \(card.bounds.width)")
         let spoken = card.accessibilityValue() as? String ?? ""
         precondition(spoken.contains("31% under") && !spoken.contains("-31% under"), spoken)
 
@@ -1245,6 +1247,8 @@ private enum OverlaySettingsCheck {
         let overlay = panel.usageOverlay
         let card = overlay.card
         card.now = now
+        // The check never depends on the host's Reduce Motion setting; the quiet path is tested on its own below.
+        card.transition.reduceMotion = { false }
         precondition(overlay.isVisible && card.zoom == nil && !overlay.isWatchingEscape)
         let key = card.groups.first { $0.telemetry != nil }!.key
         let overviewWidth = card.frame.width
@@ -1261,6 +1265,8 @@ private enum OverlaySettingsCheck {
         click(center(tile.rect))
         precondition(card.zoom == .account(key) && card.frame.width == 644 && overlay.isWatchingEscape,
                      "Clicking a tile zooms to 644 points and watches Esc")
+        precondition(overlay.frame == overviewFrame,
+                     "Zooming an account tile keeps the panel's origin and size: \(overlay.frame) vs \(overviewFrame)")
         var images: [String: NSBitmapImageRep] = [:]
         for dark in [true, false] {
             let mode = dark ? "dark" : "light"
@@ -1273,6 +1279,12 @@ private enum OverlaySettingsCheck {
         }
         // Hover scrub: measured history shows a reading, the dashed lead-in says there is none yet.
         let chart = card.zoomChart(.account(key))
+        precondition(chart.height >= UsageOverlayView.zoomChartHeight && chart.maxY < card.bounds.height - 120,
+                     "The account chart fills the stationary canvas above the ledger and footer: \(chart) in \(card.bounds)")
+        for y in [chart.minY + 1, chart.maxY - 1] {
+            let edge = NSPoint(x: chart.minX + 34 + (chart.width - 44) * 0.6, y: y)
+            precondition(!card.scrubLines(at: edge).isEmpty, "The account scrub tracks the full chart height (y=\(y))")
+        }
         let plotWidth = chart.width - 34 - 10
         let early = NSPoint(x: chart.minX + 34 + plotWidth * 0.05, y: chart.midY)
         let later = NSPoint(x: chart.minX + 34 + plotWidth * 0.6, y: chart.midY)
@@ -1289,6 +1301,7 @@ private enum OverlaySettingsCheck {
         }
         // The Esc key leaves the zoom; so does the "← All" pill.
         await pressEscape(in: overlay) { card.zoom == nil }
+        precondition(overlay.frame == overviewFrame, "Esc back to the overview keeps the panel frame: \(overlay.frame)")
         precondition(card.zoom == nil && card.frame.width == overviewWidth && !overlay.isWatchingEscape && overlay.isVisible,
                      "Esc returns to the overview and stops watching: zoom=\(String(describing: card.zoom)) width=\(card.frame.width)/\(overviewWidth) watching=\(overlay.isWatchingEscape) visible=\(overlay.isVisible)")
         click(center(tile.rect))
@@ -1302,14 +1315,17 @@ private enum OverlaySettingsCheck {
         move(center(badge.rect))
         precondition(card.hoverTarget == .badge(badge.zoom))
         click(center(badge.rect))
-        precondition(card.zoom == badge.zoom && card.frame.width == 644)
+        precondition(card.zoom == badge.zoom && card.frame.width == 644 && overlay.frame == overviewFrame,
+                     "A timeline badge zooms inside the same panel frame: \(overlay.frame) vs \(overviewFrame)")
+        precondition(card.transition.lastOrigin == badge.rect, "The badge zoom grows from the clicked badge")
         await pressEscape(in: overlay) { card.zoom == nil }
         precondition(card.zoom == nil)
 
         // Spark zoom: lanes, queue, a settings pill, and the chosen history length on the axis.
         let sparkTile = card.zoomTargets().first { $0.zoom == .spark }!
         click(center(sparkTile.rect))
-        precondition(card.zoom == .spark && card.frame.width == 644)
+        precondition(card.zoom == .spark && card.frame.width == 644 && overlay.frame == overviewFrame,
+                     "The Spark zoom keeps the panel frame: \(overlay.frame) vs \(overviewFrame)")
         var openedSettings = false
         panel.onOpenSparkSettings = { openedSettings = true }
         for dark in [true, false] {
@@ -1321,6 +1337,11 @@ private enum OverlaySettingsCheck {
             precondition(hasColor(DocksidePalette(dark: dark).spark, in: image), "Spark zoom uses Spark green (\(mode))")
         }
         let sparkChart = card.zoomChart(.spark)
+        precondition(sparkChart.height >= UsageOverlayView.zoomChartHeight, "The Spark chart fills the canvas: \(sparkChart)")
+        for y in [sparkChart.minY + 1, sparkChart.maxY - 1] {
+            let edge = NSPoint(x: sparkChart.minX + 34 + (sparkChart.width - 44) * 0.6, y: y)
+            precondition(!card.scrubLines(at: edge).isEmpty, "The Spark scrub tracks the full chart height (y=\(y))")
+        }
         let sparkPoint = NSPoint(x: sparkChart.minX + 34, y: sparkChart.midY)
         precondition(card.scrubLines(at: sparkPoint).first == "−30 min", "\(card.scrubLines(at: sparkPoint))")
         panel.setSparkDisplay(lanes: 0, historyMinutes: 120)
@@ -1336,11 +1357,12 @@ private enum OverlaySettingsCheck {
         precondition(card.zoom == nil)
 
         // The overlay never closes under a pointer that has not moved, but does close for one that really left.
-        // The zoom is shorter than the overview, so a pointer in the overview's top strip ends up outside the zoomed card.
+        // The zoomed panel keeps the overview's frame, so a pointer in the overview's top strip stays inside it.
         pointer = NSPoint(x: overviewFrame.midX, y: overviewFrame.maxY - 6)
         click(center(tile.rect))
         precondition(card.zoom == .account(key))
-        precondition(!overlay.frame.contains(pointer), "The zoomed card must leave the pointer outside: \(overlay.frame) vs \(pointer)")
+        precondition(overlay.frame == overviewFrame && overlay.frame.contains(pointer),
+                     "The zoomed panel keeps the pointer inside: \(overlay.frame) vs \(pointer)")
         panel.pointerLeftHoverCard()
         await settle(0.9)
         precondition(overlay.isVisible && card.zoom == .account(key),
@@ -1387,8 +1409,528 @@ private enum OverlaySettingsCheck {
         precondition(card.zoom == nil && !overlay.isWatchingEscape, "Hiding the overlay resets the zoom")
         panel.openHoverCard()
         precondition(card.zoom == nil && card.frame.width == overviewWidth, "The next hover opens on the overview")
+
+        // v0.7.4: the tile-to-zoom animation grows from the clicked tile inside the stationary panel and cleans up after itself.
+        panel.pointerLocation = { NSPoint(x: overlay.frame.midX, y: overlay.frame.midY) }
+        let transition = card.transition
+        precondition(overlay.frame == overviewFrame && !transition.isActive && transition.layerCount == 0)
+        let hostHeight = card.bounds.height
+        func flipped(_ rect: NSRect) -> CGPoint { CGPoint(x: rect.midX, y: hostHeight - rect.midY) }
+        func animation(_ layer: CALayer?, _ key: String) -> CABasicAnimation {
+            guard let found = layer?.animation(forKey: key) as? CABasicAnimation else { preconditionFailure("Missing \(key) animation") }
+            return found
+        }
+        let started = transition.startedCount, completed = transition.completedCount, cancelled = transition.cancelledCount
+        click(center(tile.rect))
+        precondition(transition.isActive && transition.startedCount == started + 1 && transition.layerCount == 2,
+                     "Zooming in starts the overlay layers")
+        precondition(transition.lastOrigin == tile.rect, "The zoom-in is anchored to the clicked tile: \(String(describing: transition.lastOrigin))")
+        let grow = animation(transition.foreground, "position")
+        precondition((grow.fromValue as? NSValue)?.pointValue == flipped(tile.rect), "The card starts at the tile's center")
+        precondition(animation(transition.foreground, "transform.scale.x").fromValue as? CGFloat == tile.rect.width / card.bounds.width
+                     || (animation(transition.foreground, "transform.scale.x").fromValue as? Double).map({ abs($0 - Double(tile.rect.width / card.bounds.width)) < 1e-9 }) == true,
+                     "The card starts at the tile's width")
+        precondition(animation(transition.foreground, "cornerRadius").fromValue as? CGFloat == 10
+                     || (animation(transition.foreground, "cornerRadius").fromValue as? Double) == 10, "The card starts with the tile's corners")
+        precondition(animation(transition.background, "opacity").toValue as? Float == 0
+                     || (animation(transition.background, "opacity").toValue as? Double) == 0, "The overview fades out")
+        precondition(transition.foreground?.cornerRadius == 0 && transition.foreground?.opacity == 1,
+                     "The zoomed card ends full size and fully opaque")
+        precondition(overlay.frame == overviewFrame, "The panel does not move while the card grows")
+        await pump(until: { !transition.isActive })
+        precondition(transition.completedCount == completed + 1 && transition.layerCount == 0 && card.zoom == .account(key),
+                     "The zoom-in finishes and removes every layer: completed \(transition.completedCount)/\(completed) cancelled \(transition.cancelledCount)/\(cancelled) layers \(transition.layerCount) zoom \(String(describing: card.zoom))")
+
+        let beforeBack = transition.startedCount
+        click(center(card.backRect))
+        precondition(card.zoom == nil && transition.isActive && transition.startedCount == beforeBack + 1)
+        precondition(transition.lastOrigin == tile.rect, "The zoom-out returns to the same tile: \(String(describing: transition.lastOrigin))")
+        let shrink = animation(transition.foreground, "position")
+        precondition((shrink.toValue as? NSValue)?.pointValue == flipped(tile.rect), "The card shrinks into the tile's center")
+        precondition(transition.foreground?.opacity == 0 && transition.foreground?.cornerRadius == 10,
+                     "The zoomed card ends faded with the tile's corners")
+        await pump(until: { !transition.isActive })
+        precondition(transition.layerCount == 0 && overlay.frame == overviewFrame, "The zoom-out leaves the overview and the same frame")
+
+        // A new click, Esc, or hiding cuts a running transition and leaves no layer behind.
+        click(center(tile.rect))
+        precondition(transition.isActive)
+        card.exitZoom()
+        precondition(transition.cancelledCount == cancelled + 1 && transition.isActive && card.zoom == nil,
+                     "A new zoom cancels the running transition and starts its own")
+        let generation = transition.generation
+        await settle(0.12)
+        precondition(transition.generation == generation && transition.isActive, "The newer transition is still running")
+        await pump(until: { !transition.isActive })
+        click(center(tile.rect))
+        precondition(transition.isActive)
         overlay.hide()
+        precondition(!transition.isActive && transition.layerCount == 0 && card.zoom == nil && card.subviews.isEmpty,
+                     "Hiding cancels the transition and removes its layers")
+        await settle(0.35)
+        precondition(!transition.isActive && transition.layerCount == 0, "A late completion from a cancelled transition is ignored")
+        panel.openHoverCard()
+        click(center(tile.rect))
+        await pressEscape(in: overlay) { card.zoom == nil }
+        await pump(until: { !transition.isActive })
+        precondition(card.zoom == nil && transition.layerCount == 0 && card.subviews.isEmpty, "Esc after a zoom-in ends cleanly")
+
+        // Reduce Motion skips the animation but not the zoom.
+        transition.reduceMotion = { true }
+        let quiet = transition.startedCount
+        click(center(tile.rect))
+        precondition(card.zoom == .account(key) && !transition.isActive && transition.startedCount == quiet
+                     && overlay.frame == overviewFrame, "Reduce Motion zooms in at once with no layers")
+        card.exitZoom()
+        precondition(card.zoom == nil && !transition.isActive && transition.startedCount == quiet, "Reduce Motion zooms out at once")
+        transition.reduceMotion = { false }
+        // Without a visible window the change happens at once and nothing is captured.
+        let loose = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let headless = ZoomTransition(view: loose, cornerRadius: 12)
+        var changes = 0
+        headless.run(zoomingIn: true, origin: { NSRect(x: 0, y: 0, width: 10, height: 10) }, change: { changes += 1 })
+        precondition(changes == 1 && headless.startedCount == 0 && !headless.isActive && loose.subviews.isEmpty,
+                     "A view outside a visible window never animates")
+        overlay.hide()
+        print("PASS the zoom keeps the overlay frame, animates from the clicked tile and back, and cancels cleanly")
         print("PASS click-to-zoom opens account, badge and Spark views, scrubs the chart, and Esc, back, leaving and hiding all return to the overview")
+    }
+
+
+    // MARK: v0.7.4 fixed viewport, scrolled origin, interruption and appearance repairs
+
+    private static func number(_ value: Any?) -> Double { (value as? NSNumber)?.doubleValue ?? .nan }
+
+    /// The bitmap a transition layer shows, as the layer holds it.
+    private static func layerImage(_ layer: CALayer?) -> NSBitmapImageRep {
+        guard let contents = layer?.contents else { preconditionFailure("The transition layer has no snapshot") }
+        let rep = NSBitmapImageRep(cgImage: contents as! CGImage)
+        rep.size = layer?.bounds.size ?? rep.size
+        return rep
+    }
+
+    /// Opaque dark ink and opaque near-white pixels in a bitmap; translucent fills are not counted.
+    private static func inkCounts(_ image: NSBitmapImageRep) -> (dark: Int, light: Int) {
+        var rgba = [Int](repeating: 0, count: 4)
+        var dark = 0, light = 0
+        for y in 0..<image.pixelsHigh {
+            for x in 0..<image.pixelsWide {
+                image.getPixel(&rgba, atX: x, y: y)
+                guard rgba[3] > 204 else { continue }
+                let luma = (0.2126 * Double(rgba[0]) + 0.7152 * Double(rgba[1]) + 0.0722 * Double(rgba[2])) / 255
+                if luma < 0.30 { dark += 1 } else if luma > 0.90 { light += 1 }
+            }
+        }
+        return (dark, light)
+    }
+
+    /// Waits for `condition` while requiring the panel to hold exactly `frame` (origin and size) on every pass.
+    private static func requireStill(_ window: NSWindow, _ frame: NSRect, _ what: String, until condition: () -> Bool) async {
+        let end = Date() + 5
+        while true {
+            precondition(window.frame == frame, "\(what): the panel moved from \(frame) to \(window.frame)")
+            if condition() { return }
+            precondition(Date() < end, "\(what): timed out")
+            pumpAppKit()
+            await Task.yield()
+        }
+    }
+
+    /// A panel that places itself the way the bubble does, on a fake screen of `maxWidth` by `maxHeight` points.
+    private static func standaloneOverlay(_ readings: [UsageReading], now: Date, maxWidth: CGFloat = 1000,
+                                          maxHeight: CGFloat, show: Bool = true) throws -> HoverCardPanel {
+        let overlay = HoverCardPanel()
+        let history = UsageHistory(file: nil)
+        seedHistory(history, readings.filter { $0.account != "Claude" }, at: now)
+        overlay.update(readings, spark: try spark(speed: 40, at: now), sparkSamples: [], history: history)
+        overlay.card.now = now
+        overlay.card.transition.reduceMotion = { false }
+        let origin = NSPoint(x: 200, y: 200)
+        func place(_ panel: HoverCardPanel) {
+            let frame = NSRect(origin: origin, size: panel.size(maxWidth: maxWidth, maxHeight: maxHeight))
+            if panel.frame != frame { panel.setFrame(frame, display: true) }
+        }
+        overlay.onZoomChange = { [weak overlay] in
+            guard let overlay else { return }
+            place(overlay)
+        }
+        place(overlay)
+        if show { overlay.show() }
+        overlay.contentView?.layoutSubtreeIfNeeded()
+        return overlay
+    }
+
+    private static func verifyFixedViewportZoom() async throws {
+        let now = Date()
+        let everyone = usage(at: now)
+        func named(_ names: [String]) -> [UsageReading] { everyone.filter { names.contains($0.account ?? $0.label) } }
+
+        // One outer frame for every overview: 1 to 6 tiles, a single banked-resets row, all as wide as the zoom. Zooming
+        // in, running, finishing, zooming out and Esc never move or resize the panel, and a zoomed card taller than
+        // the viewport scrolls inside it.
+        let fixtures: [(String, [UsageReading], Bool)] = [
+            ("six tiles", everyone, true), ("one tile", named(["Claude"]), false), ("two tiles", named(["Claude", "Team"]), false),
+            ("one banked-resets row", named(["Claude", "Team", "Codex"]), false)]
+        var scrolledInside = 0
+        for (label, readings, withSpark) in fixtures {
+            let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+            defer { panel.stop() }
+            panel.update(readings)
+            if withSpark { panel.updateSpark(sparkJSON(running: 3, waiting: 2, total: 6, at: now), at: now) }
+            panel.place(leftOf: dock)
+            var pointer = NSPoint(x: 1800, y: 900)
+            panel.pointerLocation = { pointer }
+            panel.openHoverCard()
+            let overlay = panel.usageOverlay
+            let card = overlay.card
+            card.now = now
+            card.transition.reduceMotion = { false }
+            precondition(overlay.isVisible && card.zoom == nil, "\(label): the overview opens")
+            let frame = overlay.frame
+            precondition(frame.width == 644 && card.frame.width == 644,
+                         "\(label): every overview is as wide as the zoom: \(frame.width)/\(card.frame.width)")
+            pointer = NSPoint(x: frame.midX, y: frame.midY)
+            let targets = card.zoomTargets()
+            precondition(!targets.isEmpty, "\(label): has tiles")
+            for target in targets where !target.isBadge || target.zoom == targets.first(where: \.isBadge)?.zoom {
+                let point = NSPoint(x: target.rect.midX, y: target.rect.midY)
+                card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: point))
+                precondition(card.zoom == target.zoom && card.frame.width == 644, "\(label): the tile zooms")
+                precondition(card.transition.isActive, "\(label): the zoom animates")
+                await requireStill(overlay, frame, "\(label) zoom in") { !card.transition.isActive }
+                precondition(overlay.frame == frame && card.frame.height >= overlay.frame.height,
+                             "\(label): the zoomed card fills the same viewport: \(card.frame) in \(overlay.frame)")
+                if card.frame.height > overlay.frame.height {
+                    scrolledInside += 1
+                    precondition(overlay.scrollView.hasVerticalScroller, "\(label): a taller zoomed card scrolls inside the panel")
+                }
+                card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: NSPoint(x: card.backRect.midX, y: card.backRect.midY)))
+                precondition(card.zoom == nil && card.transition.isActive, "\(label): ← All animates back")
+                await requireStill(overlay, frame, "\(label) zoom out") { !card.transition.isActive }
+                precondition(card.zoom == nil && card.frame.width == 644 && card.transition.layerCount == 0)
+            }
+            // Esc, mid-flight and settled, leaves the same frame too.
+            let first = targets[0]
+            card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: NSPoint(x: first.rect.midX, y: first.rect.midY)))
+            await requireStill(overlay, frame, "\(label) Esc zoom in") { !card.transition.isActive }
+            await pressEscape(in: overlay) { card.zoom == nil }
+            await requireStill(overlay, frame, "\(label) Esc zoom out") { !card.transition.isActive }
+            precondition(overlay.frame == frame && card.zoom == nil)
+            print("PASS \(label): the outer panel keeps one frame, \(Int(frame.width)) by \(Int(frame.height)), through zoom in, zoom out and Esc")
+        }
+        precondition(scrolledInside > 0, "At least one fixture zooms to a card taller than its viewport and scrolls inside the panel")
+
+        // A short screen: the overview scrolls, and the zoom keeps the viewport as it is.
+        let short = try standaloneOverlay(everyone, now: now, maxHeight: 360)
+        defer { short.orderOut(nil) }
+        let card = short.card
+        let transition = card.transition
+        let clip = short.scrollView.contentView
+        let viewportSize = clip.bounds.size
+        let frame = short.frame
+        precondition(viewportSize == frame.size, "The viewport is the panel: \(viewportSize) vs \(frame.size)")
+        precondition(frame.height == 360 && frame.width == 644 && short.scrollView.hasVerticalScroller
+                     && card.frame.height > 360 + 40, "A tall overview on a short screen scrolls: \(frame) card \(card.frame)")
+        let tile = card.zoomTargets().last { !$0.isBadge }!
+        let scrollY = min(card.frame.height - viewportSize.height, max(0, tile.rect.minY - 24))
+        precondition(scrollY > 40, "The overview scrolls down: \(scrollY)")
+        clip.scroll(to: NSPoint(x: 0, y: scrollY))
+        short.scrollView.reflectScrolledClipView(clip)
+        let saved = clip.bounds.origin
+        precondition(saved.y == scrollY && saved.y > 0, "The overview is scrolled: \(saved)")
+        let visible = NSRect(origin: .zero, size: viewportSize)
+        let expected = tile.rect.offsetBy(dx: 0, dy: -saved.y).intersection(visible)
+        precondition(!expected.isNull && !expected.isEmpty && expected.minY != tile.rect.minY,
+                     "The clicked tile is visible in the scrolled viewport: \(expected) vs document \(tile.rect)")
+        func flipped(_ rect: NSRect) -> CGPoint { CGPoint(x: rect.midX, y: viewportSize.height - rect.midY) }
+        func animation(_ layer: CALayer?, _ key: String) -> CABasicAnimation {
+            guard let found = layer?.animation(forKey: key) as? CABasicAnimation else { preconditionFailure("Missing \(key) animation") }
+            return found
+        }
+        card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: NSPoint(x: tile.rect.midX, y: tile.rect.midY)))
+        precondition(card.zoom == .spark && transition.isActive && transition.layerCount == 2, "The scrolled tile zooms with layers")
+        precondition(transition.lastOrigin == expected,
+                     "The animation origin is in viewport coordinates, not document ones: \(String(describing: transition.lastOrigin)) vs \(expected)")
+        precondition((animation(transition.foreground, "position").fromValue as? NSValue)?.pointValue == flipped(expected),
+                     "The card starts at the visible tile's center")
+        precondition(transition.foreground?.bounds.size == viewportSize && transition.background?.bounds.size == viewportSize,
+                     "Both snapshots cover only the visible viewport")
+        precondition(card.subviews.count == 1 && card.subviews[0].frame == NSRect(origin: .zero, size: viewportSize),
+                     "The overlay sits over the zoomed viewport: \(card.subviews.map(\.frame))")
+        await requireStill(short, frame, "scrolled zoom in") { !transition.isActive }
+        precondition(clip.bounds.origin == .zero && card.frame.height > viewportSize.height && short.scrollView.hasVerticalScroller,
+                     "The zoomed detail opens at its top and scrolls inside the panel: \(clip.bounds.origin) card \(card.frame)")
+        precondition(transition.layerCount == 0 && card.subviews.isEmpty)
+        // Scrolling inside the zoomed card moves the content, never the panel.
+        clip.scroll(to: NSPoint(x: 0, y: 30))
+        short.scrollView.reflectScrolledClipView(clip)
+        precondition(short.frame == frame, "Scrolling a zoomed card leaves the panel where it is")
+        card.exitZoom()
+        precondition(card.zoom == nil && transition.isActive && clip.bounds.origin == saved,
+                     "Zooming out restores the overview's scroll offset: \(clip.bounds.origin) vs \(saved)")
+        precondition(transition.lastOrigin == expected, "The zoom-out returns to the same visible tile: \(String(describing: transition.lastOrigin))")
+        precondition(card.subviews.count == 1 && card.subviews[0].frame == NSRect(origin: saved, size: viewportSize),
+                     "The overlay follows the restored viewport: \(card.subviews.map(\.frame)) vs \(saved)")
+        precondition((animation(transition.foreground, "position").toValue as? NSValue)?.pointValue == flipped(expected))
+        await requireStill(short, frame, "scrolled zoom out") { !transition.isActive }
+        precondition(clip.bounds.origin == saved && transition.layerCount == 0 && card.subviews.isEmpty)
+        // Scrolling mid-animation cancels the transition so snapshots never drift behind scrolled live content.
+        let scrollCancelBefore = transition.cancelledCount
+        card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: NSPoint(x: tile.rect.midX, y: tile.rect.midY)))
+        precondition(transition.isActive && transition.layerCount == 2)
+        clip.scroll(to: NSPoint(x: 0, y: 30))
+        short.scrollView.reflectScrolledClipView(clip)
+        precondition(!transition.isActive && transition.layerCount == 0 && transition.cancelledCount == scrollCancelBefore + 1
+                     && card.subviews.isEmpty,
+                     "Scrolling 30pt mid-animation must cancel the transition and reveal live drawing")
+        card.exitZoom()
+        await pump(until: { !transition.isActive })
+        // A viewport that changes size under a running transition cancels it cleanly.
+        let cancelled = transition.cancelledCount
+        card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: NSPoint(x: tile.rect.midX, y: tile.rect.midY)))
+        precondition(transition.isActive)
+        short.setFrame(NSRect(origin: frame.origin, size: NSSize(width: frame.width, height: 300)), display: true)
+        short.contentView?.layoutSubtreeIfNeeded()
+        precondition(!transition.isActive && transition.layerCount == 0 && transition.cancelledCount == cancelled + 1 && card.subviews.isEmpty,
+                     "A viewport size change cancels the running transition and removes its layers")
+        short.setFrame(frame, display: true)
+        short.contentView?.layoutSubtreeIfNeeded()
+        card.exitZoom()
+        await pump(until: { !transition.isActive })
+        precondition(card.zoom == nil && short.frame == frame && transition.layerCount == 0)
+        short.hide()
+        print("PASS a short screen keeps one viewport, animates from the scrolled tile in viewport coordinates, restores the scroll offset and cancels on scroll or resize")
+
+        // Narrow screen (600pt): zoom keeps the 600pt layout's exact height and animates without shrinking to 474pt.
+        let narrow = try standaloneOverlay(everyone, now: now, maxWidth: 600, maxHeight: 1100)
+        defer { narrow.orderOut(nil) }
+        let narrowCard = narrow.card
+        let narrowFrame = narrow.frame
+        let startedBefore = narrowCard.transition.startedCount
+        precondition(narrowFrame.width == 600 && narrowFrame.height > 550,
+                     "A 600pt screen wraps to two columns: \(narrowFrame)")
+        let narrowTile = narrowCard.zoomTargets().first { !$0.isBadge }!
+        narrowCard.mouseDown(with: mouseEvent(.leftMouseDown, in: narrowCard,
+                                              at: NSPoint(x: narrowTile.rect.midX, y: narrowTile.rect.midY)))
+        precondition(narrow.frame == narrowFrame && narrowCard.transition.startedCount == startedBefore + 1
+                     && narrowCard.transition.isActive,
+                     "Narrow-screen zoom keeps its exact frame and animates: \(narrow.frame) vs \(narrowFrame)")
+        await requireStill(narrow, narrowFrame, "narrow screen zoom in") { !narrowCard.transition.isActive }
+        narrowCard.exitZoom()
+        precondition(narrow.frame == narrowFrame && narrowCard.transition.isActive,
+                     "Narrow-screen zoom-out keeps its exact frame and animates")
+        await requireStill(narrow, narrowFrame, "narrow screen zoom out") { !narrowCard.transition.isActive }
+        narrow.orderOut(nil)
+
+        // Callback ownership check uses a never-shown panel so AppKit's current event cannot hold a transient reference.
+        weak var leakedOverlay: HoverCardPanel?
+        try autoreleasepool {
+            let probe = try standaloneOverlay(everyone, now: now, maxWidth: 600, maxHeight: 1100, show: false)
+            leakedOverlay = probe
+            probe.card.zoomTo(.spark)
+            probe.card.exitZoom()
+        }
+        precondition(leakedOverlay == nil, "standaloneOverlay must not leak through its zoom callback")
+
+        // Badge reversal + live update while zoomed: clicking a 20x20 badge shrinks back into that 20x20 badge, and
+        // a live reset-time change while zoomed never shifts the panel height on return.
+        let badgePanel = try standaloneOverlay(everyone, now: now, maxHeight: 1100)
+        defer { badgePanel.orderOut(nil) }
+        let badgeCard = badgePanel.card
+        let badgeFrame = badgePanel.frame
+        let badgeTarget = badgeCard.zoomTargets().first { $0.isBadge }!
+        precondition(badgeTarget.rect.size == NSSize(width: 20, height: 20), "Timeline badge is 20x20: \(badgeTarget.rect)")
+        badgeCard.mouseDown(with: mouseEvent(.leftMouseDown, in: badgeCard,
+                                             at: NSPoint(x: badgeTarget.rect.midX, y: badgeTarget.rect.midY)))
+        precondition(badgeCard.transition.lastOrigin == badgeTarget.rect && badgePanel.frame == badgeFrame)
+        await requireStill(badgePanel, badgeFrame, "badge zoom in") { !badgeCard.transition.isActive }
+        // While zoomed, shift another account's reset time onto the same hour so the overview gains a second timeline tier.
+        let claudeReset = everyone.first { $0.account == "Claude" && $0.isWeekly }!.resetsAt!
+        let stacked = everyone.map { reading -> UsageReading in
+            guard reading.account == "Team", reading.isWeekly else { return reading }
+            return UsageReading(label: reading.label, provider: reading.provider, duration: reading.duration,
+                                used: reading.used, resetsAt: claudeReset, observedAt: reading.observedAt,
+                                stateIsOK: reading.stateIsOK, hoverOnly: reading.hoverOnly, account: reading.account,
+                                isWeekly: reading.isWeekly, bankedResets: reading.bankedResets,
+                                isAnthropicFeedAccount: reading.isAnthropicFeedAccount, series: reading.series,
+                                telemetry: reading.telemetry)
+        }
+        badgePanel.update(stacked, spark: try spark(speed: 40, at: now), sparkSamples: [], history: badgeCard.history)
+        badgeCard.exitZoom()
+        precondition(badgePanel.frame == badgeFrame && badgeCard.transition.isActive,
+                     "A live timeline change while zoomed must not resize the panel on return: \(badgePanel.frame) vs \(badgeFrame)")
+        precondition(badgeCard.transition.lastOrigin?.size == NSSize(width: 20, height: 20),
+                     "Zooming out of a badge returns to the 20x20 badge, not the account tile: \(String(describing: badgeCard.transition.lastOrigin))")
+        await requireStill(badgePanel, badgeFrame, "badge + live update zoom out") { !badgeCard.transition.isActive }
+        badgePanel.orderOut(nil)
+
+        // Removing a timeline tier while zoomed keeps the overview tall enough for the locked viewport so zoom-out
+        // and any subsequent zoom still animate cleanly.
+        let shrinkPanel = try standaloneOverlay(stacked, now: now, maxHeight: 1100)
+        defer { shrinkPanel.orderOut(nil) }
+        let shrinkCard = shrinkPanel.card
+        let shrinkFrame = shrinkPanel.frame
+        precondition(shrinkFrame.height > badgeFrame.height,
+                     "Stacked timeline opens taller than unstacked: \(shrinkFrame) vs \(badgeFrame)")
+        let shrinkTile = shrinkCard.zoomTargets().first { !$0.isBadge }!
+        shrinkCard.mouseDown(with: mouseEvent(.leftMouseDown, in: shrinkCard,
+                                              at: NSPoint(x: shrinkTile.rect.midX, y: shrinkTile.rect.midY)))
+        await requireStill(shrinkPanel, shrinkFrame, "shrink-tier zoom in") { !shrinkCard.transition.isActive }
+        shrinkPanel.update(everyone, spark: try spark(speed: 40, at: now), sparkSamples: [], history: shrinkCard.history)
+        shrinkCard.exitZoom()
+        precondition(shrinkPanel.frame == shrinkFrame && shrinkCard.transition.isActive,
+                     "Removing a timeline tier while zoomed must still animate zoom-out: \(shrinkPanel.frame) vs \(shrinkFrame)")
+        await requireStill(shrinkPanel, shrinkFrame, "shrink-tier zoom out") { !shrinkCard.transition.isActive }
+        shrinkCard.mouseDown(with: mouseEvent(.leftMouseDown, in: shrinkCard,
+                                              at: NSPoint(x: shrinkTile.rect.midX, y: shrinkTile.rect.midY)))
+        precondition(shrinkPanel.frame == shrinkFrame && shrinkCard.transition.isActive,
+                     "A subsequent zoom after removing a timeline tier must still animate")
+        await requireStill(shrinkPanel, shrinkFrame, "shrink-tier second zoom in") { !shrinkCard.transition.isActive }
+        shrinkPanel.orderOut(nil)
+
+        // Legacy scrollbar preference never steals 17pt from a single-account viewport when zooming into a scrollable card.
+        let legacyPanel = try standaloneOverlay(named(["Claude"]), now: now, maxHeight: 1100)
+        defer { legacyPanel.orderOut(nil) }
+        legacyPanel.scrollView.scrollerStyle = .legacy
+        legacyPanel.contentView?.layoutSubtreeIfNeeded()
+        let legacyCard = legacyPanel.card
+        let legacyFrame = legacyPanel.frame
+        let legacyClip = legacyPanel.scrollView.contentView
+        precondition(legacyClip.bounds.width == 644 && legacyPanel.scrollView.scrollerStyle == .overlay,
+                     "Overlay scroll view keeps overlay scrollers and full 644pt viewport width")
+        let legacyTile = legacyCard.zoomTargets().first { !$0.isBadge }!
+        legacyCard.mouseDown(with: mouseEvent(.leftMouseDown, in: legacyCard,
+                                              at: NSPoint(x: legacyTile.rect.midX, y: legacyTile.rect.midY)))
+        precondition(legacyPanel.frame == legacyFrame && legacyClip.bounds.width == 644 && legacyCard.transition.isActive,
+                     "Single-account zoom keeps 644pt viewport width and animates even with legacy scroller requests")
+        await requireStill(legacyPanel, legacyFrame, "legacy scroller zoom in") { !legacyCard.transition.isActive }
+        legacyCard.exitZoom()
+        precondition(legacyPanel.frame == legacyFrame && legacyClip.bounds.width == 644 && legacyCard.transition.isActive,
+                     "Single-account zoom-out keeps 644pt viewport width and animates")
+        await requireStill(legacyPanel, legacyFrame, "legacy scroller zoom out") { !legacyCard.transition.isActive }
+        legacyPanel.orderOut(nil)
+        print("PASS narrow 600pt screen, badge reversal, live tier add/remove while zoomed, legacy scroller stability, and teardown all pass")
+
+        // Interruption: Esc mid zoom-in and a click mid zoom-out both continue from the layers' live state.
+        let big = try standaloneOverlay(everyone, now: now, maxHeight: 1100)
+        defer { big.orderOut(nil) }
+        let bigCard = big.card
+        let live = bigCard.transition
+        let bigFrame = big.frame
+        let bigTile = bigCard.zoomTargets().first { !$0.isBadge }!
+        let bigPoint = NSPoint(x: bigTile.rect.midX, y: bigTile.rect.midY)
+        let startScale = Double(bigTile.rect.width / bigCard.bounds.width)
+        var interrupted = false
+        for wait in [0.04, 0.03, 0.05, 0.02, 0.06, 0.04] where !interrupted {
+            bigCard.mouseDown(with: mouseEvent(.leftMouseDown, in: bigCard, at: bigPoint))
+            await settle(wait)
+            if live.isActive, let present = live.foreground?.presentation(), present.opacity < 0.9, present.opacity > 0.36 {
+                await pressEscape(in: big) { bigCard.zoom == nil }
+                interrupted = true
+            } else {
+                bigCard.exitZoom()
+                await pump(until: { !live.isActive })
+            }
+        }
+        precondition(interrupted, "A zoom-in was caught mid-flight to interrupt")
+        guard let caught = live.lastInterruption else { preconditionFailure("Esc mid zoom-in must start from the live state") }
+        precondition(live.isActive && bigCard.zoom == nil, "Esc starts the reverse animation at once")
+        precondition(Double(caught.scaleX) > startScale && Double(caught.scaleX) < 0.999 && caught.opacity < 0.999 && caught.opacity > 0.35
+                     && caught.cornerRadius > 0 && caught.cornerRadius < 10,
+                     "The live state is between the tile and the full card, not snapped to either end: \(caught)")
+        let homeX = live.foreground.map { Double($0.bounds.width / 2) } ?? 0
+        precondition(abs(Double(caught.position.x) - homeX) > 0.01 || abs(Double(caught.position.y) - Double(live.foreground!.bounds.height / 2)) > 0.01,
+                     "The live position is not the card's final position: \(caught.position)")
+        precondition(abs(number(animation(live.foreground, "transform.scale.x").fromValue) - Double(caught.scaleX)) < 1e-6
+                     && abs(number(animation(live.foreground, "transform.scale.y").fromValue) - Double(caught.scaleY)) < 1e-6
+                     && abs(number(animation(live.foreground, "opacity").fromValue) - Double(caught.opacity)) < 1e-6
+                     && abs(number(animation(live.foreground, "cornerRadius").fromValue) - Double(caught.cornerRadius)) < 1e-6
+                     && (animation(live.foreground, "position").fromValue as? NSValue)?.pointValue == caught.position
+                     && abs(number(animation(live.background, "opacity").fromValue) - Double(caught.backgroundOpacity)) < 1e-6,
+                     "The reverse animation starts from the live scale, opacity, corners and position, not scale 1 and opacity 1")
+        precondition(number(animation(live.foreground, "transform.scale.x").fromValue) < 0.999
+                     && number(animation(live.foreground, "opacity").fromValue) < 0.999)
+        await requireStill(big, bigFrame, "interrupted zoom") { !live.isActive }
+        precondition(live.layerCount == 0 && bigCard.subviews.isEmpty && bigCard.zoom == nil, "The interrupted transition cleans up every layer")
+        // And the other way: a click while the card is still shrinking grows it again from where it is.
+        bigCard.mouseDown(with: mouseEvent(.leftMouseDown, in: bigCard, at: bigPoint))
+        await pump(until: { !live.isActive })
+        var reversed = false
+        for wait in [0.04, 0.03, 0.05, 0.02, 0.06] where !reversed {
+            bigCard.exitZoom()
+            await settle(wait)
+            if live.isActive, let present = live.foreground?.presentation(), present.opacity < 0.9, present.opacity > 0.05 {
+                bigCard.mouseDown(with: mouseEvent(.leftMouseDown, in: bigCard, at: bigPoint))
+                reversed = true
+            } else {
+                await pump(until: { !live.isActive })
+                bigCard.mouseDown(with: mouseEvent(.leftMouseDown, in: bigCard, at: bigPoint))
+                await pump(until: { !live.isActive })
+            }
+        }
+        precondition(reversed, "A zoom-out was caught mid-flight to interrupt")
+        guard let shrinking = live.lastInterruption else { preconditionFailure("A click mid zoom-out must start from the live state") }
+        precondition(bigCard.zoom != nil && shrinking.opacity > 0.01 && shrinking.opacity < 0.999 && live.isActive
+                     && abs(number(animation(live.foreground, "opacity").fromValue) - Double(shrinking.opacity)) < 1e-6
+                     && abs(number(animation(live.foreground, "transform.scale.x").fromValue) - Double(shrinking.scaleX)) < 1e-6,
+                     "The zoom-in continues from the shrinking card's live state: \(shrinking)")
+        await requireStill(big, bigFrame, "re-zoom") { !live.isActive }
+        precondition(live.layerCount == 0 && bigCard.subviews.isEmpty && bigCard.zoom != nil)
+        bigCard.exitZoom()
+        await pump(until: { !live.isActive })
+        precondition(live.layerCount == 0 && bigCard.zoom == nil && bigCard.subviews.isEmpty)
+        print("PASS Esc mid zoom-in and a click mid zoom-out continue from the live layer state and leave no layer behind")
+
+        // The transition snapshots follow the view's own appearance: dark ink on light, light ink on dark, and the same
+        // pixels the settled view draws under that appearance.
+        func close(_ left: Int, _ right: Int) -> Bool { abs(left - right) <= max(40, Int(0.15 * Double(max(left, right)))) }
+        for dark in [false, true] {
+            let mode = dark ? "dark" : "light"
+            let name = NSAppearance(named: dark ? .darkAqua : .aqua)
+            big.appearance = name
+            bigCard.appearance = name
+            bigCard.update(everyone, spark: try spark(speed: 40, at: now), sparkSamples: [])
+            await settle(0.05)
+            let scale = Int(big.backingScaleFactor.rounded())
+            let overviewReference = render(bigCard, scale: scale, background: false)
+            var zoomReference: NSBitmapImageRep?
+            let palette = DocksidePalette(dark: dark)
+            for zoomingIn in [true, false] {
+                if zoomingIn { bigCard.mouseDown(with: mouseEvent(.leftMouseDown, in: bigCard, at: bigPoint)) } else { bigCard.exitZoom() }
+                precondition(live.isActive && live.layerCount == 2, "\(mode): the transition runs")
+                let card = layerImage(live.foreground), overview = layerImage(live.background)
+                precondition(card.pixelsWide == overviewReference.pixelsWide && overview.pixelsWide == overviewReference.pixelsWide,
+                             "\(mode): the snapshots are the view's size at the window's scale")
+                let overviewInk = inkCounts(overview), cardInk = inkCounts(card)
+                for (side, image, ink) in [("card", card, cardInk), ("overview", overview, overviewInk)] {
+                    precondition(hasColor(palette.primary, in: image), "\(mode) \(side) snapshot draws its text in the \(mode) primary color")
+                    precondition(dark ? ink.light > ink.dark : ink.dark > ink.light,
+                                 "\(mode) \(side) snapshot has \(dark ? "light" : "dark") ink, not the other mode's: \(ink)")
+                    try save(image, name: "transition-\(mode)-\(zoomingIn ? "in" : "out")-\(side)")
+                }
+                let overviewReferenceInk = inkCounts(overviewReference)
+                precondition(close(overviewInk.dark, overviewReferenceInk.dark) && close(overviewInk.light, overviewReferenceInk.light),
+                             "\(mode) overview snapshot matches the settled overview: \(overviewInk) vs \(overviewReferenceInk)")
+                if let zoomReference {
+                    let referenceInk = inkCounts(zoomReference)
+                    precondition(close(cardInk.dark, referenceInk.dark) && close(cardInk.light, referenceInk.light),
+                                 "\(mode) card snapshot matches the settled zoom: \(cardInk) vs \(referenceInk)")
+                }
+                await pump(until: { !live.isActive })
+                precondition(live.layerCount == 0 && bigCard.subviews.isEmpty && live.foreground == nil && live.background == nil,
+                             "\(mode): no layer stays after the transition")
+                if zoomingIn {
+                    let reference = render(bigCard, scale: scale, background: false)
+                    let referenceInk = inkCounts(reference)
+                    precondition(close(cardInk.dark, referenceInk.dark) && close(cardInk.light, referenceInk.light),
+                                 "\(mode) card snapshot matches the settled zoom: \(cardInk) vs \(referenceInk)")
+                    zoomReference = reference
+                }
+            }
+        }
+        big.appearance = nil
+        bigCard.appearance = nil
+        print("PASS the live transition snapshots keep light-mode dark ink and dark-mode light ink, with no stuck layers")
     }
 
     // MARK: v0.7.3 adversarial repairs
@@ -1625,6 +2167,7 @@ private enum OverlaySettingsCheck {
 
     private static func verifyStatsRepairs(_ stats: SystemStatsView, overlay: StatsHoverPanel) async throws {
         let card = overlay.card
+        card.transition.reduceMotion = { false }
         let base = Date().addingTimeInterval(600)
         func reading(_ step: Int, cpu: Double? = 55, gpu: Double? = 40, memory: Double? = 60, temperature: Double? = 58)
             -> SystemStatsReading {
@@ -1659,12 +2202,41 @@ private enum OverlaySettingsCheck {
             precondition(tile.axis(tile.range.lowerBound) == low && tile.axis(tile.range.upperBound) == high,
                          "The temperature axis reads \(low) to \(high), saw \(tile.axis(tile.range.lowerBound)) to \(tile.axis(tile.range.upperBound))")
         }
+        // Every tile zooms inside the same panel frame, with the chart filling the stationary height.
+        let overviewFrame = overlay.frame
+        precondition(overviewFrame.width == 520 && overviewFrame.height >= 322, "\(overviewFrame)")
+        let transition = card.transition
+        stats.pointerLocation = { NSPoint(x: overlay.frame.midX, y: overlay.frame.midY) }
+        for metric in metrics {
+            let rect = tileRect(metric)
+            let startedBefore = transition.startedCount
+            click(center(rect))
+            precondition(card.zoom == metric && overlay.frame == overviewFrame,
+                         "\(metric) zoom keeps the panel frame: \(overlay.frame) vs \(overviewFrame)")
+            precondition(transition.isActive && transition.startedCount == startedBefore + 1 && transition.lastOrigin == rect,
+                         "\(metric) zoom grows from its tile: active \(transition.isActive) started \(transition.startedCount)/\(startedBefore) origin \(String(describing: transition.lastOrigin)) vs \(rect)")
+            precondition(transition.layerCount == 2, "\(metric) zoom runs two overlay layers")
+            let chart = card.chartRect
+            precondition(chart.height >= 188 && chart.maxY + 8 + 44 <= card.bounds.height - 30,
+                         "\(metric) chart and summary strip fit above the footer: \(chart) in \(card.bounds)")
+            for y in [chart.minY + 1, chart.maxY - 1] {
+                precondition(!card.scrubLines(at: NSPoint(x: chart.maxX - 30, y: y)).isEmpty,
+                             "\(metric) scrub tracks the full chart height (y=\(y))")
+            }
+            await pump(until: { !transition.isActive })
+            card.exitZoom()
+            precondition(card.zoom == nil && overlay.frame == overviewFrame && transition.lastOrigin == rect,
+                         "\(metric) unzoom returns to its tile with the same panel frame")
+            await pump(until: { !transition.isActive })
+            precondition(transition.layerCount == 0)
+        }
+        stats.pointerLocation = { NSEvent.mouseLocation }
         // GPU and Temperature zoom render cleanly in both appearances.
         for metric in [SystemStatsView.Metric.gpu, .temperature] {
             click(center(tileRect(metric)))
-            precondition(card.zoom == metric)
+            precondition(card.zoom == metric && overlay.frame == overviewFrame)
             for dark in [true, false] {
-                card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                restyleStats(dark: dark, stats, overlay)
                 let image = render(card)
                 try save(image, name: "zoom-\(metric == .gpu ? "gpu" : "temperature")-" + (dark ? "dark" : "light"))
                 if metric == .temperature {
@@ -1673,6 +2245,8 @@ private enum OverlaySettingsCheck {
                                  "Temperature zoom draws the thermal curve (dark=\(dark))")
                 } else {
                     precondition(firstRedPixel(image, minimumChroma: 60) == nil, "\(metric) zoom has no red (dark=\(dark))")
+                    precondition(hasColor(DocksidePalette(dark: dark).gpu, in: image),
+                                 "The GPU zoom draws its curve in the \(dark ? "dark" : "light") palette's GPU color")
                 }
             }
             card.exitZoom()
@@ -1693,7 +2267,7 @@ private enum OverlaySettingsCheck {
         for metric in metrics {
             click(center(tileRect(metric)))
             for dark in [true, false] {
-                card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                restyleStats(dark: dark, stats, overlay) { SystemStatsReading(topGPUApp: nil, swapUsedBytes: nil, sampledAt: $0) }
                 let image = render(card)
                 precondition(metric == .temperature || firstRedPixel(image, minimumChroma: 60) == nil,
                              "\(metric) zoom with a missing reading has no red (dark=\(dark))")
@@ -2332,14 +2906,33 @@ private enum OverlaySettingsCheck {
                      && stats.topAppsRefresh == nil && !overlay.isVisible)
     }
 
+
+    /// Puts the stats strip, its overlay panel and the overlay card in one appearance and refreshes the readings, so the
+    /// tile colors the strip hands the overlay come from that appearance too.
+    private static func restyleStats(dark: Bool, _ stats: SystemStatsView, _ overlay: StatsHoverPanel,
+                                     reading: ((Date) -> SystemStatsReading)? = nil) {
+        let name = NSAppearance(named: dark ? .darkAqua : .aqua)
+        stats.appearance = name
+        overlay.appearance = name
+        overlay.card.appearance = name
+        // The next reading lands two seconds after the last, so the 60-second charts keep their history.
+        let at = (stats.lastSampleTime ?? Date()).addingTimeInterval(2)
+        stats.update(reading?(at) ?? SystemStatsReading(cpuPercent: 60, gpuPercent: 67, memoryPercent: 72, temperatureCelsius: 65,
+                                                        topGPUApp: ("Sample App", 23), swapUsedBytes: 2_147_483_648, sampledAt: at))
+    }
+
     private static func verifyStatsZoom(_ stats: SystemStatsView, overlay: StatsHoverPanel) async throws {
         let card = overlay.card
+        card.transition.reduceMotion = { false }
         let away = NSPoint(x: 1800, y: 900)
         // Clicks happen with the pointer over the card, so the pointer is held there.
         var pointer = NSPoint(x: overlay.frame.midX, y: overlay.frame.minY + 20)
         stats.pointerLocation = { pointer }
         precondition(overlay.isVisible && card.zoom == nil && !overlay.isWatchingEscape)
         let overviewWidth = card.frame.width
+        let overviewFrame = overlay.frame
+        precondition(overviewWidth == 520 && overviewFrame.width == 520 && overviewFrame.height >= 322,
+                     "The stats overview is 520 points wide and at least as tall as the zoom: \(overviewFrame)")
         func center(_ rect: NSRect) -> NSPoint { NSPoint(x: rect.midX, y: rect.midY) }
         func click(_ point: NSPoint) { card.mouseDown(with: mouseEvent(.leftMouseDown, in: card, at: point)) }
         func move(_ point: NSPoint) { card.mouseMoved(with: mouseEvent(.mouseMoved, in: card, at: point)) }
@@ -2350,14 +2943,26 @@ private enum OverlaySettingsCheck {
         move(center(tileRect(.cpu)))
         precondition(card.hoverMetric == .cpu, "Hovering a stats tile highlights it")
         click(center(tileRect(.cpu)))
-        precondition(card.zoom == .cpu && card.frame.width == 560 && overlay.isWatchingEscape,
-                     "Clicking CPU zooms to 560 points and watches Esc: \(String(describing: card.zoom)) \(card.frame.size) \(overlay.isWatchingEscape) hover=\(String(describing: card.hoverMetric)) rect=\(tileRect(.cpu)) pref=\(card.preferredSize) panel=\(overlay.frame) tiles=\(card.tiles.count)")
+        precondition(card.zoom == .cpu && card.frame.width == 520 && overlay.isWatchingEscape,
+                     "Clicking CPU zooms inside the same 520-point panel and watches Esc: \(String(describing: card.zoom)) \(card.frame.size) \(overlay.isWatchingEscape) hover=\(String(describing: card.hoverMetric)) rect=\(tileRect(.cpu)) pref=\(card.preferredSize) panel=\(overlay.frame) tiles=\(card.tiles.count)")
         for dark in [true, false] {
-            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            restyleStats(dark: dark, stats, overlay)
             let image = render(card)
-            if dark { try save(image, name: "zoom-cpu-dark") }
+            try save(image, name: "zoom-cpu-" + (dark ? "dark" : "light"))
             precondition(firstRedPixel(image, minimumChroma: 60) == nil, "CPU zoom has no red (dark=\(dark))")
+            precondition(hasColor(DocksidePalette(dark: dark).cpu, in: image),
+                         "The CPU zoom draws its curve in the \(dark ? "dark" : "light") palette's CPU color")
         }
+        // The overlay draws its tile colors from its own appearance, even beside a strip in the other one.
+        stats.appearance = NSAppearance(named: .darkAqua)
+        overlay.appearance = NSAppearance(named: .aqua)
+        card.appearance = NSAppearance(named: .aqua)
+        stats.update(SystemStatsReading(cpuPercent: 60, gpuPercent: 67, memoryPercent: 72, temperatureCelsius: 65,
+                                        topGPUApp: ("Sample App", 23), swapUsedBytes: 2_147_483_648,
+                                        sampledAt: (stats.lastSampleTime ?? Date()).addingTimeInterval(2)))
+        let mixed = render(card)
+        precondition(hasColor(DocksidePalette(dark: false).cpu, in: mixed) && !hasColor(DocksidePalette(dark: true).cpu, in: mixed),
+                     "A light overlay beside a dark strip draws the light CPU color, not the strip's")
         let chart = card.chartRect
         let inside = NSPoint(x: chart.maxX - 30, y: chart.midY)
         move(inside)
@@ -2370,9 +2975,9 @@ private enum OverlaySettingsCheck {
                      "← All stats returns to the tiles")
 
         click(center(tileRect(.ram)))
-        precondition(card.zoom == .ram && card.frame.width == 560)
+        precondition(card.zoom == .ram && card.frame.width == 520)
         for dark in [true, false] {
-            card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            restyleStats(dark: dark, stats, overlay)
             let image = render(card)
             try save(image, name: "zoom-ram-" + (dark ? "dark" : "light"))
             precondition(firstRedPixel(image, minimumChroma: 60) == nil, "RAM zoom has no red (dark=\(dark))")
@@ -2382,13 +2987,53 @@ private enum OverlaySettingsCheck {
         await pressEscape(in: overlay) { card.zoom == nil }
         precondition(card.zoom == nil && !overlay.isWatchingEscape, "Esc returns from the zoom")
 
+        // The live transition snapshots follow the overlay's appearance, and no layer stays behind.
+        for dark in [false, true] {
+            restyleStats(dark: dark, stats, overlay)
+            let palette = DocksidePalette(dark: dark)
+            click(center(tileRect(.cpu)))
+            precondition(card.transition.isActive && card.transition.layerCount == 2, "\(dark ? "dark" : "light"): the stats transition runs")
+            for (side, layer) in [("card", card.transition.foreground), ("overview", card.transition.background)] {
+                let image = layerImage(layer)
+                let ink = inkCounts(image)
+                precondition(hasColor(palette.primary, in: image) && (dark ? ink.light > ink.dark : ink.dark > ink.light),
+                             "\(dark ? "dark" : "light") stats \(side) snapshot keeps its own appearance's ink: \(ink)")
+                precondition(hasColor(palette.cpu, in: image), "\(dark ? "dark" : "light") stats \(side) snapshot draws the \(dark ? "dark" : "light") CPU color")
+                try save(image, name: "transition-stats-\(dark ? "dark" : "light")-\(side)")
+            }
+            await pump(until: { !card.transition.isActive })
+            precondition(card.transition.layerCount == 0 && card.subviews.isEmpty, "No stats layer stays after the transition")
+            card.exitZoom()
+            await pump(until: { !card.transition.isActive })
+            precondition(card.zoom == nil && card.transition.layerCount == 0 && card.subviews.isEmpty)
+        }
+
+        // Hiding cuts a running transition; Reduce Motion skips it.
+        click(center(tileRect(.cpu)))
+        precondition(card.transition.isActive)
+        overlay.orderOut(nil)
+        precondition(!card.transition.isActive && card.transition.layerCount == 0 && card.zoom == nil && card.subviews.isEmpty,
+                     "Hiding the stats overlay cancels the transition and removes its layers")
+        stats.pointerLocation = { NSEvent.mouseLocation }
+        stats.beginHover()
+        await pump(until: { overlay.isVisible })
+        stats.pointerLocation = { pointer }
+        card.transition.reduceMotion = { true }
+        let quietStarts = card.transition.startedCount
+        click(center(tileRect(.cpu)))
+        precondition(card.zoom == .cpu && !card.transition.isActive && card.transition.startedCount == quietStarts
+                     && overlay.frame == overviewFrame, "Reduce Motion zooms the stats overlay at once")
+        card.exitZoom()
+        precondition(card.zoom == nil && !card.transition.isActive)
+        card.transition.reduceMotion = { false }
+
         // A pointer that has not moved since the card changed size keeps the overlay; one that really left closes it.
         click(center(tileRect(.cpu)))
         precondition(card.zoom == .cpu)
         pointer = NSPoint(x: overlay.frame.minX + 6, y: overlay.frame.midY)
         click(center(card.backRect))
-        precondition(card.zoom == nil && !overlay.frame.contains(pointer),
-                     "The overview must leave the pointer outside: \(overlay.frame) vs \(pointer)")
+        precondition(card.zoom == nil && overlay.frame == overviewFrame && overlay.frame.contains(pointer),
+                     "The overview keeps the panel and the pointer inside it: \(overlay.frame) vs \(pointer)")
         overlay.onHover?(false)
         await settle(0.9)
         precondition(overlay.isVisible, "An unmoved pointer must not close the overlay")
@@ -2534,6 +3179,9 @@ private enum OverlaySettingsCheck {
 
     private static func render(_ view: NSView, scale: Int = 2, background: Bool = true,
                                draw: (() -> Void)? = nil) -> NSBitmapImageRep {
+        // A render shows the settled view, never a transition frame.
+        (view as? UsageOverlayView)?.transition.cancel()
+        (view as? StatsOverlayView)?.transition.cancel()
         view.layoutSubtreeIfNeeded()
         let appearance = view.appearance ?? view.effectiveAppearance
         return drawImage(size: view.bounds.size, scale: scale, appearance: appearance,

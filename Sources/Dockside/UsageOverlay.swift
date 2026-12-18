@@ -12,6 +12,8 @@ final class HoverCardPanel: NSPanel {
     /// Called after the card zooms in or out; the owner places the panel for the new size.
     var onZoomChange: (() -> Void)?
     private let escape = EscapeKeyMonitor()
+    /// Where the overview was scrolled when a tile opened, so leaving the zoom puts the overview back exactly there.
+    private var savedScrollOrigin: NSPoint?
 
     init() {
         backdrop = GlassBackdropView(contentView: scroll, cornerRadius: 14)
@@ -31,10 +33,24 @@ final class HoverCardPanel: NSPanel {
         isReleasedWhenClosed = false
         acceptsMouseMovedEvents = true
         card.onZoomChange = { [weak self] in self?.cardZoomChanged() }
+        card.onZoomWillOpen = { [weak self] in self?.zoomWillOpen() }
     }
 
+    /// A tile is about to open: remember where the overview is scrolled before the card changes size.
+    private func zoomWillOpen() {
+        savedScrollOrigin = scroll.contentView.bounds.origin
+    }
+
+    /// The zoomed detail opens at its top; leaving the zoom restores the overview's saved scroll position.
     private func cardZoomChanged() {
-        scroll.contentView.scroll(to: .zero)
+        let clip = scroll.contentView
+        var origin = NSPoint.zero
+        if card.zoom == nil, let saved = savedScrollOrigin {
+            origin = NSPoint(x: 0, y: min(saved.y, max(0, card.frame.height - clip.bounds.height)))
+            savedScrollOrigin = nil
+        }
+        clip.scroll(to: origin)
+        scroll.reflectScrolledClipView(clip)
         updateEscape()
         onZoomChange?()
     }
@@ -51,6 +67,8 @@ final class HoverCardPanel: NSPanel {
 
     var isWatchingEscape: Bool { escape.isRunning }
     var escapeInstallCount: Int { escape.installCount }
+    /// The scroll view that holds the card, for the owner and the checks that scroll it.
+    var scrollView: NSScrollView { scroll }
 
     func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample],
                 history: UsageHistory? = nil, feed: String? = nil) {
@@ -59,11 +77,17 @@ final class HoverCardPanel: NSPanel {
         card.update(readings, spark: spark, sparkSamples: sparkSamples)
     }
 
+    /// The panel's size: the overview's viewport. The zoomed card has the same width and the same viewport height,
+    /// so zooming never moves or resizes the panel; a zoomed card taller than the viewport scrolls inside it.
     func size(maxWidth: CGFloat, maxHeight: CGFloat) -> NSSize {
+        card.zoomWidthLimit = min(maxWidth, UsageOverlayView.zoomWidth)
+        card.zoomHeightLimit = maxHeight
         let size = card.fit(maxWidth: maxWidth)
         if card.frame.size != size { card.setFrameSize(size) }
-        scroll.hasVerticalScroller = size.height > maxHeight
-        return NSSize(width: size.width, height: min(size.height, maxHeight))
+        let height = card.viewportHeight(maxHeight: maxHeight)
+        scroll.hasVerticalScroller = size.height > height
+        scroll.scrollerStyle = .overlay
+        return NSSize(width: size.width, height: height)
     }
 
     func setTheme(_ theme: DocksideTheme) {
@@ -87,6 +111,7 @@ final class HoverCardPanel: NSPanel {
     /// Hiding always leaves the zoom, so the next hover opens on the overview.
     override func orderOut(_ sender: Any?) {
         card.resetZoom()
+        savedScrollOrigin = nil
         escape.stop()
         super.orderOut(sender)
     }
@@ -95,6 +120,12 @@ final class HoverCardPanel: NSPanel {
 @MainActor
 private final class OverlayScrollView: NSScrollView {
     var onHover: ((Bool) -> Void)?
+
+    /// Always keep overlay scrollers so enabling vertical scrolling on a zoomed card never steals 17pt from the viewport.
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -137,11 +168,22 @@ final class UsageOverlayView: NSView {
     /// The tile, badge or detail the card is zoomed into; nil shows the overview.
     var zoom: Zoom?
     var onZoomChange: (() -> Void)?
+    /// Called just before a tile opens, while the overview still has its size and scroll position.
+    var onZoomWillOpen: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     /// The pointer over a clickable tile or button, and over a zoomed chart.
     var hoverTarget: Hover?
     var scrub: NSPoint?
     var configRect: NSRect?
+    /// The overview's size when the zoom opened; kept while the panel stays open so live updates never shift it.
+    var zoomCanvas: NSSize?
+    /// True when the current zoom opened from a timeline badge, so zooming out returns to that badge.
+    var zoomOpenedFromBadge = false
+    /// The width limit the panel fits to (clamped to `zoomWidth` and the screen width).
+    var zoomWidthLimit: CGFloat = UsageOverlayView.zoomWidth
+    /// The tallest the zoomed canvas may be (the panel's visible height); a scrolling overview keeps the panel as it was.
+    var zoomHeightLimit: CGFloat = .greatestFiniteMagnitude
+    private(set) lazy var transition = ZoomTransition(view: self, cornerRadius: 14)
     override var isFlipped: Bool { true }
 
     func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample]) {
@@ -149,7 +191,10 @@ final class UsageOverlayView: NSView {
         self.spark = spark
         self.sparkSamples = sparkSamples
         if let zoom, !isZoomAvailable(zoom) {
+            transition.cancel()
             self.zoom = nil
+            zoomOpenedFromBadge = false
+            if window?.isVisible != true { zoomCanvas = nil }
             hoverTarget = nil
             scrub = nil
             onZoomChange?()
@@ -183,9 +228,10 @@ final class UsageOverlayView: NSView {
 
     func fit(maxWidth: CGFloat) -> NSSize {
         if let zoom { return zoomSize(zoom, maxWidth: maxWidth) }
-        let count = min(3, max(1, groups.count + (spark == nil ? 0 : 1)))
-        let width = min(maxWidth, max(476, CGFloat(count) * 200 + CGFloat(count - 1) * Self.gap + 2 * Self.padding))
-        return NSSize(width: width, height: layout(width: width, at: now ?? Date()).height)
+        let width = min(maxWidth, Self.zoomWidth)
+        let height = layout(width: width, at: now ?? Date()).height
+        let floor = zoomCanvas.map { min($0.height, zoomHeightLimit) } ?? 0
+        return NSSize(width: width, height: max(height, floor))
     }
 
     struct Layout {
@@ -284,6 +330,7 @@ final class UsageOverlayView: NSView {
     // MARK: Drawing
 
     override func draw(_ dirtyRect: NSRect) {
+        guard !transition.hidesLiveDrawing else { return }
         let now = self.now ?? Date()
         let palette = docksidePalette
         if let zoom {

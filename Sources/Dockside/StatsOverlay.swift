@@ -128,7 +128,8 @@ final class StatsOverlayView: NSView {
         let detail: String?
         let samples: [MinuteSamples<Double?>.Sample]
         let range: ClosedRange<Double>
-        let color: NSColor
+        /// The tile's accent in the palette the overlay draws with, so it always follows the overlay's own appearance.
+        let color: (DocksidePalette) -> NSColor
         /// One chart value as text: the tooltip and the summary strip.
         let format: (Double) -> String
         /// A chart value as a short axis label.
@@ -172,16 +173,21 @@ final class StatsOverlayView: NSView {
     var hoverMetric: SystemStatsView.Metric?
     var hoverBack = false
     var scrub: NSPoint?
+    /// The overlay's size when the zoom opened; the zoomed card keeps exactly this size, so the panel never moves.
+    var zoomCanvas: NSSize?
+    private(set) lazy var transition = ZoomTransition(view: self, cornerRadius: 12)
     let tileHeight: CGFloat = 101
     let gap: CGFloat = 8
     let pad: CGFloat = 12
     override var isFlipped: Bool { true }
 
+    /// One size for the overview and every zoom, so the panel stays put when a tile opens. The overview is never
+    /// shorter than the zoom needs, and a zoom keeps the size its overview had.
     var preferredSize: NSSize {
-        if let zoom { return zoomSize(zoom) }
+        if zoom != nil, let zoomCanvas { return zoomCanvas }
         let rows = CGFloat((tiles.count + 1) / 2)
         let appsHeight = apps.isEmpty ? 0 : CGFloat(23 + apps.count * 19)
-        return NSSize(width: 372, height: 39 + rows * (tileHeight + gap) + appsHeight + pad)
+        return NSSize(width: Self.panelWidth, height: max(Self.zoomMinHeight, 39 + rows * (tileHeight + gap) + appsHeight + pad))
     }
 
     /// Where each overview tile sits.
@@ -198,7 +204,9 @@ final class StatsOverlayView: NSView {
         self.detail = detail
         self.now = now
         if let zoom, !tiles.contains(where: { $0.metric == zoom }) {
+            transition.cancel()
             self.zoom = nil
+            zoomCanvas = nil
             hoverMetric = nil
             hoverBack = false
             scrub = nil
@@ -235,6 +243,7 @@ final class StatsOverlayView: NSView {
     override func mouseDown(with event: NSEvent) { click(at: convert(event.locationInWindow, from: nil)) }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard !transition.hidesLiveDrawing else { return }
         let palette = docksidePalette
         if let zoom {
             drawZoom(zoom, palette: palette)
@@ -272,7 +281,7 @@ final class StatsOverlayView: NSView {
                      color: palette.primary, alignment: .right)
             drawMinuteChart(tile.samples, now: now, range: tile.range,
                             in: NSRect(x: x, y: y + 27, width: content, height: 31),
-                            color: tile.color, palette: palette, flipped: true)
+                            color: tile.color(palette), palette: palette, flipped: true)
             drawText("Peak \(tile.peak)", in: NSRect(x: x, y: y + 62, width: content, height: 14),
                      font: textFont, color: palette.secondary)
             if let detail = tile.detail {
