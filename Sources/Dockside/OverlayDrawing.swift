@@ -11,7 +11,8 @@ func drawOverlayTile(_ rect: NSRect, palette: DocksidePalette) {
 
 func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, range: ClosedRange<Double>,
                      in rect: NSRect, color: NSColor, palette: DocksidePalette, flipped: Bool = false,
-                     window: TimeInterval = 60, levels: [Double] = [0.0, 0.5, 1.0]) {
+                     window: TimeInterval = 60, levels: [Double] = [0.0, 0.5, 1.0],
+                     gapAfter: TimeInterval? = nil) {
     guard let ctx = NSGraphicsContext.current?.cgContext else { return }
     let base = flipped ? rect.maxY : rect.minY
     let direction: CGFloat = flipped ? -1 : 1
@@ -26,6 +27,7 @@ func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, rang
     ctx.strokePath()
 
     var points: [CGPoint] = []
+    var lastAt: Date?
     func drawSegment() {
         guard let first = points.first, let last = points.last else { return }
         if points.count == 1 {
@@ -58,12 +60,18 @@ func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, rang
         guard let value = sample.value, value.isFinite else {
             drawSegment()
             points.removeAll(keepingCapacity: true)
+            lastAt = nil
             continue
         }
         let age = now.timeIntervalSince(sample.at)
         guard (0...window).contains(age) else { continue }
+        if let gapAfter, let previous = lastAt, sample.at.timeIntervalSince(previous) > gapAfter {
+            drawSegment()
+            points.removeAll(keepingCapacity: true)
+        }
         let share = min(1, max(0, (value - range.lowerBound) / (range.upperBound - range.lowerBound)))
         points.append(CGPoint(x: rect.maxX - rect.width * age / window, y: base + direction * share * rect.height))
+        lastAt = sample.at
     }
     drawSegment()
     ctx.restoreGState()

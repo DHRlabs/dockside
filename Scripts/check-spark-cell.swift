@@ -448,7 +448,259 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         let offlineInfo = hover.card.accessibilityValue() as? String ?? ""
         check(offlineInfo.contains("offline") && offlineInfo.contains("Seat 23"),
               "Crowded overlay retains offline Spark and the final account (\(scheme))")
+    }
+}
 
+extension BubblePanel {
+    fileprivate var checkCard: UsageOverlayView { hoverCard.card }
+}
+
+/// Lays renders out in one image, so every Spark state can be compared side by side.
+@MainActor
+private func writeSheet(_ images: [NSBitmapImageRep], columns: Int, name: String, to directory: URL) throws {
+    let gap: CGFloat = 8
+    let cellWidth = images.map(\.size.width).max()!
+    let cellHeight = images.map(\.size.height).max()!
+    let rows = (images.count + columns - 1) / columns
+    let width = Int(ceil(CGFloat(columns) * (cellWidth + gap) + gap))
+    let height = Int(ceil(CGFloat(rows) * (cellHeight + gap) + gap))
+    let sheet = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * 2, pixelsHigh: height * 2,
+                                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                 colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    sheet.size = NSSize(width: width, height: height)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: sheet)!
+    NSColor.systemGray.setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    for (index, image) in images.enumerated() {
+        let x = gap + CGFloat(index % columns) * (cellWidth + gap)
+        let y = CGFloat(height) - gap - CGFloat(index / columns) * (cellHeight + gap) - image.size.height
+        image.draw(in: NSRect(x: x, y: y, width: image.size.width, height: image.size.height))
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    try write(sheet, name: name, to: directory)
+}
+
+@MainActor
+private func checkActiveDecodeContract(in directory: URL) throws {
+    // Whole seconds, so the ISO times in the fixtures round-trip exactly; current, so account readings are live.
+    let base = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+    func stamp(_ offset: TimeInterval) -> String { UsageDate.format(base.addingTimeInterval(offset)) }
+    func decodeJSON(_ object: [String: Any]) -> SparkStatus {
+        let data = try! JSONSerialization.data(withJSONObject: object)
+        return try! JSONDecoder().decode(SparkStatus.self, from: data)
+    }
+    /// One native Ladder reply taken `offset` seconds after `base`; nil stands for JSON null.
+    func native(at offset: TimeInterval, running: Int = 4, waiting: Int = 2, tps: Double? = 66,
+                decode: Double?, prefill: Double?, phase: String?, average: Double?,
+                last: Double?, lastAt: TimeInterval? = nil) -> SparkStatus {
+        func value(_ number: Double?) -> Any { number as Any? ?? NSNull() }
+        return decodeJSON([
+            "reachable": true, "models": [model], "tps": value(tps), "tps_at": stamp(offset),
+            "running": running, "waiting": waiting, "lanes_total": 4, "lanes_ours": 2, "checked_at": stamp(offset),
+            "decode_tps": value(decode), "prefill_tps": value(prefill), "phase": phase as Any? ?? NSNull(),
+            "decode_at": stamp(offset), "lane_tps": value(decode.flatMap { $0 > 0 ? $0 / 4 : nil }),
+            "active_avg_tps": value(average), "active_avg_lane_tps": value(average.map { $0 / 4 }),
+            "active_samples": average == nil ? 0 : 12, "active_window_s": 3600,
+            "last_active_avg_tps": value(last), "last_active_avg_lane_tps": value(last.map { $0 / 4 }),
+            "last_active_at": last == nil ? NSNull() : stamp(lastAt ?? offset) as Any
+        ])
+    }
+    func at(_ offset: TimeInterval) -> Date { base.addingTimeInterval(offset) }
+
+    // 1. Every field decodes, and each phase reads as the contract says.
+    let decoding = native(at: 0, decode: 66, prefill: 0, phase: "decoding", average: 62.4, last: 62.4)
+    check(decoding.hasActiveDecodeFields && decoding.decodeTps == 66 && decoding.prefillTps == 0
+          && decoding.phase == .decoding && decoding.laneTps == 16.5 && decoding.activeAvgTps == 62.4
+          && decoding.activeAvgLaneTps == 15.6 && decoding.activeSamples == 12 && decoding.activeWindowSeconds == 3600
+          && decoding.lastActiveAvgTps == 62.4 && decoding.lastActiveAvgLaneTps == 15.6 && decoding.lastActiveAt == at(0),
+          "Active-decode contract decodes every field, including last_active_*")
+    check(decoding.isLiveDecoding(at: at(0)) && decoding.headline()?.value == 62.4
+          && decoding.headline()?.source == .activeAverage && decoding.bubbleStateText(at: at(0)) == "Decoding"
+          && decoding.ageDate(of: decoding.headline()!, at: at(0)) == nil,
+          "Decoding shows the active average, undimmed and without an age")
+    let mixed = native(at: 15, waiting: 4, decode: 54, prefill: 742.9, phase: "mixed", average: 60, last: 60)
+    check(mixed.isLiveDecoding(at: at(15)) && mixed.bubbleStateText(at: at(15)) == "Mixed",
+          "Mixed counts as decoding now")
+    let prefilling = native(at: 30, running: 2, decode: 0, prefill: 742.9, phase: "prefilling", average: 60, last: 60,
+                            lastAt: 15)
+    check(!prefilling.isLiveDecoding(at: at(30)) && prefilling.bubbleStateText(at: at(30)) == "Prefilling"
+          && prefilling.headline()?.value == 60, "Prefill-only is not decoding and keeps the active average")
+    let idle = native(at: 45, running: 0, waiting: 0, decode: 0, prefill: 0, phase: "idle", average: 60, last: 60,
+                      lastAt: 15)
+    check(!idle.isLiveDecoding(at: at(45)) && idle.headline()?.value == 60 && idle.bubbleStateText(at: at(45)) == "Idle · 30s",
+          "Idle keeps the average with the age of last_active_at, not tps_at: \(idle.bubbleStateText(at: at(45)))")
+
+    // 2. active_avg_tps null shows last_active_avg_tps with the age of last_active_at; a dash only when both are null.
+    let carried = native(at: 4000, running: 0, waiting: 0, decode: 0, prefill: 0, phase: "idle", average: nil,
+                         last: 60, lastAt: 15)
+    check(carried.headline()?.value == 60 && carried.headline()?.source == .lastAverage
+          && carried.laneAverage == 15 && carried.bubbleStateText(at: at(4000)) == "Idle · 1h",
+          "An emptied window shows the last average dimmed with its age: \(carried.bubbleStateText(at: at(4000)))")
+    let carriedPrefill = native(at: 4000, decode: 0, prefill: 300, phase: "prefilling", average: nil, last: 60, lastAt: 15)
+    check(carriedPrefill.bubbleStateText(at: at(4000)) == "Prefilling · 1h"
+          && carriedPrefill.bubbleStateText(at: at(4000), short: true) == "Prefill · 1h",
+          "A carried average keeps its age while prefilling")
+    let carriedAfter = SparkStatus.updated(after: carried, previous: idle, at: at(4000))!
+    check(carriedAfter.headline() == carried.headline() && carriedAfter.activeAvgTps == nil,
+          "Dockside leaves a reachable native reading as Ladder sent it")
+    let never = native(at: 4000, running: 0, waiting: 0, tps: 54, decode: 0, prefill: 0, phase: "idle",
+                       average: nil, last: nil)
+    let neverAfter = SparkStatus.updated(after: never, previous: idle, at: at(4000))!
+    check(never.headline(plottedAverage: 61) == nil && never.speedText == nil && neverAfter.headline() == nil,
+          "A dash only when both averages are null: no tps or plotted stand-in, no client carry-over")
+
+    // 3. phase null when prefill is unknown: not "decoding"; running 0 with a decoding phase is decoding.
+    let unknown = native(at: 60, decode: 50, prefill: nil, phase: nil, average: 60, last: 60)
+    check(!unknown.isLiveDecoding(at: at(60)) && unknown.effectivePhase(at: at(60)) == nil && unknown.decodeTps == 50
+          && unknown.bubbleStateText(at: at(60)) == "4 of 4 busy",
+          "A positive decode with no prefill number is not called decoding")
+    let noRunning = native(at: 0, running: 0, waiting: 0, decode: 66, prefill: 0, phase: "decoding", average: 66, last: 66)
+    let noRunningAfter = SparkStatus.updated(after: noRunning, previous: nil, at: at(0))!
+    check(noRunningAfter.isLiveDecoding(at: at(0)) && noRunningAfter.idleSince == nil
+          && noRunningAfter.stateText(at: at(0)) == "1 of 4 busy" && SparkLanes(noRunningAfter, setting: 0).lit == 1,
+          "Decoding is derived from phase, not the running count: one lane lit, never idle")
+
+    // 4. Offline keeps the last average and its age; a legacy-health Ladder is not mistaken for a native one.
+    let lost = SparkStatus.updated(after: nil, previous: idle, at: at(4000))!
+    let partial = SparkStatus.updated(after: decodeJSON(["reachable": false, "tps": 9.5]), previous: idle, at: at(4000))!
+    for status in [lost, partial] {
+        check(!status.reachable && status.headline()?.value == 60 && status.headline()?.source == .lastAverage
+              && status.headline()?.at == at(15) && status.bubbleStateText(at: at(4000)) == "offline",
+              "Offline keeps the last average and last_active_at")
+    }
+    let legacyHealth = decodeJSON([
+        "reachable": true, "models": [model], "tps": 40.0, "tps_at": stamp(0), "running": 2, "waiting": 0,
+        "lanes_total": 4, "lanes_ours": 2, "checked_at": stamp(0), "decode_tps": NSNull(), "prefill_tps": NSNull(),
+        "phase": NSNull(), "decode_at": NSNull(), "active_avg_tps": NSNull(), "active_samples": 0,
+        "active_window_s": 3600, "last_active_avg_tps": NSNull(), "last_active_at": NSNull()
+    ])
+    check(!legacyHealth.hasActiveDecodeFields && legacyHealth.headline(plottedAverage: 30)?.value == 30
+          && legacyHealth.headline()?.source == .lastReading && legacyHealth.headline()?.label == "Last reading",
+          "Legacy health falls back to Dockside's plotted average, then the last reading under its own label")
+
+    // 5. Small speeds and hostile values.
+    let tiny = native(at: 0, decode: 0.04, prefill: 0, phase: "decoding", average: 0.04, last: 0.04)
+    check(SparkStatus.speedString(0.04) == "<0.1" && SparkStatus.speedString(0.1) == 0.1.formatted(.number.precision(.fractionLength(1)))
+          && tiny.speedText == "<0.1", "A speed above 0 and below 0.1 reads <0.1")
+    let zeroOnly = decodeJSON([
+        "reachable": true, "models": [model], "tps": 0.0, "running": 0, "waiting": 0,
+        "lanes_total": 4, "lanes_ours": 0, "checked_at": stamp(0),
+        "decode_tps": 0.0, "prefill_tps": 0.0, "phase": "bogus",
+        "active_avg_tps": 0.0, "active_avg_lane_tps": 1e20, "active_samples": -5, "last_active_avg_tps": 0.0
+    ])
+    check(zeroOnly.activeAvgTps == nil && zeroOnly.activeAvgLaneTps == nil && zeroOnly.lastActiveAvgTps == nil
+          && zeroOnly.phase == nil && zeroOnly.activeSamples == 0 && zeroOnly.headline() == nil && zeroOnly.speedText == nil,
+          "Zero and out-of-range fields are dropped and never display 0")
+
+    // 6. The chart plots only decoding samples.
+    let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { panel.stop() }
+    let card = panel.checkCard
+    for (status, offset) in [(decoding, 0.0), (mixed, 15), (mixed, 20), (prefilling, 30), (idle, 45), (unknown, 60)] {
+        card.now = at(offset)
+        panel.updateSpark(status, at: at(offset))
+    }
+    let plotted: [Double?] = card.sparkSamples.map { $0.value }
+    check(plotted == [66, 54], "Only decoding samples are plotted; prefill, idle, unknown phase and repeats add nothing: \(plotted)")
+    let figures = card.sparkFigures(idle, now: at(45))
+    check(figures?.peak == 66 && figures?.average == 60 && figures?.low == 54,
+          "Peak, average and low cover only the plotted decoding samples")
+
+    // 7. The zoom tooltip and VoiceOver.
+    card.now = at(15)
+    panel.updateSpark(mixed, at: at(15))
+    card.zoomTo(.spark)
+    card.frame.size = card.fit(maxWidth: 644)
+    let chart = card.zoomChart(.spark)
+    let scrub = card.scrubLines(at: NSPoint(x: chart.maxX - 12, y: chart.midY))
+    check(scrub.contains { $0.contains("Avg while running") } && scrub.contains { $0.contains("Per lane") },
+          "Spark zoom tooltip reports Avg while running and Per lane: \(scrub)")
+    card.exitZoom()
+    card.now = at(4000)
+    panel.updateSpark(carried, at: at(4000))
+    let carriedSpoken = card.accessibilityValue() as? String ?? ""
+    check(carriedSpoken.contains("60.0 tokens per second last, avg while running")
+          && carriedSpoken.contains("last average 1 h ago"), "VoiceOver gives the carried average and its age: \(carriedSpoken)")
+
+    // 8. Older Ladder fallback averages only Dockside's plotted samples.
+    let legacyPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { legacyPanel.stop() }
+    func legacy(_ offset: TimeInterval, tps: Double, running: Int, timed: Bool = true) -> SparkStatus {
+        var object: [String: Any] = [
+            "reachable": true, "models": [model], "tps": tps, "running": running, "waiting": 0,
+            "lanes_total": 4, "lanes_ours": 2, "checked_at": stamp(offset)
+        ]
+        if timed { object["tps_at"] = stamp(offset) }
+        return decodeJSON(object)
+    }
+    let legacyIdle = legacy(0, tps: 60, running: 0, timed: false)
+    legacyPanel.checkCard.now = at(0)
+    legacyPanel.updateSpark(legacy(-30, tps: 40, running: 2), at: at(-30))
+    legacyPanel.updateSpark(legacy(-15, tps: 60, running: 2), at: at(-15))
+    legacyPanel.updateSpark(legacyIdle, at: at(0))
+    let legacyFigures = legacyPanel.checkCard.sparkFigures(legacyIdle, now: at(0))
+    let legacySpoken = legacyPanel.checkCard.accessibilityValue() as? String ?? ""
+    check(!legacyIdle.hasActiveDecodeFields && legacyFigures?.average == 50
+          && legacySpoken.contains("50.0 tokens per second last"),
+          "Older Ladder without active-decode fields averages only its plotted samples: \(legacySpoken)")
+
+    try renderStates([
+        ("decoding", decoding, at(0)), ("mixed", mixed, at(15)), ("prefilling", prefilling, at(30)),
+        ("idle", idle, at(345)), ("carried", carried, at(4000)), ("never", never, at(4000)),
+        ("tiny", tiny, at(0)), ("offline", lost, at(4000))
+    ], in: directory)
+}
+
+/// Draws each state as the Dock bubble (normal and compact), the overlay tile and the zoomed card, dark and light.
+@MainActor
+private func renderStates(_ states: [(String, SparkStatus, Date)], in directory: URL) throws {
+    for (dark, scheme) in [(true, "dark"), (false, "light")] {
+        var bubbles: [NSBitmapImageRep] = []
+        var tiles: [NSBitmapImageRep] = []
+        var zooms: [NSBitmapImageRep] = []
+        for (_, raw, now) in states {
+            // A reply is as fresh as the moment it is drawn, except the one that is meant to be offline.
+            var status = raw
+            if raw.reachable, raw.isStale(at: now) || raw.checkedAt != now {
+                var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(raw)) as! [String: Any]
+                object["checked_at"] = UsageDate.format(now)
+                object["decode_at"] = UsageDate.format(now)
+                status = try JSONDecoder().decode(SparkStatus.self, from: JSONSerialization.data(withJSONObject: object))
+            }
+            let reading = UsageReading(label: "Codex", provider: .codex, duration: 7 * 86400, used: 38,
+                                       resetsAt: now + 5 * 86400, observedAt: now, stateIsOK: true,
+                                       account: "Codex", isWeekly: true)
+            for available in [CGFloat(650), 120] {
+                let dock = DockLocation(frame: NSRect(x: available + 12, y: 4, width: 400, height: 50),
+                                        orientation: .bottom, screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                                        backingScale: 2)
+                let placement = BubblePanel.placement(at: dock, previous: nil, readings: [reading], hasSpark: true)
+                let meters = UsageMetersView(frame: NSRect(origin: .zero, size: placement.frame.size))
+                meters.theme = .ticks
+                meters.stage = placement.stage
+                meters.now = now
+                meters.readings = [reading]
+                meters.spark = status
+                bubbles.append(render(meters, dark: dark))
+            }
+            let samples: [MinuteSamples<Double?>.Sample] = status.headline() == nil ? [] : (0..<40).map { index in
+                MinuteSamples<Double?>.Sample(at: now.addingTimeInterval(Double(index - 39) * 15 - 420),
+                                              value: 52 + Double((index * 7) % 23))
+            }
+            let hover = HoverCardPanel()
+            hover.card.now = now
+            hover.update([reading], spark: status, sparkSamples: samples)
+            _ = hover.size(maxWidth: 800, maxHeight: 700)
+            tiles.append(render(hover.card, dark: dark))
+            hover.card.zoomTo(.spark)
+            hover.card.frame.size = hover.card.fit(maxWidth: 644)
+            zooms.append(render(hover.card, dark: dark))
+        }
+        try writeSheet(bubbles, columns: 2, name: "states-bubbles-\(scheme)", to: directory)
+        try writeSheet(tiles, columns: 4, name: "states-tiles-\(scheme)", to: directory)
+        try writeSheet(Array(zooms.prefix(4)), columns: 2, name: "states-zoom-a-\(scheme)", to: directory)
+        try writeSheet(Array(zooms.suffix(4)), columns: 2, name: "states-zoom-b-\(scheme)", to: directory)
     }
 }
 
@@ -477,6 +729,7 @@ private struct SparkCellCheck {
         }
         let (busy, eight, offline) = await checkPolling(url: url, session: session)
         try checkRendering(busy: busy, eight: eight, offline: offline, in: directory)
+        try checkActiveDecodeContract(in: directory)
         if failures > 0 { exit(1) }
         print("Spark cell checks passed")
     }

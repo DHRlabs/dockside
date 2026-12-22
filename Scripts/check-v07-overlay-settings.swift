@@ -979,6 +979,8 @@ private enum OverlaySettingsCheck {
         precondition(inkBounds(render(card), speedRow).map { $0.maxX - $0.minX } == cached.maxX - cached.minX,
                      "The idle Spark card must still render its cached speed")
 
+        // Plotted samples are a cached speed too (the fallback average), so clear them for the placeholder case.
+        panel.updateSpark(nil)
         panel.updateSpark(status("""
             {"reachable":false,"models":["Sample Model"],"running":0,"waiting":0,"lanes_total":6,"checked_at":"\(time)"}
             """), at: now)

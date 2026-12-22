@@ -208,10 +208,21 @@ final class UsageOverlayView: NSView {
             } + (group.lead?.availableResets(at: now).map(\.expiryLine) ?? [])).joined(separator: ", ")
         }
         let sparkText = spark.map { $0.normalized(at: now) }.map { status in
-            let speed = status.speedText.map { "\($0) tokens per second \(isLive(status, at: now) ? "live" : "last")" }
-            let model = SparkDrawing.accessibilityText(status, lanes: sparkLanes, at: now, includesSpeed: false)
+            let figures = sparkFigures(status, now: now)
+            let headline = status.headline(plottedAverage: figures?.average)
+            let live = isLive(status, at: now)
+            let speed = headline.map {
+                "\(SparkStatus.speedString($0.value)) tokens per second \(live ? "live" : "last"), \($0.label.lowercased())"
+            }
+            let age = headline.flatMap { headline in
+                status.ageDate(of: headline, at: now).map {
+                    "\(headline.source == .lastReading ? "read" : "last average") \(SparkStatus.longAge(of: $0, at: now))"
+                }
+            }
+            let model = SparkDrawing.accessibilityText(status, lanes: sparkLanes, averageSpeed: figures?.average,
+                                                       at: now, includesSpeed: false)
             let lanes = SparkLanes(status, setting: sparkLanes)
-            return ([model, "\(lanes.shown) lanes", speed, "last \(DocksideSettings.historySpoken(sparkMinutes))"]
+            return ([model, "\(lanes.shown) lanes", speed, age, "last \(DocksideSettings.historySpoken(sparkMinutes))"]
                 .compactMap { $0 }).joined(separator: ", ")
         }
         setAccessibilityElement(true)
@@ -756,18 +767,24 @@ final class UsageOverlayView: NSView {
         let live = isLive(status, at: now)
         let lanes = SparkLanes(status, setting: sparkLanes)
         let queued = lanes.extraWaiting
+        let figures = sparkFigures(status, now: now)
+        let headline = status.headline(plottedAverage: figures?.average)
+        let avgText = headline.map { SparkStatus.speedString($0.value) }
         drawTileHeader(icon: (nil, BubblePanel.AccountIcon.images[.spark]), name: "Spark", banked: 0,
-                       digits: status.speedText ?? "--", unit: status.speedText != nil ? "tok/s" : nil,
-                       in: rect, top: top, palette: palette, dim: !live, waiting: queued)
-        // The last speed stays on screen, dimmed, while the Spark is offline or idle.
+                       digits: avgText ?? "--", unit: avgText != nil ? "tok/s" : nil,
+                       in: rect, top: top, palette: palette, dim: !live || headline?.source == .lastAverage,
+                       waiting: queued)
+        // The last average stays on screen, dimmed, while the Spark is offline, idle or prefilling.
         let rest = " · \(sparkStateText(status, at: now)) · \(queued) queued"
         drawSubtitle(bold: status.shortModel ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
 
         let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
         let plot = NSRect(x: chart.minX, y: chart.minY + 5, width: width, height: 60)
-        let peak = max(10, (sparkSamples.compactMap(\.value).max() ?? 0) * 1.15)
-        drawMinuteChart(sparkSamples, now: now, range: 0...peak, in: plot, color: palette.spark, palette: palette,
-                        flipped: true, window: TimeInterval(sparkMinutes * 60), levels: [0, 1])
+        let plotted = sparkSamples.filter { $0.value == nil || ($0.value ?? 0) > 0 }
+        let peak = max(10, (plotted.compactMap(\.value).max() ?? 0) * 1.15)
+        drawMinuteChart(plotted, now: now, range: 0...peak, in: plot, color: palette.spark, palette: palette,
+                        flipped: true, window: TimeInterval(sparkMinutes * 60), levels: [0, 1],
+                        gapAfter: status.hasActiveDecodeFields ? 90 : nil)
         let label = NSFont.systemFont(ofSize: 8, weight: .medium)
         line(Self.axisLabel(sparkMinutes), x: chart.minX, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary)
         line("tok/s", x: chart.midX - 25, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary,
@@ -781,17 +798,42 @@ final class UsageOverlayView: NSView {
         SparkDrawing.drawLaneRow(status, lanes: lanes, in: NSRect(x: x + 35, y: rowTop + 3.5, width: width - 35, height: 8),
                                  gap: 3, rounded: theme == .glass || theme == .ticks, palette: palette)
         rowTop += 15
-        let ours = min(status.lanesOurs, status.lanesTotal)
-        line(status.lanesTotal == 0 ? "No lanes reported" : "\(ours) ours · \(status.lanesTotal - ours) shared",
-             x: x, centerY: rowTop + 7.5, width: width - 50, font: small, color: palette.secondary)
-        let word = live ? "live" : "last"
-        let wordWidth = ceil(textSize(word, font: small).width)
-        line(word, x: x + width - wordWidth, centerY: rowTop + 7.5, width: wordWidth + 2, font: small, color: palette.secondary)
-        (live ? palette.spark : palette.secondary.withAlphaComponent(0.5)).setFill()
+        let phase = status.effectivePhase(at: now)
+        let phaseWord: String
+        let dotColor: NSColor
+        if !status.reachable || status.isStale(at: now) {
+            phaseWord = status.hasActiveDecodeFields ? "Offline" : "last"
+            dotColor = palette.secondary.withAlphaComponent(0.5)
+        } else if let phase {
+            phaseWord = phase.label
+            switch phase {
+            case .decoding, .mixed: dotColor = palette.spark
+            case .prefilling: dotColor = palette.amber
+            case .idle: dotColor = palette.secondary.withAlphaComponent(0.5)
+            }
+        } else {
+            phaseWord = live ? "Decoding" : status.hasActiveDecodeFields ? "Phase unknown" : "last"
+            dotColor = live ? palette.spark : palette.secondary.withAlphaComponent(0.5)
+        }
+        let wordWidth = ceil(textSize(phaseWord, font: small).width)
+        var avgLabel = headline?.label ?? "Avg while running"
+        if let headline, let date = status.ageDate(of: headline, at: now) {
+            avgLabel += " · \(SparkStatus.shortAge(of: date, at: now)) ago"
+        }
+        line(avgLabel, x: x, centerY: rowTop + 7.5, width: max(0, width - wordWidth - 14), font: small, color: palette.secondary)
+        line(phaseWord, x: x + width - wordWidth, centerY: rowTop + 7.5, width: wordWidth + 2, font: small, color: palette.secondary)
+        dotColor.setFill()
         NSBezierPath(ovalIn: NSRect(x: x + width - wordWidth - 10, y: rowTop + 4.5, width: 6, height: 6)).fill()
         rowTop += 15
-        line(checkedText(status, at: now), x: x, centerY: rowTop + 8, width: width, font: .systemFont(ofSize: 10),
+        let ours = min(status.lanesOurs, status.lanesTotal)
+        let lanesNote = status.lanesTotal == 0 ? "No lanes reported" : "\(ours) ours · \(status.lanesTotal - ours) shared"
+        let checked = checkedText(status, at: now)
+        let footerFont = NSFont.systemFont(ofSize: 10)
+        let checkedWidth = ceil(textSize(checked, font: footerFont).width) + 2
+        line(lanesNote, x: x, centerY: rowTop + 8, width: max(0, width - checkedWidth - 6), font: footerFont,
              color: palette.tertiary)
+        line(checked, x: x + width - checkedWidth, centerY: rowTop + 8, width: checkedWidth, font: footerFont,
+             color: palette.tertiary, alignment: .right)
     }
 
     func checkedText(_ status: SparkStatus, at now: Date) -> String {
@@ -912,9 +954,7 @@ final class UsageOverlayView: NSView {
     // MARK: Text
 
     func isLive(_ status: SparkStatus, at now: Date) -> Bool {
-        status.reachable && status.running > 0 && status.tps.map { $0.isFinite && $0 >= 0 } == true
-            && !status.isStale(at: now)
-            && (status.tpsAt ?? status.checkedAt).map { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) } != false
+        status.isLiveDecoding(at: now)
     }
 
     static let dayHour = formatter("EEEj")
