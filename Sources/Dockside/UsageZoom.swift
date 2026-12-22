@@ -925,7 +925,7 @@ extension UsageOverlayView {
     private func sparkPhaseChip(_ status: SparkStatus, at now: Date, palette: DocksidePalette)
         -> (text: String, fill: NSColor, ink: NSColor)? {
         guard status.reachable, !status.isStale(at: now) else {
-            return ("Offline", palette.ghostWhite, palette.secondary)
+            return (status.downWord(at: now).capitalized, palette.ghostWhite, palette.secondary)
         }
         guard let phase = status.effectivePhase(at: now) else { return nil }
         switch phase {
@@ -1314,7 +1314,8 @@ extension UsageOverlayView {
             if !live {
                 let offline = !status.reachable || status.isStale(at: now)
                 let state = status.hasActiveDecodeFields
-                    ? (offline ? "Offline" : status.effectivePhase(at: now)?.label) : Optional(status.stateText(at: now))
+                    ? (offline ? status.downWord(at: now).capitalized : status.effectivePhase(at: now)?.label)
+                    : Optional(status.stateText(at: now))
                 // In the legend strip, where it can never print over the peak label.
                 legend(["last \(SparkStatus.speedString(value))", state].compactMap { $0 }.joined(separator: " · "))
             }
@@ -1338,8 +1339,10 @@ extension UsageOverlayView {
         let positive = sparkSamples.filter { ($0.value ?? 0) > 0 }
         let gaps = sparkSamples.filter { $0.value == nil }.map(\.at)
         let pointed = now.addingTimeInterval(-age)
+        // A gap between the pointer and a sample, or under either, keeps that sample's speed out of the tooltip.
+        let slop = 0.001
         let nearest = positive.filter { sample in
-            !gaps.contains { $0 > min(sample.at, pointed) && $0 < max(sample.at, pointed) }
+            !gaps.contains { $0 >= min(sample.at, pointed) - slop && $0 <= max(sample.at, pointed) + slop }
         }.min { abs(now.timeIntervalSince($0.at) - age) < abs(now.timeIntervalSince($1.at) - age) }
         if let nearest, let value = nearest.value, abs(now.timeIntervalSince(nearest.at) - age) <= 25 {
             lines.append(TipLine(color: palette.spark, label: "", value: "\(SparkStatus.speedString(value)) tok/s"))

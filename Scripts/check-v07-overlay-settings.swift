@@ -2104,7 +2104,7 @@ private enum OverlaySettingsCheck {
         for dark in [true, false] {
             let palette = DocksidePalette(dark: dark)
             card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            precondition(card.sparkStateText(stale, at: now) == "offline" && card.sparkStateText(fresh, at: now).contains("busy"))
+            precondition(card.sparkStateText(stale, at: now) == "stale" && card.sparkStateText(fresh, at: now).contains("busy"))
             let staleImage = render(card)
             try save(staleImage, name: "zoom-spark-stale-" + (dark ? "dark" : "light"))
             precondition(!hasColor(palette.spark, in: staleImage, region: laneRegion),

@@ -248,6 +248,10 @@ final class BubblePanel: NSPanel {
     private var sparkMeasurement: SparkStatus.Measurement?
     /// Plotted samples taken while prefill ran beside decoding, so the charts can mark them.
     private var sparkMixedTimes: Set<Date> = []
+    /// Gaps timed by when this Mac noticed (a failed or old poll), not by a reading of Spark.
+    private var sparkSyntheticGaps: Set<Date> = []
+    /// The newest speed time an older Ladder reported with no lane running: never a verified decoding reading.
+    private var sparkIdleSpeedTime: Date?
     private var closeTimer: Timer?
     private var location: DockLocation?
     private var stage: DockStage?
@@ -326,34 +330,30 @@ final class BubblePanel: NSPanel {
             }
             sparkSource = status.source
             sparkMeasurement = measurement ?? sparkMeasurement
+            var decoded: (speed: Double, at: Date)?
             if status.hasActiveDecodeFields {
                 // Only live decoding readings (decode_tps > 0 and fresh) are plotted.
-                let sampleTime = status.decodeAt ?? status.checkedAt ?? now
-                if let speed = status.liveDecodeSpeed(at: now) {
-                    if lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
-                        sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)
-                        lastSparkSampleTime = sampleTime
-                        if status.phase == .mixed { sparkMixedTimes.insert(min(now, sampleTime)) }
-                    }
-                } else if let last = sparkHistory.last {
-                    // Every reading that is not decoding marks a gap, so neither the line nor the tooltip reaches
-                    // across it. It is timed by its own reading so the next decoding one still lands after it.
-                    let readAt = status.isFresh(at: now) ? status.decodeAt ?? status.checkedAt : nil
-                    let gapAt = min(now, readAt ?? now)
-                    if gapAt > last.at { sparkHistory.append(nil, at: gapAt) }
+                decoded = status.liveDecodeSpeed(at: now).map { ($0, status.readAt ?? now) }
+            } else if status.reachable, !status.isStale(at: now),
+                      let speed = status.tps, speed.isFinite, speed > 0, let at = status.tpsAt,
+                      SparkStatus.speedSampleAge.contains(now.timeIntervalSince(at)) {
+                // Older Ladder fallback: a running lane and a time of its own that no idle reply has shown already,
+                // so neither an idle nor a cached speed is averaged.
+                if status.running == 0 {
+                    sparkIdleSpeedTime = max(at, sparkIdleSpeedTime ?? at)
+                } else if sparkIdleSpeedTime.map({ at > $0 }) ?? true {
+                    decoded = (speed, at)
                 }
-            } else {
-                // Older Ladder fallback: only a positive reading with its own new timestamp counts, so a cached speed
-                // is never averaged twice.
-                if status.reachable, !status.isStale(at: now),
-                   let speed = status.tps, speed.isFinite, speed > 0, let sampleTime = status.tpsAt,
-                   SparkStatus.speedSampleAge.contains(now.timeIntervalSince(sampleTime)),
-                   lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
-                    sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)
-                    lastSparkSampleTime = sampleTime
-                } else if !status.reachable || status.tps == nil || status.running == 0 {
-                    sparkHistory.append(nil, at: now)
+            }
+            if let decoded, lastSparkSampleTime.map({ decoded.at > $0 }) ?? true {
+                let at = min(now, decoded.at)
+                if plotSparkSample(decoded.speed, at: at) {
+                    lastSparkSampleTime = decoded.at
+                    if status.phase == .mixed { sparkMixedTimes.insert(at) }
                 }
+            } else if status.hasActiveDecodeFields ? status.liveDecodeSpeed(at: now) == nil
+                        : !status.reachable || status.tps == nil || status.running == 0 {
+                markSparkGap(status, at: now)
             }
         } else {
             clearSparkSeries()
@@ -361,6 +361,7 @@ final class BubblePanel: NSPanel {
         }
         let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
         sparkMixedTimes = sparkMixedTimes.filter { now.timeIntervalSince($0) <= longest }
+        sparkSyntheticGaps = sparkSyntheticGaps.filter { now.timeIntervalSince($0) <= longest }
         hoverCard.card.sparkMixedTimes = sparkMixedTimes
         spark = status
         scheduleSparkRefresh()
@@ -370,8 +371,44 @@ final class BubblePanel: NSPanel {
     private func clearSparkSeries() {
         sparkHistory.removeAll()
         lastSparkSampleTime = nil
+        sparkIdleSpeedTime = nil
         sparkMeasurement = nil
         sparkMixedTimes = []
+        sparkSyntheticGaps = []
+    }
+
+    /// Every reading that is not decoding marks a gap, the first one included, so neither the line nor the tooltip
+    /// reaches across it. It is timed by its own reading when that is recent, so the next decoding one still lands after it.
+    private func markSparkGap(_ status: SparkStatus, at now: Date) {
+        let readAt = status.hasActiveDecodeFields ? status.readAt : status.checkedAt
+        let own = status.reachable && !status.isStale(at: now)
+            ? readAt.flatMap { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) ? $0 : nil } : nil
+        let at = min(now, own ?? now)
+        if sparkHistory.append(nil, at: at, replacingLast: false), own == nil { sparkSyntheticGaps.insert(at) }
+    }
+
+    /// Adds a decoding sample. A reading taken just before a failed poll was noticed belongs after that break, not
+    /// lost behind it, so this Mac's own gap moves to between the two samples.
+    private func plotSparkSample(_ speed: Double, at: Date) -> Bool {
+        var displaced: [Date] = []
+        while let last = sparkHistory.last, last.value == nil, last.at >= at, sparkSyntheticGaps.contains(last.at) {
+            sparkSyntheticGaps.remove(last.at)
+            displaced.append(last.at)
+            sparkHistory.removeLast()
+        }
+        if !displaced.isEmpty {
+            let previous = sparkHistory.last?.at
+            // Nothing newer than what is plotted: put the gaps back.
+            if let previous, at <= previous {
+                for gap in displaced.reversed() where sparkHistory.append(nil, at: gap, replacingLast: false) {
+                    sparkSyntheticGaps.insert(gap)
+                }
+                return false
+            }
+            let gap = previous.map { $0.addingTimeInterval(at.timeIntervalSince($0) / 2) } ?? at.addingTimeInterval(-1)
+            if sparkHistory.append(nil, at: gap, replacingLast: false) { sparkSyntheticGaps.insert(gap) }
+        }
+        return sparkHistory.append(speed, at: at, replacingLast: false)
     }
 
     /// The Spark as it is on screen now: a reading past its freshness window shows no busy lanes and no queue on
@@ -384,8 +421,7 @@ final class BubblePanel: NSPanel {
         guard let spark else { return nil }
         var boundaries: [Date?] = []
         if spark.reachable {
-            let readAt = spark.hasActiveDecodeFields ? spark.decodeAt ?? spark.checkedAt : spark.tpsAt ?? spark.checkedAt
-            boundaries += [readAt?.addingTimeInterval(SparkStatus.speedSampleAge.upperBound), spark.staleAt]
+            boundaries += [spark.readAt?.addingTimeInterval(SparkStatus.speedSampleAge.upperBound), spark.staleAt]
         }
         if isVisible || hoverCard.isVisible {
             let shown = spark.normalized(at: now)
@@ -395,10 +431,12 @@ final class BubblePanel: NSPanel {
             var ages = [shown.headline(plottedAverage: plottedSparkAverage(at: now)).flatMap {
                 shown.ageDate(of: $0, at: now)
             }]
-            // The hover card also dates the last decode and the last check, and the idle duration counts minutes.
-            if hoverCard.isVisible { ages += [shown.isLiveDecoding(at: now) ? nil : shown.lastActiveAt, shown.checkedAt] }
-            ages.append(shown.idleSince)
+            // The hover card also dates the last decode.
+            if hoverCard.isVisible, !shown.isLiveDecoding(at: now) { ages.append(shown.lastActiveAt) }
             boundaries += ages.map { date in date.map { SparkStatus.nextAgeChange(of: $0, after: now) } }
+            // The idle duration and the hover card's "Checked" label keep counting minutes past the first hour.
+            let minutes = [shown.idleSince, hoverCard.isVisible ? shown.checkedAt : nil]
+            boundaries += minutes.map { date in date.map { SparkStatus.nextMinuteChange(of: $0, after: now) } }
         }
         return boundaries.compactMap { $0 }.filter { $0 > now }.min()
     }

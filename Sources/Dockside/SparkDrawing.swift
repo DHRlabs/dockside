@@ -54,20 +54,31 @@ enum SparkDrawing {
         let unitRect = NSRect(x: cell.minX, y: floor + 9.5 * s, width: cell.width, height: 10 * s)
         if status.effectivePhase(at: now) == .mixed {
             // The row under the number says throttled, so the unit moves up beside the number.
-            func line(_ unit: String) -> NSAttributedString {
+            func line(_ unit: String, shrink: CGFloat = 1) -> NSAttributedString {
                 let style = NSMutableParagraphStyle()
                 style.alignment = .center
+                func sized(_ font: NSFont) -> NSFont {
+                    NSFont(descriptor: font.fontDescriptor, size: font.pointSize * shrink) ?? font
+                }
                 let text = NSMutableAttributedString(string: digits, attributes: [
-                    .font: speedFont, .foregroundColor: speedInk, .paragraphStyle: style])
+                    .font: sized(speedFont), .foregroundColor: speedInk, .paragraphStyle: style])
                 text.append(NSAttributedString(string: " " + unit, attributes: [
-                    .font: unitFont, .foregroundColor: palette.resetText, .paragraphStyle: style]))
+                    .font: sized(unitFont), .foregroundColor: palette.resetText, .paragraphStyle: style]))
                 return text
             }
-            let full = line("tok/s")
-            (ceil(full.size().width) <= cell.width ? full : line("t/s")).draw(in: speedRect)
-            drawText("throttled", in: unitRect, font: unitFont, color: palette.legible(palette.amber), alignment: .center)
+            var text = line("tok/s")
+            if ceil(text.size().width) > cell.width { text = line("t/s") }
+            var shrink: CGFloat = 1
+            while shrink > 0.3, ceil(text.size().width) > cell.width {
+                shrink -= 0.02
+                text = line("t/s", shrink: shrink)
+            }
+            text.draw(in: speedRect)
+            let (word, font) = fitted(["throttled"], width: cell.width, font: unitFont)
+            drawText(word, in: unitRect, font: font, color: palette.legible(palette.amber), alignment: .center)
         } else {
-            drawText(digits, in: speedRect, font: speedFont, color: speedInk, alignment: .center)
+            let (number, numberFont) = fitted([digits], width: cell.width, font: speedFont)
+            drawText(number, in: speedRect, font: numberFont, color: speedInk, alignment: .center)
             let (unit, font) = fitted(compactUnits(status, headline: headline, at: now), width: cell.width, font: unitFont)
             drawText(unit, in: unitRect, font: font, color: palette.resetText, alignment: .center)
         }
@@ -79,8 +90,10 @@ enum SparkDrawing {
     private static func compactUnits(_ status: SparkStatus, headline: SparkStatus.Headline?, at now: Date) -> [String] {
         let age = headline.flatMap { status.ageDate(of: $0, at: now) }.map { SparkStatus.shortAge(of: $0, at: now) }
         guard status.reachable, !status.isStale(at: now) else {
-            guard let age = age ?? headline?.at.map({ SparkStatus.shortAge(of: $0, at: now) }) else { return ["offline"] }
-            return ["offline · \(age)", "off · \(age)", "off \(age)"]
+            let word = status.downWord(at: now)
+            guard let age = age ?? headline?.at.map({ SparkStatus.shortAge(of: $0, at: now) }) else { return [word] }
+            let short = word == "offline" ? "off" : word
+            return ["\(word) · \(age)", "\(short) · \(age)", "\(short) \(age)"]
         }
         let average = headline.map { $0.source != .lastReading } ?? false
         guard let age else { return average ? ["avg tok/s", "tok/s"] : ["tok/s"] }

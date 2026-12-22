@@ -806,7 +806,7 @@ final class UsageOverlayView: NSView {
         let phaseWord: String
         let dotColor: NSColor
         if !status.reachable || status.isStale(at: now) {
-            phaseWord = "Offline"
+            phaseWord = status.downWord(at: now).capitalized
             dotColor = palette.secondary.withAlphaComponent(0.5)
         } else if let phase {
             phaseWord = phase.label
@@ -828,7 +828,7 @@ final class UsageOverlayView: NSView {
             let age = SparkStatus.shortAge(of: date, at: now)
             let short: String = switch headline.source {
             case .cleanAverage, .lastCleanAverage: "Decoding"
-            case .activeAverage, .lastAverage: "With prefill"
+            case .activeAverage, .lastAverage: headline.allMixed ? "With prefill" : "All decode"
             case .plottedAverage: "Running"
             case .lastReading: "Last"
             }
