@@ -250,8 +250,6 @@ final class BubblePanel: NSPanel {
     private var sparkMixedTimes: Set<Date> = []
     /// Gaps timed by when this Mac noticed (a failed or old poll), not by a reading of Spark.
     private var sparkSyntheticGaps: Set<Date> = []
-    /// The newest speed time an older Ladder reported with no lane running: never a verified decoding reading.
-    private var sparkIdleSpeedTime: Date?
     private var closeTimer: Timer?
     private var location: DockLocation?
     private var stage: DockStage?
@@ -330,29 +328,14 @@ final class BubblePanel: NSPanel {
             }
             sparkSource = status.source
             sparkMeasurement = measurement ?? sparkMeasurement
-            var decoded: (speed: Double, at: Date)?
-            if status.hasActiveDecodeFields {
-                // Only live decoding readings (decode_tps > 0 and fresh) are plotted.
-                decoded = status.liveDecodeSpeed(at: now).map { ($0, status.readAt ?? now) }
-            } else if status.reachable, !status.isStale(at: now),
-                      let speed = status.tps, speed.isFinite, speed > 0, let at = status.tpsAt,
-                      SparkStatus.speedSampleAge.contains(now.timeIntervalSince(at)) {
-                // Older Ladder fallback: a running lane and a time of its own that no idle reply has shown already,
-                // so neither an idle nor a cached speed is averaged.
-                if status.running == 0 {
-                    sparkIdleSpeedTime = max(at, sparkIdleSpeedTime ?? at)
-                } else if sparkIdleSpeedTime.map({ at > $0 }) ?? true {
-                    decoded = (speed, at)
+            // Only live decoding readings are plotted, each once; any other reading is a break in the line.
+            if let speed = status.liveDecodeSpeed(at: now) {
+                let read = status.readAt ?? now
+                if lastSparkSampleTime.map({ read > $0 }) ?? true, plotSparkSample(speed, at: min(now, read)) {
+                    lastSparkSampleTime = read
+                    if status.phase == .mixed { sparkMixedTimes.insert(min(now, read)) }
                 }
-            }
-            if let decoded, lastSparkSampleTime.map({ decoded.at > $0 }) ?? true {
-                let at = min(now, decoded.at)
-                if plotSparkSample(decoded.speed, at: at) {
-                    lastSparkSampleTime = decoded.at
-                    if status.phase == .mixed { sparkMixedTimes.insert(at) }
-                }
-            } else if status.hasActiveDecodeFields ? status.liveDecodeSpeed(at: now) == nil
-                        : !status.reachable || status.tps == nil || status.running == 0 {
+            } else {
                 markSparkGap(status, at: now)
             }
         } else {
@@ -371,7 +354,6 @@ final class BubblePanel: NSPanel {
     private func clearSparkSeries() {
         sparkHistory.removeAll()
         lastSparkSampleTime = nil
-        sparkIdleSpeedTime = nil
         sparkMeasurement = nil
         sparkMixedTimes = []
         sparkSyntheticGaps = []

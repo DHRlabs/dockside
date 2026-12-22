@@ -12,16 +12,22 @@ struct SparkLanes: Equatable {
     let hiddenBusy: Int
     /// Sessions waiting for a lane, plus the busy ones past the last drawn lane. Zero while offline.
     let extraWaiting: Int
+    /// False when offline, stale or undated: nothing is lit or queued, and the counts read as dashes.
+    let known: Bool
 
     init(_ status: SparkStatus, setting: Int, running: Int? = nil, at now: Date = Date()) {
         reported = status.lanesTotal
         shown = setting > 0 ? min(12, max(1, setting)) : min(12, max(0, status.lanesTotal))
-        let busy = status.reachable ? min(SparkStatus.maxCount, max(0, running ?? status.busyLanes(at: now))) : 0
+        known = status.countsKnown(at: now)
+        let busy = known ? min(SparkStatus.maxCount, max(0, running ?? status.busyLanes(at: now))) : 0
         lit = min(busy, shown)
         hiddenBusy = max(0, busy - shown)
         let (queued, overflow) = max(0, status.waiting).addingReportingOverflow(hiddenBusy)
-        extraWaiting = status.reachable ? (overflow ? Int.max : queued) : 0
+        extraWaiting = known ? (overflow ? Int.max : queued) : 0
     }
+
+    var busyText: String { known ? "\(lit)/\(shown)" : "--" }
+    var queuedText: String { known ? "\(extraWaiting)" : "--" }
 }
 
 @MainActor
@@ -186,7 +192,7 @@ enum SparkDrawing {
     }
 
     /// One block per lane, all the same width with the same gap: running lanes lit, idle lanes ghosted.
-    /// An unreachable Spark draws dashed outlines.
+    /// Lanes whose occupancy is unknown draw dashed outlines.
     static func drawLaneRow(_ status: SparkStatus, lanes: SparkLanes, in bar: NSRect, gap: CGFloat, rounded: Bool,
                             palette: DocksidePalette) {
         let total = lanes.shown
@@ -196,7 +202,7 @@ enum SparkDrawing {
         for lane in 0..<total {
             let rect = NSRect(x: bar.minX + CGFloat(lane) * (width + gap), y: bar.minY, width: width,
                               height: bar.height)
-            drawLane(rect, radius: radius, status: status, lit: lane < lanes.lit, palette: palette)
+            drawLane(rect, radius: radius, known: lanes.known, lit: lane < lanes.lit, palette: palette)
         }
     }
 
@@ -255,7 +261,7 @@ enum SparkDrawing {
         let start = center.y - (CGFloat(count - 1) * step + tick) / 2
         for lane in 0..<count {
             drawLane(NSRect(x: center.x - 1.75, y: start + CGFloat(lane) * step, width: 3.5, height: tick),
-                     radius: 1, status: status, lit: lane < occupied(lanes, shown: count), palette: palette)
+                     radius: 1, known: lanes.known, lit: lane < occupied(lanes, shown: count), palette: palette)
         }
     }
 
@@ -273,7 +279,8 @@ enum SparkDrawing {
         let phase = status.hasActiveDecodeFields ? status.effectivePhase(at: now)?.label : nil
         let extra = SparkLanes(status, setting: setting, at: now).extraWaiting
         let waiting = status.reachable && extra > 0 ? "\(extra) waiting" : nil
-        return (["Spark \(status.stateText(at: now))", phase] + status.models + speeds + [waiting])
+        let state = status.reachable && !status.countsKnown(at: now) ? "busy count unavailable" : status.stateText(at: now)
+        return (["Spark \(state)", phase] + status.models + speeds + [waiting])
             .compactMap { $0 }
             .joined(separator: ", ")
     }
@@ -342,7 +349,7 @@ enum SparkDrawing {
         for lane in 0..<count {
             let left = start + CGFloat(lane) * (size + gap)
             drawLane(NSRect(x: left, y: y, width: size, height: size), radius: size * 0.27,
-                     status: status, lit: lane < occupied(lanes, shown: count), palette: palette)
+                     known: lanes.known, lit: lane < occupied(lanes, shown: count), palette: palette)
         }
     }
 
@@ -352,10 +359,9 @@ enum SparkDrawing {
         return Int((CGFloat(lanes.lit) / CGFloat(lanes.shown) * CGFloat(count)).rounded(.up))
     }
 
-    private static func drawLane(_ rect: NSRect, radius: CGFloat, status: SparkStatus, lit: Bool,
-                                palette: DocksidePalette) {
+    static func drawLane(_ rect: NSRect, radius: CGFloat, known: Bool, lit: Bool, palette: DocksidePalette) {
         let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-        if status.reachable {
+        if known {
             let color = palette.spark
             (lit ? color : palette.ghost(color)).setFill()
             path.fill()

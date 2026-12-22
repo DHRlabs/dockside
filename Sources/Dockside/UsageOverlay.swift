@@ -776,7 +776,7 @@ final class UsageOverlayView: NSView {
             while size > 7.5, ceil(textSize(prefillLine, font: font()).width) > width { size -= 0.25 }
             line(prefillLine, x: x, centerY: top + 27.5, width: width, font: font(), color: palette.primary)
         } else {
-            let rest = " · \(sparkStateText(status, at: now)) · \(queued) queued"
+            let rest = " · \(sparkStateText(status, at: now)) · \(lanes.queuedText) queued"
             drawSubtitle(bold: status.shortModel ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
         }
 

@@ -1013,7 +1013,7 @@ extension UsageOverlayView {
         }
         var cards = [keyValueCard("Throughput", trailing: throughputTrailing, rows: throughputRows, palette: palette)]
         cards.append(RailCard(title: "Queue", trailing: nil, body: Self.railRow * 2) { [self] rect in
-            keyValue("Busy", "\(lanes.lit)/\(lanes.shown)", in: NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: Self.railRow),
+            keyValue("Busy", lanes.busyText, in: NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: Self.railRow),
                      palette: palette)
             let center = rect.minY + Self.railRow * 1.5
             line("Queued", x: rect.minX, centerY: center, width: 60, font: .systemFont(ofSize: 11), color: palette.secondary)
@@ -1022,7 +1022,7 @@ extension UsageOverlayView {
                 SparkDrawing.drawWaitingPill(queued, x: rect.maxX - width, centerY: center, height: 16, maxRight: rect.maxX + 1,
                                              fontSize: 10.5, radius: 8, palette: palette)
             } else {
-                line("0", x: rect.maxX - 40, centerY: center, width: 40, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                line(lanes.queuedText, x: rect.maxX - 40, centerY: center, width: 40, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
                      color: palette.primary, alignment: .right)
             }
         })
@@ -1105,7 +1105,7 @@ extension UsageOverlayView {
         // While prefill runs, the line that explains the speed replaces busy and queued, which the lanes repeat.
         drawSubtitleLine(bold: status.shortModel ?? "Model unavailable",
                          rest: " · " + (status.prefillLine(at: now)
-                                        ?? "\(sparkStateText(status, at: now)) · \(queued) queued"), y: 50,
+                                        ?? "\(sparkStateText(status, at: now)) · \(lanes.queuedText) queued"), y: 50,
                          maxWidth: bounds.width - 2 * pad - (captionWidth > 0 ? captionWidth + 10 : 0),
                          palette: palette)
 
@@ -1115,7 +1115,7 @@ extension UsageOverlayView {
 
         var y = chart.maxY + 6
         drawSeparator(y: y, x: pad, width: Self.zoomLeft, palette: palette)
-        drawCap("Lanes", trailing: "\(lanes.lit)/\(lanes.shown) busy · \(queued) queued", x: pad, y: y + 8,
+        drawCap("Lanes", trailing: "\(lanes.busyText) busy · \(lanes.queuedText) queued", x: pad, y: y + 8,
                 width: Self.zoomLeft, palette: palette)
         y += 32
         let grid = sparkLaneRows(lanes)
@@ -1125,16 +1125,15 @@ extension UsageOverlayView {
             let box = NSRect(x: pad + CGFloat(lane % grid.columns) * (boxWidth + gap),
                              y: y + CGFloat(lane / grid.columns) * 33, width: boxWidth, height: 30)
             let lit = lane < lanes.lit
-            (lit ? palette.spark : palette.ghost(palette.spark)).setFill()
-            NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).fill()
+            SparkDrawing.drawLane(box, radius: 7, known: lanes.known, lit: lit, palette: palette)
             let ink = lit ? SparkDrawing.pillInk(palette) : palette.secondary
             line("\(lane + 1)", x: box.minX + 7, centerY: box.minY + 10, width: box.width - 10,
                  font: .systemFont(ofSize: 11, weight: .bold), color: ink)
-            line(lit ? "busy" : "idle", x: box.minX + 7, centerY: box.minY + 21, width: box.width - 10,
+            line(!lanes.known ? "--" : lit ? "busy" : "idle", x: box.minX + 7, centerY: box.minY + 21, width: box.width - 10,
                  font: .systemFont(ofSize: 9.5), color: ink)
         }
         y += CGFloat(grid.rows) * 33 + 4
-        drawQueue(queued, y: y, palette: palette)
+        drawQueue(lanes, y: y, palette: palette)
         if lanes.hiddenBusy > 0 {
             line("\(status.waiting) waiting on the Sparks plus \(lanes.hiddenBusy) busy past lane \(lanes.shown), because Settings shows \(lanes.shown) of \(lanes.reported).",
                  x: pad, centerY: y + 44, width: Self.zoomLeft, font: .systemFont(ofSize: 10), color: palette.tertiary)
@@ -1170,11 +1169,12 @@ extension UsageOverlayView {
     static let queueBoxGap: CGFloat = 3
     static let queueBoxLimit = 8
 
-    private func drawQueue(_ queued: Int, y: CGFloat, palette: DocksidePalette) {
+    private func drawQueue(_ lanes: SparkLanes, y: CGFloat, palette: DocksidePalette) {
         let pad = Self.padding
+        let queued = lanes.extraWaiting
         drawnQueue = nil
         guard queued > 0 else {
-            line("No sessions waiting", x: pad, centerY: y + 15, width: Self.zoomLeft, font: .systemFont(ofSize: 10.5),
+            line(lanes.known ? "No sessions waiting" : "Sessions waiting: --", x: pad, centerY: y + 15, width: Self.zoomLeft, font: .systemFont(ofSize: 10.5),
                  color: palette.tertiary)
             return
         }
