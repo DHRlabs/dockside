@@ -13,10 +13,10 @@ struct SparkLanes: Equatable {
     /// Sessions waiting for a lane, plus the busy ones past the last drawn lane. Zero while offline.
     let extraWaiting: Int
 
-    init(_ status: SparkStatus, setting: Int, running: Int? = nil) {
+    init(_ status: SparkStatus, setting: Int, running: Int? = nil, at now: Date = Date()) {
         reported = status.lanesTotal
         shown = setting > 0 ? min(12, max(1, setting)) : min(12, max(0, status.lanesTotal))
-        let busy = status.reachable ? min(SparkStatus.maxCount, max(0, running ?? status.busyLanes)) : 0
+        let busy = status.reachable ? min(SparkStatus.maxCount, max(0, running ?? status.busyLanes(at: now))) : 0
         lit = min(busy, shown)
         hiddenBusy = max(0, busy - shown)
         let (queued, overflow) = max(0, status.waiting).addingReportingOverflow(hiddenBusy)
@@ -34,7 +34,7 @@ enum SparkDrawing {
                         scale: CGFloat, palette: DocksidePalette, icon: NSImage?, at now: Date = Date()) {
         let s = min(scale, cell.height / compactStackHeight)
         let floor = cell.minY
-        let lanes = SparkLanes(status, setting: setting)
+        let lanes = SparkLanes(status, setting: setting, at: now)
         // Queued sessions add a "+N" badge; the bolt steps left to make room for it.
         let badge = status.reachable && lanes.extraWaiting > 0
         let bolt = NSRect(x: badge ? cell.minX + 3 * s : cell.midX - 6.5 * s, y: cell.maxY - 17 * s, width: 13 * s,
@@ -45,81 +45,131 @@ enum SparkDrawing {
             drawWaitingPill(lanes.extraWaiting, x: bolt.maxX + 2 * s, centerY: bolt.midY, height: 11 * s,
                             maxRight: cell.maxX, fontSize: 8 * s, radius: 3 * s, palette: palette)
         }
-        let headline = shownHeadline(status, averageSpeed: averageSpeed)
-        drawText(headline.map { SparkStatus.speedString($0.value) } ?? "--",
-                 in: NSRect(x: cell.minX, y: floor + 17.5 * s, width: cell.width, height: 14 * s),
-                 font: .monospacedDigitSystemFont(ofSize: 10.1 * s, weight: .semibold),
-                 color: speedColor(status, headline: headline, at: now, palette: palette), alignment: .center)
+        let headline = status.headline(plottedAverage: averageSpeed)
+        let digits = headline.map { SparkStatus.speedString($0.value) } ?? "--"
+        let speedInk = speedColor(status, headline: headline, at: now, palette: palette)
+        let speedRect = NSRect(x: cell.minX, y: floor + 17.5 * s, width: cell.width, height: 14 * s)
+        let speedFont = NSFont.monospacedDigitSystemFont(ofSize: 10.1 * s, weight: .semibold)
         let unitFont = NSFont.systemFont(ofSize: 7.5 * s, weight: .medium)
-        var unit = status.reachable ? "tok/s" : "offline"
-        var unitColor = palette.resetText
-        // A throttled decode says so where the unit goes; the cell has no room for the whole phase word.
+        let unitRect = NSRect(x: cell.minX, y: floor + 9.5 * s, width: cell.width, height: 10 * s)
         if status.effectivePhase(at: now) == .mixed {
-            unit = "throttled"
-            unitColor = palette.legible(palette.amber)
-        } else if let headline, let date = status.ageDate(of: headline, at: now) {
-            // An old average carries its age beside the unit where the cell has room.
-            let aged = "\(unit) · \(SparkStatus.shortAge(of: date, at: now))"
-            if ceil(textSize(aged, font: unitFont).width) <= cell.width { unit = aged }
+            // The row under the number says throttled, so the unit moves up beside the number.
+            func line(_ unit: String) -> NSAttributedString {
+                let style = NSMutableParagraphStyle()
+                style.alignment = .center
+                let text = NSMutableAttributedString(string: digits, attributes: [
+                    .font: speedFont, .foregroundColor: speedInk, .paragraphStyle: style])
+                text.append(NSAttributedString(string: " " + unit, attributes: [
+                    .font: unitFont, .foregroundColor: palette.resetText, .paragraphStyle: style]))
+                return text
+            }
+            let full = line("tok/s")
+            (ceil(full.size().width) <= cell.width ? full : line("t/s")).draw(in: speedRect)
+            drawText("throttled", in: unitRect, font: unitFont, color: palette.legible(palette.amber), alignment: .center)
+        } else {
+            drawText(digits, in: speedRect, font: speedFont, color: speedInk, alignment: .center)
+            let (unit, font) = fitted(compactUnits(status, headline: headline, at: now), width: cell.width, font: unitFont)
+            drawText(unit, in: unitRect, font: font, color: palette.resetText, alignment: .center)
         }
-        drawText(unit, in: NSRect(x: cell.minX, y: floor + 9.5 * s, width: cell.width, height: 10 * s),
-                 font: unitFont, color: unitColor, alignment: .center)
         drawLaneSquares(status, lanes: lanes, x: cell.midX, y: floor + 4.5 * s, size: 5 * s, gap: 2 * s,
                         palette: palette)
     }
 
+    /// The compact row under the number, longest first. An average's age is never dropped: the words around it shorten.
+    private static func compactUnits(_ status: SparkStatus, headline: SparkStatus.Headline?, at now: Date) -> [String] {
+        let age = headline.flatMap { status.ageDate(of: $0, at: now) }.map { SparkStatus.shortAge(of: $0, at: now) }
+        guard status.reachable, !status.isStale(at: now) else {
+            guard let age = age ?? headline?.at.map({ SparkStatus.shortAge(of: $0, at: now) }) else { return ["offline"] }
+            return ["offline · \(age)", "off · \(age)", "off \(age)"]
+        }
+        let average = headline.map { $0.source != .lastReading } ?? false
+        guard let age else { return average ? ["avg tok/s", "tok/s"] : ["tok/s"] }
+        return (average ? ["avg tok/s · \(age)"] : []) + ["tok/s · \(age)", "tok/s \(age)"]
+    }
+
+    /// The first text that fits, else the last one in a font small enough for it.
+    private static func fitted(_ texts: [String], width: CGFloat, font: NSFont) -> (String, NSFont) {
+        if let text = texts.first(where: { ceil(textSize($0, font: font).width) <= width }) { return (text, font) }
+        let text = texts.last ?? ""
+        var smaller = font
+        while smaller.pointSize > 4, ceil(textSize(text, font: smaller).width) > width {
+            smaller = NSFont(descriptor: smaller.fontDescriptor, size: smaller.pointSize - 0.25) ?? smaller
+        }
+        return (text, smaller)
+    }
+
     /// The Spark cell at the approved geometry (points at a 50-point Dock): bolt top left, the active average
     /// speed top right, the lane row on the same baseline as every account's weekly bar, and the phase/state text
-    /// with "tok/s" below.
+    /// with "tok/s" below. While prefill runs, that text moves up to make a second row for the two live rates.
     static func normal(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil, in cell: NSRect,
                        scale s: CGFloat, theme: DocksideTheme, palette: DocksidePalette, icon: NSImage?, at now: Date) {
         let top = cell.maxY
-        let lanes = SparkLanes(status, setting: setting)
+        let lanes = SparkLanes(status, setting: setting, at: now)
         drawTinted(icon, in: NSRect(x: cell.minX, y: top - 18 * s, width: 13 * s, height: 13 * s),
                    color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
-        // The speed takes its width first; the waiting pill fills what is left beside the bolt.
-        let headline = shownHeadline(status, averageSpeed: averageSpeed)
+        // The speed takes its width first, then its "avg" label; the waiting pill fills what is left beside the bolt.
+        let headline = status.headline(plottedAverage: averageSpeed)
         let speedLeft = drawRightNumber(headline.map { SparkStatus.speedString($0.value) } ?? "--",
                                         unit: nil, right: cell.maxX,
                                         top: top - 4 * s, width: cell.width - 17 * s, scale: s,
                                         color: speedColor(status, headline: headline, at: now, palette: palette),
                                         unitColor: palette.secondary, digitSize: 14.5, unitSize: 9.5)
-        if status.reachable, lanes.extraWaiting > 0 {
-            drawWaitingPill(lanes.extraWaiting, x: cell.minX + 16 * s, centerY: top - 11.5 * s, height: 12 * s,
-                            maxRight: speedLeft - 3 * s, fontSize: 9 * s, radius: 3.5 * s, palette: palette)
+        let pillLeft = cell.minX + 16 * s
+        let waiting = status.reachable ? lanes.extraWaiting : 0
+        var pillRight = speedLeft - 3 * s
+        if let headline, headline.source != .lastReading {
+            let font = NSFont.systemFont(ofSize: 7.5 * s, weight: .medium)
+            let width = ceil(textSize("avg", font: font).width) + 1
+            let left = speedLeft - 1.5 * s - width
+            let roomForPill = waiting == 0
+                || fitWaitingPill(waiting, maxWidth: left - s - pillLeft, height: 12 * s, fontSize: 9 * s) != nil
+            if left >= pillLeft - 2 * s, roomForPill {
+                drawText("avg", in: NSRect(x: left, y: top - 19.3 * s, width: width, height: 9.5 * s),
+                         font: font, color: palette.secondary)
+                pillRight = left - s
+            }
+        }
+        if waiting > 0 {
+            drawWaitingPill(waiting, x: pillLeft, centerY: top - 11.5 * s, height: 12 * s,
+                            maxRight: pillRight, fontSize: 9 * s, radius: 3.5 * s, palette: palette)
         }
         drawLaneRow(status, lanes: lanes, in: NSRect(x: cell.minX, y: top - 31 * s, width: cell.width, height: 8 * s),
                     gap: 2.5 * s, rounded: theme == .glass || theme == .ticks, palette: palette)
-        let font = NSFont.systemFont(ofSize: 8.5 * s, weight: .medium)
-        let row = NSRect(x: cell.minX, y: top - 47.5 * s, width: cell.width, height: 11.5 * s)
         let unit = "tok/s"
+        let rates = status.prefillForms(at: now)
+        let prefilling = !rates.isEmpty
+        let font = NSFont.systemFont(ofSize: (prefilling ? 7.5 : 8.5) * s, weight: .medium)
+        let row = prefilling ? NSRect(x: cell.minX, y: top - 40.5 * s, width: cell.width, height: 9.5 * s)
+            : NSRect(x: cell.minX, y: top - 47.5 * s, width: cell.width, height: 11.5 * s)
         let unitWidth = ceil(textSize(unit, font: font).width)
         var showsUnit = status.reachable || headline != nil
         var stateWidth = showsUnit ? row.width - unitWidth - 4 * s : row.width
         func fits(_ text: String, _ width: CGFloat) -> Bool { ceil(textSize(text, font: font).width) <= width }
         var state = status.bubbleStateText(at: now)
         if !fits(state, stateWidth) {
-            if status.effectivePhase(at: now) == .mixed, fits(state, row.width) {
-                // The phase word matters more than a unit under a number that is plainly a speed.
+            state = status.bubbleStateText(at: now, short: true)
+            // The phase and its age matter more than a unit under a number that is plainly a speed.
+            if !fits(state, stateWidth) {
                 showsUnit = false
                 stateWidth = row.width
-            } else {
-                state = status.bubbleStateText(at: now, short: true)
+                let full = status.bubbleStateText(at: now)
+                if fits(full, stateWidth) { state = full }
             }
         }
         if showsUnit {
             drawText(unit, in: NSRect(x: row.maxX - unitWidth - 1, y: row.minY, width: unitWidth + 1, height: row.height),
                      font: font, color: palette.secondary, alignment: .right)
         }
-        drawText(state, in: NSRect(x: row.minX, y: row.minY, width: max(0, stateWidth), height: row.height),
-                 font: font, color: palette.secondary)
-    }
-
-    /// The number a Dock cell shows. Offline, only a Ladder's own last average stays, dimmed; a single old
-    /// reading does not.
-    private static func shownHeadline(_ status: SparkStatus, averageSpeed: Double?) -> SparkStatus.Headline? {
-        let headline = status.headline(plottedAverage: averageSpeed)
-        return status.reachable || headline?.isCarried == true ? headline : nil
+        let throttled = status.effectivePhase(at: now) == .mixed
+        let (shownState, stateFont) = fitted([state], width: stateWidth, font: font)
+        drawText(shownState, in: NSRect(x: row.minX, y: row.minY, width: max(0, stateWidth), height: row.height),
+                 font: stateFont, color: throttled ? palette.legible(palette.amber) : palette.secondary)
+        if prefilling {
+            let (text, rateFont) = fitted(rates, width: cell.width,
+                                          font: .monospacedDigitSystemFont(ofSize: 7.5 * s, weight: .medium))
+            drawText(text, in: NSRect(x: cell.minX, y: top - 49.5 * s, width: cell.width, height: 9.5 * s),
+                     font: rateFont, color: palette.primary)
+        }
     }
 
     /// One block per lane, all the same width with the same gap: running lanes lit, idle lanes ghosted.
@@ -183,8 +233,8 @@ enum SparkDrawing {
     }
 
     static func pinched(_ status: SparkStatus, lanes setting: Int = 0, center: NSPoint, height: CGFloat,
-                        palette: DocksidePalette) {
-        let lanes = SparkLanes(status, setting: setting)
+                        palette: DocksidePalette, at now: Date = Date()) {
+        let lanes = SparkLanes(status, setting: setting, at: now)
         let count = min(4, lanes.shown)
         guard count > 0 else { return }
         let step = min(7, height / CGFloat(count))
@@ -196,25 +246,59 @@ enum SparkDrawing {
         }
     }
 
-    static func micro(_ status: SparkStatus, lanes setting: Int = 0, center: NSPoint, palette: DocksidePalette) {
-        drawLaneSquares(status, lanes: SparkLanes(status, setting: setting), x: center.x, y: center.y - 1, size: 2,
-                        gap: 1.5, palette: palette)
+    static func micro(_ status: SparkStatus, lanes setting: Int = 0, center: NSPoint, palette: DocksidePalette,
+                      at now: Date = Date()) {
+        drawLaneSquares(status, lanes: SparkLanes(status, setting: setting, at: now), x: center.x, y: center.y - 1,
+                        size: 2, gap: 1.5, palette: palette)
     }
 
-    static func accessibilityText(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil, at now: Date,
+    static func accessibilityText(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil,
+                                  historyMinutes: Int = DocksideSettings.sparkHistoryDefault, at now: Date,
                                   includesSpeed: Bool = true) -> String {
-        let speed = includesSpeed
-            ? shownHeadline(status, averageSpeed: averageSpeed).map { headline -> String in
-                let age = status.ageDate(of: headline, at: now).map { " from \(SparkStatus.longAge(of: $0, at: now))" }
-                return "\(SparkStatus.speedString(headline.value)) tokens per second \(headline.label.lowercased())\(age ?? "")"
-            }
-            : nil
+        let speeds = includesSpeed
+            ? spokenSpeeds(status, averageSpeed: averageSpeed, historyMinutes: historyMinutes, at: now) : []
         let phase = status.hasActiveDecodeFields ? status.effectivePhase(at: now)?.label : nil
-        let extra = SparkLanes(status, setting: setting).extraWaiting
+        let extra = SparkLanes(status, setting: setting, at: now).extraWaiting
         let waiting = status.reachable && extra > 0 ? "\(extra) waiting" : nil
-        return (["Spark \(status.stateText(at: now))", phase] + status.models + [speed, status.prefillLine(at: now), waiting])
+        return (["Spark \(status.stateText(at: now))", phase] + status.models + speeds + [waiting])
             .compactMap { $0 }
             .joined(separator: ", ")
+    }
+
+    /// The speeds as VoiceOver says them: what Spark is doing right now, then the average with its source and the
+    /// interval it covers. Only the first is ever called live.
+    static func spokenSpeeds(_ status: SparkStatus, averageSpeed: Double?, historyMinutes: Int,
+                             at now: Date) -> [String] {
+        func rate(_ value: Double) -> String { "\(SparkStatus.speedString(value)) tokens per second" }
+        func perLane(_ value: Double) -> String { "\(SparkStatus.speedString(value)) per lane" }
+        var parts: [String] = []
+        let live = status.liveDecodeSpeed(at: now)
+        if let live {
+            parts.append("\(rate(live)) live decode")
+            if status.hasActiveDecodeFields, let lane = status.laneTps { parts.append(perLane(lane)) }
+        }
+        if let prefill = status.livePrefill(at: now) { parts.append("prefill \(rate(prefill)) live") }
+        guard let headline = status.headline(plottedAverage: averageSpeed),
+              live == nil || headline.source != .lastReading else { return parts }
+        var average = rate(headline.value) + (live == nil ? " last" : "")
+        switch headline.source {
+        case .lastReading:
+            average += " reading"
+        case .plottedAverage:
+            average += ", \(headline.label.lowercased()) over the last \(DocksideSettings.historySpoken(historyMinutes))"
+        case .cleanAverage, .activeAverage:
+            average += ", \(headline.label.lowercased())"
+            if let window = status.activeWindowSeconds { average += " over the last \(SparkStatus.windowSpoken(window))" }
+        case .lastCleanAverage, .lastAverage:
+            average += ", \(headline.label.lowercased())"
+        }
+        parts.append(average)
+        if let lane = status.laneAverage { parts.append("average \(perLane(lane))") }
+        if let date = status.ageDate(of: headline, at: now) {
+            let kind = headline.source == .lastReading ? "read" : "last average"
+            parts.append("\(kind) \(SparkStatus.longAge(of: date, at: now))")
+        }
+        return parts
     }
 
     static func drawTinted(_ icon: NSImage?, in rect: NSRect, color: NSColor) {

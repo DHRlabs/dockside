@@ -211,22 +211,13 @@ final class UsageOverlayView: NSView {
         }
         let sparkText = spark.map { $0.normalized(at: now) }.map { status in
             let figures = sparkFigures(status, now: now)
-            let headline = status.headline(plottedAverage: figures?.average)
-            let live = isLive(status, at: now)
-            let speed = headline.map {
-                "\(SparkStatus.speedString($0.value)) tokens per second \(live ? "live" : "last"), \($0.label.lowercased())"
-            }
-            let age = headline.flatMap { headline in
-                status.ageDate(of: headline, at: now).map {
-                    "\(headline.source == .lastReading ? "read" : "last average") \(SparkStatus.longAge(of: $0, at: now))"
-                }
-            }
-            let model = SparkDrawing.accessibilityText(status, lanes: sparkLanes, averageSpeed: figures?.average,
-                                                       at: now, includesSpeed: false)
-            let lanes = SparkLanes(status, setting: sparkLanes)
+            let model = SparkDrawing.accessibilityText(status, lanes: sparkLanes, at: now, includesSpeed: false)
+            let speeds = SparkDrawing.spokenSpeeds(status, averageSpeed: figures?.average,
+                                                   historyMinutes: sparkMinutes, at: now)
+            let lanes = SparkLanes(status, setting: sparkLanes, at: now)
             let details = status.prefillDetails.map { "\($0.label.lowercased()) \($0.value)" }
-            return ([model, "\(lanes.shown) lanes", speed, age].compactMap { $0 } + details
-                    + ["last \(DocksideSettings.historySpoken(sparkMinutes))"]).joined(separator: ", ")
+            return ([model, "\(lanes.shown) lanes"] + speeds + details
+                    + ["chart of the last \(DocksideSettings.historySpoken(sparkMinutes))"]).joined(separator: ", ")
         }
         setAccessibilityElement(true)
         setAccessibilityLabel("AI Usage")
@@ -768,7 +759,7 @@ final class UsageOverlayView: NSView {
         let x = rect.minX + Self.inset
         let width = rect.width - 2 * Self.inset
         let live = isLive(status, at: now)
-        let lanes = SparkLanes(status, setting: sparkLanes)
+        let lanes = SparkLanes(status, setting: sparkLanes, at: now)
         let queued = lanes.extraWaiting
         let figures = sparkFigures(status, now: now)
         let headline = status.headline(plottedAverage: figures?.average)
@@ -815,7 +806,7 @@ final class UsageOverlayView: NSView {
         let phaseWord: String
         let dotColor: NSColor
         if !status.reachable || status.isStale(at: now) {
-            phaseWord = status.hasActiveDecodeFields ? "Offline" : "last"
+            phaseWord = "Offline"
             dotColor = palette.secondary.withAlphaComponent(0.5)
         } else if let phase {
             phaseWord = phase.label
@@ -829,14 +820,26 @@ final class UsageOverlayView: NSView {
             dotColor = live ? palette.spark : palette.secondary.withAlphaComponent(0.5)
         }
         let wordWidth = ceil(textSize(phaseWord, font: small).width)
-        var avgLabel = headline?.label ?? (status.hasActiveDecodeFields ? "Avg decoding" : "Avg while running")
+        let avgLabel = headline?.label ?? (status.hasActiveDecodeFields ? "Avg decoding" : "Avg while running")
         let labelWidth = max(0, width - wordWidth - 14)
+        // An old average always shows its age: where the row is tight, the label around it shortens.
+        var labels = [avgLabel]
         if let headline, let date = status.ageDate(of: headline, at: now) {
-            let aged = "\(avgLabel) · \(SparkStatus.shortAge(of: date, at: now))"
-            // "ago" goes first when the phase word leaves no room for it.
-            avgLabel = ceil(textSize("\(aged) ago", font: small).width) <= labelWidth ? "\(aged) ago" : aged
+            let age = SparkStatus.shortAge(of: date, at: now)
+            let short: String = switch headline.source {
+            case .cleanAverage, .lastCleanAverage: "Decoding"
+            case .activeAverage, .lastAverage: "With prefill"
+            case .plottedAverage: "Running"
+            case .lastReading: "Last"
+            }
+            labels = ["\(avgLabel) · \(age) ago", "\(avgLabel) · \(age)", "\(short) · \(age)", "Avg · \(age)"]
         }
-        line(avgLabel, x: x, centerY: rowTop + 7.5, width: labelWidth, font: small, color: palette.secondary)
+        var labelFont = small
+        let fit = labels.first { ceil(textSize($0, font: labelFont).width) <= labelWidth } ?? labels[labels.count - 1]
+        while labelFont.pointSize > 8, ceil(textSize(fit, font: labelFont).width) > labelWidth {
+            labelFont = .systemFont(ofSize: labelFont.pointSize - 0.25)
+        }
+        line(fit, x: x, centerY: rowTop + 7.5, width: labelWidth, font: labelFont, color: palette.secondary)
         line(phaseWord, x: x + width - wordWidth, centerY: rowTop + 7.5, width: wordWidth + 2, font: small, color: palette.secondary)
         dotColor.setFill()
         NSBezierPath(ovalIn: NSRect(x: x + width - wordWidth - 10, y: rowTop + 4.5, width: 6, height: 6)).fill()
