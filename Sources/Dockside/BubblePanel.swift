@@ -243,6 +243,8 @@ final class BubblePanel: NSPanel {
     let usageHistory: UsageHistory
     private var historyFeed: String?
     private var lastSparkSampleTime: Date?
+    /// Plotted samples taken while prefill ran beside decoding, so the charts can mark them.
+    private var sparkMixedTimes: Set<Date> = []
     private var closeTimer: Timer?
     private var location: DockLocation?
     private var stage: DockStage?
@@ -320,6 +322,7 @@ final class BubblePanel: NSPanel {
                 if let speed = status.liveDecodeSpeed(at: now), lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
                     sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)
                     lastSparkSampleTime = sampleTime
+                    if status.phase == .mixed { sparkMixedTimes.insert(min(now, sampleTime)) }
                 }
             } else {
                 // Older Ladder fallback: treat tps as before, never plotting zero speeds.
@@ -338,7 +341,11 @@ final class BubblePanel: NSPanel {
         } else {
             sparkHistory.removeAll()
             lastSparkSampleTime = nil
+            sparkMixedTimes = []
         }
+        let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
+        sparkMixedTimes = sparkMixedTimes.filter { now.timeIntervalSince($0) <= longest }
+        hoverCard.card.sparkMixedTimes = sparkMixedTimes
         spark = status
         scheduleSparkStaleRefresh()
         updateContents(at: now)
@@ -356,7 +363,7 @@ final class BubblePanel: NSPanel {
         guard let spark, spark.reachable else { return }
         let now = Date()
         let speedStaleAt: Date? = if spark.hasActiveDecodeFields {
-            if let decode = spark.decodeTps, decode > 0, let speedAt = spark.decodeAt ?? spark.checkedAt {
+            if max(spark.decodeTps ?? 0, spark.prefillTps ?? 0) > 0, let speedAt = spark.decodeAt ?? spark.checkedAt {
                 speedAt.addingTimeInterval(SparkStatus.speedSampleAge.upperBound)
             } else {
                 nil

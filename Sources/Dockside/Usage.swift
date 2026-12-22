@@ -460,7 +460,7 @@ struct SparkStatus: Codable, Equatable {
         var label: String {
             switch self {
             case .decoding: return "Decoding"
-            case .mixed: return "Mixed"
+            case .mixed: return "Prefill-throttled"
             case .prefilling: return "Prefilling"
             case .idle: return "Idle"
             }
@@ -483,6 +483,20 @@ struct SparkStatus: Codable, Equatable {
     private(set) var lastActiveAvgTps: Double?
     private(set) var lastActiveAvgLaneTps: Double?
     private(set) var lastActiveAt: Date?
+    /// Window averages split by whether prefill ran beside decoding: clean is decode alone, mixed is both.
+    private(set) var cleanAvgTps: Double?
+    private(set) var cleanAvgLaneTps: Double?
+    private(set) var cleanSamples: Int?
+    private(set) var mixedAvgTps: Double?
+    private(set) var mixedAvgLaneTps: Double?
+    private(set) var mixedSamples: Int?
+    private(set) var mixedAvgPrefillTps: Double?
+    private(set) var prefillAvgTps: Double?
+    private(set) var prefillSamples: Int?
+    private(set) var prefillSharePct: Int?
+    private(set) var lastCleanAvgTps: Double?
+    private(set) var lastCleanAt: Date?
+    private(set) var waitingPromptTokens: Int?
     /// True when the reading came from an Agent Ladder reporting native active-decode numbers. Older Ladders and
     /// legacy Spark health report none, so Dockside averages its own plotted samples for them.
     private(set) var hasActiveDecodeFields = false
@@ -501,6 +515,8 @@ struct SparkStatus: Codable, Equatable {
     /// Counts and speeds past these are not Spark readings; counts clamp, a speed is dropped.
     static let maxCount = 100_000
     static let speedBounds: ClosedRange<Double> = 0...1_000_000
+    /// Prompt tokens past this are not a queue a Spark can hold; the figure is dropped.
+    static let tokenBounds: ClosedRange<Double> = 0...1e12
 
     /// A count clamped to 0...`maxCount`; a whole number too big for an Int or a decimal still clamps.
     private static func count(_ container: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> Int? {
@@ -525,6 +541,12 @@ struct SparkStatus: Codable, Equatable {
         case activeSamples = "active_samples", activeWindowSeconds = "active_window_s"
         case lastActiveAvgTps = "last_active_avg_tps", lastActiveAvgLaneTps = "last_active_avg_lane_tps"
         case lastActiveAt = "last_active_at"
+        case cleanAvgTps = "clean_avg_tps", cleanAvgLaneTps = "clean_avg_lane_tps", cleanSamples = "clean_samples"
+        case mixedAvgTps = "mixed_avg_tps", mixedAvgLaneTps = "mixed_avg_lane_tps", mixedSamples = "mixed_samples"
+        case mixedAvgPrefillTps = "mixed_avg_prefill_tps", prefillAvgTps = "prefill_avg_tps"
+        case prefillSamples = "prefill_samples", prefillSharePct = "prefill_share_pct"
+        case lastCleanAvgTps = "last_clean_avg_tps", lastCleanAt = "last_clean_at"
+        case waitingPromptTokens = "waiting_prompt_tokens"
     }
 
     init(from decoder: Decoder) throws {
@@ -550,8 +572,25 @@ struct SparkStatus: Codable, Equatable {
         lastActiveAvgTps = Self.speed(container, .lastActiveAvgTps, positiveOnly: true)
         lastActiveAvgLaneTps = Self.speed(container, .lastActiveAvgLaneTps, positiveOnly: true)
         lastActiveAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .lastActiveAt))
+        cleanAvgTps = Self.speed(container, .cleanAvgTps, positiveOnly: true)
+        cleanAvgLaneTps = Self.speed(container, .cleanAvgLaneTps, positiveOnly: true)
+        cleanSamples = Self.count(container, .cleanSamples)
+        mixedAvgTps = Self.speed(container, .mixedAvgTps, positiveOnly: true)
+        mixedAvgLaneTps = Self.speed(container, .mixedAvgLaneTps, positiveOnly: true)
+        mixedSamples = Self.count(container, .mixedSamples)
+        mixedAvgPrefillTps = Self.speed(container, .mixedAvgPrefillTps, positiveOnly: true)
+        prefillAvgTps = Self.speed(container, .prefillAvgTps, positiveOnly: true)
+        prefillSamples = Self.count(container, .prefillSamples)
+        prefillSharePct = (try? container.decodeIfPresent(Double.self, forKey: .prefillSharePct)).flatMap {
+            (0...100).contains($0) ? Int($0.rounded()) : nil
+        }
+        lastCleanAvgTps = Self.speed(container, .lastCleanAvgTps, positiveOnly: true)
+        lastCleanAt = UsageDate.parse(try container.decodeIfPresent(String.self, forKey: .lastCleanAt))
+        waitingPromptTokens = (try? container.decodeIfPresent(Double.self, forKey: .waitingPromptTokens)).flatMap {
+            Self.tokenBounds.contains($0) ? Int($0.rounded()) : nil
+        }
         hasActiveDecodeFields = phase != nil || decodeTps != nil || prefillTps != nil || decodeAt != nil
-            || activeAvgTps != nil || lastActiveAvgTps != nil
+            || activeAvgTps != nil || lastActiveAvgTps != nil || cleanAvgTps != nil || lastCleanAvgTps != nil
     }
 
     func encode(to encoder: Encoder) throws {
@@ -572,6 +611,19 @@ struct SparkStatus: Codable, Equatable {
         try container.encodeIfPresent(lastActiveAvgTps, forKey: .lastActiveAvgTps)
         try container.encodeIfPresent(lastActiveAvgLaneTps, forKey: .lastActiveAvgLaneTps)
         try container.encodeIfPresent(lastActiveAt.map(UsageDate.format), forKey: .lastActiveAt)
+        try container.encodeIfPresent(cleanAvgTps, forKey: .cleanAvgTps)
+        try container.encodeIfPresent(cleanAvgLaneTps, forKey: .cleanAvgLaneTps)
+        try container.encodeIfPresent(cleanSamples, forKey: .cleanSamples)
+        try container.encodeIfPresent(mixedAvgTps, forKey: .mixedAvgTps)
+        try container.encodeIfPresent(mixedAvgLaneTps, forKey: .mixedAvgLaneTps)
+        try container.encodeIfPresent(mixedSamples, forKey: .mixedSamples)
+        try container.encodeIfPresent(mixedAvgPrefillTps, forKey: .mixedAvgPrefillTps)
+        try container.encodeIfPresent(prefillAvgTps, forKey: .prefillAvgTps)
+        try container.encodeIfPresent(prefillSamples, forKey: .prefillSamples)
+        try container.encodeIfPresent(prefillSharePct, forKey: .prefillSharePct)
+        try container.encodeIfPresent(lastCleanAvgTps, forKey: .lastCleanAvgTps)
+        try container.encodeIfPresent(lastCleanAt.map(UsageDate.format), forKey: .lastCleanAt)
+        try container.encodeIfPresent(waitingPromptTokens, forKey: .waitingPromptTokens)
         try container.encode(running, forKey: .running)
         try container.encode(waiting, forKey: .waiting)
         try container.encodeIfPresent(reportedLanesTotal, forKey: .lanesTotal)
@@ -581,39 +633,93 @@ struct SparkStatus: Codable, Equatable {
 
     /// The number shown as Spark's speed, where it came from and when its newest sample was taken.
     struct Headline: Equatable {
-        enum Source: Equatable { case activeAverage, lastAverage, plottedAverage, lastReading }
+        enum Source: Equatable {
+            case cleanAverage, activeAverage, lastCleanAverage, lastAverage, plottedAverage, lastReading
+        }
 
         let value: Double
         let source: Source
         let at: Date?
 
-        var label: String { source == .lastReading ? "Last reading" : "Avg while running" }
+        /// A Ladder's last average, kept after its window emptied or Spark went offline.
+        var isCarried: Bool { source == .lastCleanAverage || source == .lastAverage }
+
+        var label: String {
+            switch source {
+            case .cleanAverage, .lastCleanAverage: return "Avg decoding"
+            case .activeAverage, .lastAverage: return "Avg with prefill"
+            case .plottedAverage: return "Avg while running"
+            case .lastReading: return "Last reading"
+            }
+        }
     }
 
-    /// Average tok/s while actually decoding, never 0. A native Ladder is the authority: its active average, else
-    /// its last one, else nothing. Older Ladders and legacy health average nothing, so Dockside's own plotted
-    /// samples stand in, then the last positive `tps` reading.
+    /// Average tok/s while actually decoding, never 0. A native Ladder is the authority: its clean average (decode
+    /// with no prefill beside it), else its all-decode average, else the last of each in the same order, else
+    /// nothing. Older Ladders and legacy health average nothing, so Dockside's own plotted samples stand in, then
+    /// the last positive `tps` reading.
     func headline(plottedAverage: Double? = nil) -> Headline? {
         func positive(_ value: Double?) -> Double? { value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
         if hasActiveDecodeFields {
+            if cleanSamples != 0, let value = positive(cleanAvgTps) {
+                return Headline(value: value, source: .cleanAverage, at: lastCleanAt)
+            }
             if let value = positive(activeAvgTps) { return Headline(value: value, source: .activeAverage, at: lastActiveAt) }
+            if let value = positive(lastCleanAvgTps) {
+                return Headline(value: value, source: .lastCleanAverage, at: lastCleanAt)
+            }
             return positive(lastActiveAvgTps).map { Headline(value: $0, source: .lastAverage, at: lastActiveAt) }
         }
         if let value = positive(plottedAverage) { return Headline(value: value, source: .plottedAverage, at: tpsAt) }
         return positive(tps).map { Headline(value: $0, source: .lastReading, at: tpsAt) }
     }
 
-    /// The per-lane figure that belongs to the headline average.
-    var laneAverage: Double? { activeAvgTps != nil ? activeAvgLaneTps : lastActiveAvgLaneTps }
+    /// The per-lane figure that belongs to the headline average. The contract sends none for a last clean average.
+    var laneAverage: Double? {
+        switch headline()?.source {
+        case .cleanAverage: return cleanAvgLaneTps
+        case .activeAverage: return activeAvgLaneTps
+        case .lastAverage: return lastActiveAvgLaneTps
+        default: return nil
+        }
+    }
 
     /// When the headline is old news (carried over, offline, idle or a stale single reading), the time to age it from.
     func ageDate(of headline: Headline, at now: Date) -> Date? {
-        if headline.source != .lastAverage {
+        if !headline.isCarried {
             guard !isLiveDecoding(at: now) else { return nil }
             guard headline.source == .lastReading || !reachable || isStale(at: now)
                     || effectivePhase(at: now) == .idle else { return nil }
         }
         return headline.at
+    }
+
+    /// The one compact line shown while prefill runs, with decode dashed when nothing is decoding.
+    func prefillLine(at now: Date) -> String? {
+        guard reachable, !isStale(at: now), let prefill = prefillTps, prefill > 0,
+              (decodeAt ?? checkedAt).map({ Self.speedSampleAge.contains(now.timeIntervalSince($0)) }) != false
+        else { return nil }
+        let decode = decodeTps.flatMap { $0 > 0 ? Self.speedString($0) : nil } ?? "--"
+        return "decode \(decode) tok/s · prefill \(Self.speedString(prefill)) tok/s"
+    }
+
+    /// What prefill did to the window, as labelled figures for the zoom card, its tooltip and VoiceOver. Empty on a
+    /// Ladder that does not split its averages, and offline.
+    var prefillDetails: [(label: String, value: String)] {
+        func rate(_ value: Double) -> String { "\(Self.speedString(value)) tok/s" }
+        var rows: [(label: String, value: String)] = []
+        let headline = headline()
+        // With no clean samples the headline already is the with-prefill figure.
+        if let mixed = mixedAvgTps, !(headline?.source == .activeAverage && headline.map { rate($0.value) } == rate(mixed)) {
+            rows.append(("With prefill", rate(mixed)))
+        }
+        if let prefill = mixedAvgPrefillTps ?? prefillAvgTps { rows.append(("Prefill avg", rate(prefill))) }
+        if let share = prefillSharePct { rows.append(("Prefill share", "\(share)%")) }
+        if let tokens = waitingPromptTokens {
+            let text = tokens.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)))
+            rows.append(("Waiting prompt", "\(text) tok"))
+        }
+        return rows
     }
 
     /// One decimal; a small positive speed below 0.1 reads "<0.1" rather than "0.0".
@@ -688,10 +794,21 @@ struct SparkStatus: Codable, Equatable {
     /// Short status text for tight bubble rows: the phase word on the native contract, with the average's age when
     /// it is old news, and `stateText(at:)` for older feeds or an unknown phase. `short` abbreviates long words.
     func bubbleStateText(at now: Date, short: Bool = false) -> String {
-        guard reachable, !isStale(at: now) else { return "offline" }
+        guard reachable, !isStale(at: now) else {
+            guard let headline = headline(), headline.isCarried, let at = headline.at else { return "offline" }
+            return "offline · \(Self.shortAge(of: at, at: now))"
+        }
         if lanesTotal == 0 { return "no lanes" }
         guard hasActiveDecodeFields, let phase = effectivePhase(at: now) else { return stateText(at: now) }
-        let word = short && phase == .prefilling ? "Prefill" : short && phase == .decoding ? "Decode" : phase.label
+        var word = phase.label
+        if short {
+            switch phase {
+            case .decoding: word = "Decode"
+            case .mixed: word = "Throttled"
+            case .prefilling: word = "Prefill"
+            case .idle: break
+            }
+        }
         if let headline = headline() {
             if let date = ageDate(of: headline, at: now) { return "\(word) · \(Self.shortAge(of: date, at: now))" }
         } else if phase == .idle, let idleSince, now.timeIntervalSince(idleSince) >= 60 {
@@ -747,14 +864,31 @@ struct SparkStatus: Codable, Equatable {
         status.prefillTps = nil
         status.phase = nil
         status.laneTps = nil
-        // Offline, any average is a last one: keep it, with its time, to be shown dimmed with its age.
+        // Offline, any average is a last one: keep it, with its time, to be shown dimmed with its age. The window's
+        // prefill figures describe a window that is gone, so they are dropped.
+        if status.lastCleanAvgTps == nil { status.lastCleanAvgTps = cleanAvgTps }
+        if status.lastCleanAvgTps == nil, let known {
+            status.lastCleanAvgTps = known.cleanAvgTps ?? known.lastCleanAvgTps
+            status.lastCleanAt = known.lastCleanAt
+        }
+        status.cleanAvgTps = nil
+        status.cleanAvgLaneTps = nil
+        status.cleanSamples = nil
+        status.mixedAvgTps = nil
+        status.mixedAvgLaneTps = nil
+        status.mixedSamples = nil
+        status.mixedAvgPrefillTps = nil
+        status.prefillAvgTps = nil
+        status.prefillSamples = nil
+        status.prefillSharePct = nil
+        status.waitingPromptTokens = nil
         if status.lastActiveAvgTps == nil {
             status.lastActiveAvgTps = activeAvgTps
             status.lastActiveAvgLaneTps = activeAvgLaneTps
         }
         if status.lastActiveAvgTps == nil, let known {
             status.lastActiveAvgTps = known.activeAvgTps ?? known.lastActiveAvgTps
-            status.lastActiveAvgLaneTps = known.laneAverage
+            status.lastActiveAvgLaneTps = known.activeAvgLaneTps ?? known.lastActiveAvgLaneTps
             status.lastActiveAt = known.lastActiveAt
         }
         status.activeAvgTps = nil

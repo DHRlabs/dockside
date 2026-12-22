@@ -45,20 +45,25 @@ enum SparkDrawing {
             drawWaitingPill(lanes.extraWaiting, x: bolt.maxX + 2 * s, centerY: bolt.midY, height: 11 * s,
                             maxRight: cell.maxX, fontSize: 8 * s, radius: 3 * s, palette: palette)
         }
-        let headline = status.headline(plottedAverage: averageSpeed)
-        drawText(status.reachable ? headline.map { SparkStatus.speedString($0.value) } ?? "--" : "--",
+        let headline = shownHeadline(status, averageSpeed: averageSpeed)
+        drawText(headline.map { SparkStatus.speedString($0.value) } ?? "--",
                  in: NSRect(x: cell.minX, y: floor + 17.5 * s, width: cell.width, height: 14 * s),
                  font: .monospacedDigitSystemFont(ofSize: 10.1 * s, weight: .semibold),
                  color: speedColor(status, headline: headline, at: now, palette: palette), alignment: .center)
         let unitFont = NSFont.systemFont(ofSize: 7.5 * s, weight: .medium)
         var unit = status.reachable ? "tok/s" : "offline"
-        // An old average carries its age beside the unit where the cell has room.
-        if status.reachable, let headline, let date = status.ageDate(of: headline, at: now) {
-            let aged = "tok/s · \(SparkStatus.shortAge(of: date, at: now))"
+        var unitColor = palette.resetText
+        // A throttled decode says so where the unit goes; the cell has no room for the whole phase word.
+        if status.effectivePhase(at: now) == .mixed {
+            unit = "throttled"
+            unitColor = palette.legible(palette.amber)
+        } else if let headline, let date = status.ageDate(of: headline, at: now) {
+            // An old average carries its age beside the unit where the cell has room.
+            let aged = "\(unit) · \(SparkStatus.shortAge(of: date, at: now))"
             if ceil(textSize(aged, font: unitFont).width) <= cell.width { unit = aged }
         }
         drawText(unit, in: NSRect(x: cell.minX, y: floor + 9.5 * s, width: cell.width, height: 10 * s),
-                 font: unitFont, color: palette.resetText, alignment: .center)
+                 font: unitFont, color: unitColor, alignment: .center)
         drawLaneSquares(status, lanes: lanes, x: cell.midX, y: floor + 4.5 * s, size: 5 * s, gap: 2 * s,
                         palette: palette)
     }
@@ -73,8 +78,8 @@ enum SparkDrawing {
         drawTinted(icon, in: NSRect(x: cell.minX, y: top - 18 * s, width: 13 * s, height: 13 * s),
                    color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
         // The speed takes its width first; the waiting pill fills what is left beside the bolt.
-        let headline = status.headline(plottedAverage: averageSpeed)
-        let speedLeft = drawRightNumber(status.reachable ? headline.map { SparkStatus.speedString($0.value) } ?? "--" : "--",
+        let headline = shownHeadline(status, averageSpeed: averageSpeed)
+        let speedLeft = drawRightNumber(headline.map { SparkStatus.speedString($0.value) } ?? "--",
                                         unit: nil, right: cell.maxX,
                                         top: top - 4 * s, width: cell.width - 17 * s, scale: s,
                                         color: speedColor(status, headline: headline, at: now, palette: palette),
@@ -87,18 +92,34 @@ enum SparkDrawing {
                     gap: 2.5 * s, rounded: theme == .glass || theme == .ticks, palette: palette)
         let font = NSFont.systemFont(ofSize: 8.5 * s, weight: .medium)
         let row = NSRect(x: cell.minX, y: top - 47.5 * s, width: cell.width, height: 11.5 * s)
-        var stateWidth = row.width
-        if status.reachable {
-            let unit = "tok/s"
-            let unitWidth = ceil(textSize(unit, font: font).width)
+        let unit = "tok/s"
+        let unitWidth = ceil(textSize(unit, font: font).width)
+        var showsUnit = status.reachable || headline != nil
+        var stateWidth = showsUnit ? row.width - unitWidth - 4 * s : row.width
+        func fits(_ text: String, _ width: CGFloat) -> Bool { ceil(textSize(text, font: font).width) <= width }
+        var state = status.bubbleStateText(at: now)
+        if !fits(state, stateWidth) {
+            if status.effectivePhase(at: now) == .mixed, fits(state, row.width) {
+                // The phase word matters more than a unit under a number that is plainly a speed.
+                showsUnit = false
+                stateWidth = row.width
+            } else {
+                state = status.bubbleStateText(at: now, short: true)
+            }
+        }
+        if showsUnit {
             drawText(unit, in: NSRect(x: row.maxX - unitWidth - 1, y: row.minY, width: unitWidth + 1, height: row.height),
                      font: font, color: palette.secondary, alignment: .right)
-            stateWidth = row.width - unitWidth - 4 * s
         }
-        var state = status.bubbleStateText(at: now)
-        if ceil(textSize(state, font: font).width) > stateWidth { state = status.bubbleStateText(at: now, short: true) }
         drawText(state, in: NSRect(x: row.minX, y: row.minY, width: max(0, stateWidth), height: row.height),
                  font: font, color: palette.secondary)
+    }
+
+    /// The number a Dock cell shows. Offline, only a Ladder's own last average stays, dimmed; a single old
+    /// reading does not.
+    private static func shownHeadline(_ status: SparkStatus, averageSpeed: Double?) -> SparkStatus.Headline? {
+        let headline = status.headline(plottedAverage: averageSpeed)
+        return status.reachable || headline?.isCarried == true ? headline : nil
     }
 
     /// One block per lane, all the same width with the same gap: running lanes lit, idle lanes ghosted.
@@ -182,8 +203,8 @@ enum SparkDrawing {
 
     static func accessibilityText(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil, at now: Date,
                                   includesSpeed: Bool = true) -> String {
-        let speed = status.reachable && includesSpeed
-            ? status.headline(plottedAverage: averageSpeed).map { headline -> String in
+        let speed = includesSpeed
+            ? shownHeadline(status, averageSpeed: averageSpeed).map { headline -> String in
                 let age = status.ageDate(of: headline, at: now).map { " from \(SparkStatus.longAge(of: $0, at: now))" }
                 return "\(SparkStatus.speedString(headline.value)) tokens per second \(headline.label.lowercased())\(age ?? "")"
             }
@@ -191,7 +212,7 @@ enum SparkDrawing {
         let phase = status.hasActiveDecodeFields ? status.effectivePhase(at: now)?.label : nil
         let extra = SparkLanes(status, setting: setting).extraWaiting
         let waiting = status.reachable && extra > 0 ? "\(extra) waiting" : nil
-        return (["Spark \(status.stateText(at: now))", phase] + status.models + [speed, waiting])
+        return (["Spark \(status.stateText(at: now))", phase] + status.models + [speed, status.prefillLine(at: now), waiting])
             .compactMap { $0 }
             .joined(separator: ", ")
     }
@@ -211,7 +232,7 @@ enum SparkDrawing {
 
     private static func speedColor(_ status: SparkStatus, headline: SparkStatus.Headline?, at now: Date,
                                    palette: DocksidePalette) -> NSColor {
-        guard let headline, headline.source != .lastAverage, status.isLiveDecoding(at: now) else { return palette.secondary }
+        guard let headline, !headline.isCarried, status.isLiveDecoding(at: now) else { return palette.secondary }
         return palette.primary
     }
 

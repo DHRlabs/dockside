@@ -155,6 +155,8 @@ final class UsageOverlayView: NSView {
     var groups: [Group] = []
     var spark: SparkStatus?
     var sparkSamples: [MinuteSamples<Double?>.Sample] = []
+    /// Sample times taken while prefill ran beside decoding.
+    var sparkMixedTimes: Set<Date> = [] { didSet { if sparkMixedTimes != oldValue { needsDisplay = true } } }
     /// The queue boxes and "+N more" count the Spark zoom last drew, nil when nothing was queued.
     var drawnQueue: (shown: Int, remaining: Int)?
     var history: UsageHistory?
@@ -222,8 +224,9 @@ final class UsageOverlayView: NSView {
             let model = SparkDrawing.accessibilityText(status, lanes: sparkLanes, averageSpeed: figures?.average,
                                                        at: now, includesSpeed: false)
             let lanes = SparkLanes(status, setting: sparkLanes)
-            return ([model, "\(lanes.shown) lanes", speed, age, "last \(DocksideSettings.historySpoken(sparkMinutes))"]
-                .compactMap { $0 }).joined(separator: ", ")
+            let details = status.prefillDetails.map { "\($0.label.lowercased()) \($0.value)" }
+            return ([model, "\(lanes.shown) lanes", speed, age].compactMap { $0 } + details
+                    + ["last \(DocksideSettings.historySpoken(sparkMinutes))"]).joined(separator: ", ")
         }
         setAccessibilityElement(true)
         setAccessibilityLabel("AI Usage")
@@ -772,11 +775,19 @@ final class UsageOverlayView: NSView {
         let avgText = headline.map { SparkStatus.speedString($0.value) }
         drawTileHeader(icon: (nil, BubblePanel.AccountIcon.images[.spark]), name: "Spark", banked: 0,
                        digits: avgText ?? "--", unit: avgText != nil ? "tok/s" : nil,
-                       in: rect, top: top, palette: palette, dim: !live || headline?.source == .lastAverage,
+                       in: rect, top: top, palette: palette, dim: !live || headline?.isCarried == true,
                        waiting: queued)
         // The last average stays on screen, dimmed, while the Spark is offline, idle or prefilling.
-        let rest = " · \(sparkStateText(status, at: now)) · \(queued) queued"
-        drawSubtitle(bold: status.shortModel ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
+        // While prefill runs, the line that explains the speed takes the model row.
+        if let prefillLine = status.prefillLine(at: now) {
+            var size: CGFloat = 10.5
+            func font() -> NSFont { .monospacedDigitSystemFont(ofSize: size, weight: .semibold) }
+            while size > 7.5, ceil(textSize(prefillLine, font: font()).width) > width { size -= 0.25 }
+            line(prefillLine, x: x, centerY: top + 27.5, width: width, font: font(), color: palette.primary)
+        } else {
+            let rest = " · \(sparkStateText(status, at: now)) · \(queued) queued"
+            drawSubtitle(bold: status.shortModel ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
+        }
 
         let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
         let plot = NSRect(x: chart.minX, y: chart.minY + 5, width: width, height: 60)
@@ -785,6 +796,8 @@ final class UsageOverlayView: NSView {
         drawMinuteChart(plotted, now: now, range: 0...peak, in: plot, color: palette.spark, palette: palette,
                         flipped: true, window: TimeInterval(sparkMinutes * 60), levels: [0, 1],
                         gapAfter: status.hasActiveDecodeFields ? 90 : nil)
+        drawMinuteMarks(plotted, at: sparkMixedTimes, now: now, range: 0...peak, in: plot, color: palette.amber,
+                        fill: palette.plate, radius: 1.6, flipped: true, window: TimeInterval(sparkMinutes * 60))
         let label = NSFont.systemFont(ofSize: 8, weight: .medium)
         line(Self.axisLabel(sparkMinutes), x: chart.minX, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary)
         line("tok/s", x: chart.midX - 25, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary,
@@ -807,8 +820,8 @@ final class UsageOverlayView: NSView {
         } else if let phase {
             phaseWord = phase.label
             switch phase {
-            case .decoding, .mixed: dotColor = palette.spark
-            case .prefilling: dotColor = palette.amber
+            case .decoding: dotColor = palette.spark
+            case .mixed, .prefilling: dotColor = palette.amber
             case .idle: dotColor = palette.secondary.withAlphaComponent(0.5)
             }
         } else {
@@ -816,19 +829,26 @@ final class UsageOverlayView: NSView {
             dotColor = live ? palette.spark : palette.secondary.withAlphaComponent(0.5)
         }
         let wordWidth = ceil(textSize(phaseWord, font: small).width)
-        var avgLabel = headline?.label ?? "Avg while running"
+        var avgLabel = headline?.label ?? (status.hasActiveDecodeFields ? "Avg decoding" : "Avg while running")
+        let labelWidth = max(0, width - wordWidth - 14)
         if let headline, let date = status.ageDate(of: headline, at: now) {
-            avgLabel += " · \(SparkStatus.shortAge(of: date, at: now)) ago"
+            let aged = "\(avgLabel) · \(SparkStatus.shortAge(of: date, at: now))"
+            // "ago" goes first when the phase word leaves no room for it.
+            avgLabel = ceil(textSize("\(aged) ago", font: small).width) <= labelWidth ? "\(aged) ago" : aged
         }
-        line(avgLabel, x: x, centerY: rowTop + 7.5, width: max(0, width - wordWidth - 14), font: small, color: palette.secondary)
+        line(avgLabel, x: x, centerY: rowTop + 7.5, width: labelWidth, font: small, color: palette.secondary)
         line(phaseWord, x: x + width - wordWidth, centerY: rowTop + 7.5, width: wordWidth + 2, font: small, color: palette.secondary)
         dotColor.setFill()
         NSBezierPath(ovalIn: NSRect(x: x + width - wordWidth - 10, y: rowTop + 4.5, width: 6, height: 6)).fill()
         rowTop += 15
         let ours = min(status.lanesOurs, status.lanesTotal)
         let lanesNote = status.lanesTotal == 0 ? "No lanes reported" : "\(ours) ours · \(status.lanesTotal - ours) shared"
-        let checked = checkedText(status, at: now)
+        var checked = checkedText(status, at: now)
         let footerFont = NSFont.systemFont(ofSize: 10)
+        // A narrow tile drops the word "Checked" before it cuts the lane counts.
+        if ceil(textSize(lanesNote, font: footerFont).width) + ceil(textSize(checked, font: footerFont).width) + 8 > width {
+            checked = checked.replacingOccurrences(of: "Checked ", with: "")
+        }
         let checkedWidth = ceil(textSize(checked, font: footerFont).width) + 2
         line(lanesNote, x: x, centerY: rowTop + 8, width: max(0, width - checkedWidth - 6), font: footerFont,
              color: palette.tertiary)
