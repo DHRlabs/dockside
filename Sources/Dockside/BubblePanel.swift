@@ -244,6 +244,13 @@ final class BubblePanel: NSPanel {
     private var historyFeed: String?
     private var historyClaudeOrganizationID: String?
     private var lastSparkSampleTime: Date?
+    /// The endpoint and measurement the plotted samples came from; a change in either starts the chart over.
+    private var sparkSource: String?
+    private var sparkMeasurement: SparkStatus.Measurement?
+    /// Plotted samples taken while prefill ran beside decoding, so the charts can mark them.
+    private var sparkMixedTimes: Set<Date> = []
+    /// Gaps timed by when this Mac noticed (a failed or old poll), not by a reading of Spark.
+    private var sparkSyntheticGaps: Set<Date> = []
     private var closeTimer: Timer?
     private var location: DockLocation?
     private var stage: DockStage?
@@ -317,49 +324,121 @@ final class BubblePanel: NSPanel {
 
     func updateSpark(_ status: SparkStatus?, at now: Date = Date()) {
         if let status {
-            let sampleTime = status.tpsAt ?? status.checkedAt ?? now
-            if status.reachable, let speed = status.tps, speed.isFinite, speed >= 0,
-               status.running > 0 || status.tpsAt != nil,
-               SparkStatus.speedSampleAge.contains(now.timeIntervalSince(sampleTime)),
-               lastSparkSampleTime.map({ sampleTime > $0 }) ?? true {
-                sparkHistory.append(speed, at: min(now, sampleTime), replacingLast: false)
-                lastSparkSampleTime = sampleTime
-            } else if !status.reachable || status.tps == nil || status.running == 0 {
-                sparkHistory.append(nil, at: now)
+            let measurement = status.measurement(at: now)
+            if status.source != sparkSource
+                || (measurement != nil && sparkMeasurement != nil && measurement != sparkMeasurement) {
+                clearSparkSeries()
+            }
+            sparkSource = status.source
+            sparkMeasurement = measurement ?? sparkMeasurement
+            // Only live decoding readings are plotted, each once; any other reading is a break in the line.
+            if let speed = status.liveDecodeSpeed(at: now) {
+                let read = status.readAt ?? now
+                if lastSparkSampleTime.map({ read > $0 }) ?? true, plotSparkSample(speed, at: min(now, read)) {
+                    lastSparkSampleTime = read
+                    if status.phase == .mixed { sparkMixedTimes.insert(min(now, read)) }
+                }
+            } else {
+                markSparkGap(status, at: now)
             }
         } else {
-            sparkHistory.removeAll()
-            lastSparkSampleTime = nil
+            clearSparkSeries()
+            sparkSource = nil
         }
+        let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
+        sparkMixedTimes = sparkMixedTimes.filter { now.timeIntervalSince($0) <= longest }
+        sparkSyntheticGaps = sparkSyntheticGaps.filter { now.timeIntervalSince($0) <= longest }
+        hoverCard.card.sparkMixedTimes = sparkMixedTimes
         spark = status
-        scheduleSparkStaleRefresh()
-        updateContents()
+        scheduleSparkRefresh()
+        updateContents(at: now)
+    }
+
+    private func clearSparkSeries() {
+        sparkHistory.removeAll()
+        lastSparkSampleTime = nil
+        sparkMeasurement = nil
+        sparkMixedTimes = []
+        sparkSyntheticGaps = []
+    }
+
+    /// Every reading that is not decoding marks a gap, the first one included, so neither the line nor the tooltip
+    /// reaches across it. It is timed by its own reading when that is recent, so the next decoding one still lands after it.
+    private func markSparkGap(_ status: SparkStatus, at now: Date) {
+        let readAt = status.hasActiveDecodeFields ? status.readAt : status.checkedAt
+        let own = status.reachable && !status.isStale(at: now)
+            ? readAt.flatMap { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) ? $0 : nil } : nil
+        let at = min(now, own ?? now)
+        if sparkHistory.append(nil, at: at, replacingLast: false), own == nil { sparkSyntheticGaps.insert(at) }
+    }
+
+    /// Adds a decoding sample. A reading taken just before a failed poll was noticed belongs after that break, not
+    /// lost behind it, so this Mac's own gap moves to between the two samples.
+    private func plotSparkSample(_ speed: Double, at: Date) -> Bool {
+        var displaced: [Date] = []
+        while let last = sparkHistory.last, last.value == nil, last.at >= at, sparkSyntheticGaps.contains(last.at) {
+            sparkSyntheticGaps.remove(last.at)
+            displaced.append(last.at)
+            sparkHistory.removeLast()
+        }
+        if !displaced.isEmpty {
+            let previous = sparkHistory.last?.at
+            // Nothing newer than what is plotted: put the gaps back.
+            if let previous, at <= previous {
+                for gap in displaced.reversed() where sparkHistory.append(nil, at: gap, replacingLast: false) {
+                    sparkSyntheticGaps.insert(gap)
+                }
+                return false
+            }
+            let gap = previous.map { $0.addingTimeInterval(at.timeIntervalSince($0) / 2) } ?? at.addingTimeInterval(-1)
+            if sparkHistory.append(nil, at: gap, replacingLast: false) { sparkSyntheticGaps.insert(gap) }
+        }
+        return sparkHistory.append(speed, at: at, replacingLast: false)
     }
 
     /// The Spark as it is on screen now: a reading past its freshness window shows no busy lanes and no queue on
     /// every surface (bubble, overview and zoom).
     private var liveSpark: SparkStatus? { spark?.normalized(at: Date()) }
 
-    /// Redraws at the next Spark freshness boundary (60 s live-speed expiry or 180 s offline cutoff), so the
-    /// Live label and offline state update without waiting for a poll.
-    private func scheduleSparkStaleRefresh() {
+    /// The next moment what is on screen changes without a poll: a reading going old or offline, and, while a Spark
+    /// surface is visible, a displayed age ticking over or a sample leaving the chart's window.
+    private func nextSparkRefresh(after now: Date) -> Date? {
+        guard let spark else { return nil }
+        var boundaries: [Date?] = []
+        if spark.reachable {
+            boundaries += [spark.readAt?.addingTimeInterval(SparkStatus.speedSampleAge.upperBound), spark.staleAt]
+        }
+        if isVisible || hoverCard.isVisible {
+            let shown = spark.normalized(at: now)
+            let samples = sparkSamples(at: now)
+            let window = TimeInterval(sparkHistoryMinutes * 60)
+            boundaries.append(samples.first { $0.value != nil }.map { $0.at.addingTimeInterval(window) })
+            var ages = [shown.headline(plottedAverage: plottedSparkAverage(at: now)).flatMap {
+                shown.ageDate(of: $0, at: now)
+            }]
+            // The hover card also dates the last decode.
+            if hoverCard.isVisible, !shown.isLiveDecoding(at: now) { ages.append(shown.lastActiveAt) }
+            boundaries += ages.map { date in date.map { SparkStatus.nextAgeChange(of: $0, after: now) } }
+            // The idle duration and the hover card's "Checked" label keep counting minutes past the first hour.
+            let minutes = [shown.idleSince, hoverCard.isVisible ? shown.checkedAt : nil]
+            boundaries += minutes.map { date in date.map { SparkStatus.nextMinuteChange(of: $0, after: now) } }
+        }
+        return boundaries.compactMap { $0 }.filter { $0 > now }.min()
+    }
+
+    private func scheduleSparkRefresh() {
         sparkStaleTimer?.invalidate()
         sparkStaleTimer = nil
-        guard let spark, spark.reachable else { return }
         let now = Date()
-        let speedStaleAt: Date? = if spark.running > 0, spark.tps != nil, let speedAt = spark.tpsAt ?? spark.checkedAt {
-            speedAt.addingTimeInterval(SparkStatus.speedSampleAge.upperBound)
-        } else {
-            nil
-        }
-        guard let boundary = [speedStaleAt, spark.staleAt].compactMap({ $0 }).filter({ $0 > now }).min() else { return }
+        guard let boundary = nextSparkRefresh(after: now) else { return }
         let delay = boundary.timeIntervalSince(now) + 0.25
         sparkStaleTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.sparkStaleTimer = nil
+                // Recomputes the fallback average, every age and the accessibility values.
                 self.updateContents()
-                self.scheduleSparkStaleRefresh()
+                self.scheduleSparkRefresh()
             }
         }
     }
@@ -373,7 +452,9 @@ final class BubblePanel: NSPanel {
         bubbleView.setSparkLanes(lanes)
         hoverCard.card.sparkLanes = lanes
         hoverCard.card.sparkMinutes = minutes
+        bubbleView.setSparkMinutes(minutes)
         updateContents()
+        scheduleSparkRefresh()
     }
 
     /// The lanes the Spark reports, for Settings' Auto label.
@@ -383,15 +464,24 @@ final class BubblePanel: NSPanel {
         sparkHistory.samples(at: now, window: TimeInterval(sparkHistoryMinutes * 60))
     }
 
+    private func plottedSparkAverage(at now: Date = Date()) -> Double? {
+        let values = sparkSamples(at: now).compactMap(\.value).filter { $0.isFinite && $0 > 0 }
+        guard !values.isEmpty else { return nil }
+        return values.reduce(0, +) / Double(values.count)
+    }
+
     func setAlignment(_ alignment: DockAlignment) {
         guard self.alignment != alignment else { return }
         self.alignment = alignment
         if let location { place(leftOf: location) }
     }
 
-    private func updateContents() {
-        bubbleView.update(bubbleReadings, spark: liveSpark)
-        hoverCard.update(readings, spark: liveSpark, sparkSamples: sparkSamples(), history: usageHistory,
+    private func updateContents(at now: Date = Date()) {
+        let sparkNow = spark?.normalized(at: now)
+        let samples = sparkSamples(at: now)
+        let average = plottedSparkAverage(at: now)
+        bubbleView.update(bubbleReadings, spark: sparkNow, sparkAverage: average)
+        hoverCard.update(readings, spark: sparkNow, sparkSamples: samples, history: usageHistory,
                          feed: historyFeed, claudeOrganizationID: historyClaudeOrganizationID)
         if let location {
             let previousFrame = frame
@@ -452,6 +542,7 @@ final class BubblePanel: NSPanel {
         if !isVisible {
             orderFrontRegardless()
             refreshUsageDisplay()
+            scheduleSparkRefresh()
         }
         if hoverCard.isVisible, changedFrame || changedStage || screenChanged { placeHoverCard(at: location) }
     }
@@ -558,6 +649,7 @@ final class BubblePanel: NSPanel {
                          feed: historyFeed, claudeOrganizationID: historyClaudeOrganizationID)
         placeHoverCard(at: location)
         hoverCard.show()
+        scheduleSparkRefresh()
     }
 
     private func placeHoverCard(at location: DockLocation) {
@@ -612,9 +704,10 @@ private final class BubbleView: NSView {
     override func mouseEntered(with event: NSEvent) { onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
 
-    func update(_ readings: [UsageReading], spark: SparkStatus? = nil) {
+    func update(_ readings: [UsageReading], spark: SparkStatus? = nil, sparkAverage: Double? = nil) {
         meters.readings = readings
         meters.spark = spark
+        meters.sparkAverage = sparkAverage
         refreshUsageDisplay()
     }
 
@@ -633,7 +726,10 @@ private final class BubbleView: NSView {
             let dates = resets.map(\.expiryDateText).formatted(.list(type: .and))
             return "\(group.name): \(count) banked \(noun), expiring \(dates)"
         }
-        let spark = meters.spark.map { SparkDrawing.accessibilityText($0, lanes: meters.sparkLanes, at: now) }
+        let spark = meters.spark.map {
+            SparkDrawing.accessibilityText($0, lanes: meters.sparkLanes, averageSpeed: meters.sparkAverage,
+                                           historyMinutes: meters.sparkMinutes, at: now)
+        }
         setAccessibilityValue((usage + banked + [spark].compactMap { $0 }).joined(separator: ". "))
         meters.needsDisplay = true
     }
@@ -641,6 +737,10 @@ private final class BubbleView: NSView {
     func setStage(_ stage: DockStage) {
         meters.stage = stage
         meters.needsDisplay = true
+    }
+
+    func setSparkMinutes(_ minutes: Int) {
+        meters.sparkMinutes = minutes
     }
 
     func setSparkLanes(_ lanes: Int) {
@@ -666,6 +766,9 @@ private final class BubbleView: NSView {
 final class UsageMetersView: NSView {
     var readings: [UsageReading] = []
     var spark: SparkStatus?
+    /// Average over plotted decoding samples, used when an older Ladder or legacy health averages nothing.
+    var sparkAverage: Double?
+    var sparkMinutes = DocksideSettings.sparkHistoryDefault
     /// The Spark Lanes setting: 0 follows the reported lanes, 1...12 shows that many.
     var sparkLanes = 0
     var theme: DocksideTheme = .material
@@ -711,7 +814,8 @@ final class UsageMetersView: NSView {
             if !groups.isEmpty {
                 CockpitDraw.divider(at: x - layout.gap / 2, height: height, scale: s, color: palette.border)
             }
-            SparkDrawing.normal(spark, lanes: sparkLanes, in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
+            SparkDrawing.normal(spark, lanes: sparkLanes, averageSpeed: sparkAverage,
+                                in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
                                 scale: s, theme: theme, palette: palette,
                                 icon: BubblePanel.AccountIcon.images[.spark], at: now)
         }
@@ -828,8 +932,8 @@ final class UsageMetersView: NSView {
             let width = BubblePanel.compactCellWidth
             let center = count == 0 ? bounds.midX : bounds.maxX - 8 - width / 2
             let cell = NSRect(x: center - width / 2, y: 0, width: width, height: height)
-            SparkDrawing.compact(spark, lanes: sparkLanes, in: cell, scale: scale, palette: palette,
-                                 icon: BubblePanel.AccountIcon.images[.spark])
+            SparkDrawing.compact(spark, lanes: sparkLanes, averageSpeed: sparkAverage, in: cell, scale: scale,
+                                 palette: palette, icon: BubblePanel.AccountIcon.images[.spark], at: now)
         }
         let accountWidth = bounds.width - (spark == nil ? 0 : BubblePanel.compactSparkWidth)
         guard let layout = BubblePanel.compactMeterLayout(available: accountWidth, count: count) else { return }
@@ -967,7 +1071,8 @@ final class UsageMetersView: NSView {
             }
             if let spark {
                 let center = bounds.midY - CGFloat(count - 1) / 2 * step
-                SparkDrawing.micro(spark, lanes: sparkLanes, center: NSPoint(x: bounds.midX, y: center), palette: palette)
+                SparkDrawing.micro(spark, lanes: sparkLanes, center: NSPoint(x: bounds.midX, y: center), palette: palette,
+                                   at: now)
             }
             return
         }
@@ -990,7 +1095,7 @@ final class UsageMetersView: NSView {
         if let spark {
             let center = groups.isEmpty ? bounds.midX : accountWidth + BubblePanel.pinchedSparkWidth / 2 - 1
             SparkDrawing.pinched(spark, lanes: sparkLanes, center: NSPoint(x: center, y: bounds.midY),
-                                 height: max(0, bounds.height - 18), palette: palette)
+                                 height: max(0, bounds.height - 18), palette: palette, at: now)
         }
         guard !groups.isEmpty else { return }
         let step = max(0, (accountWidth - start - 5) / CGFloat(groups.count))

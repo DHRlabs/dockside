@@ -11,7 +11,8 @@ func drawOverlayTile(_ rect: NSRect, palette: DocksidePalette) {
 
 func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, range: ClosedRange<Double>,
                      in rect: NSRect, color: NSColor, palette: DocksidePalette, flipped: Bool = false,
-                     window: TimeInterval = 60, levels: [Double] = [0.0, 0.5, 1.0]) {
+                     window: TimeInterval = 60, levels: [Double] = [0.0, 0.5, 1.0],
+                     gapAfter: TimeInterval? = nil) {
     guard let ctx = NSGraphicsContext.current?.cgContext else { return }
     let base = flipped ? rect.maxY : rect.minY
     let direction: CGFloat = flipped ? -1 : 1
@@ -26,6 +27,7 @@ func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, rang
     ctx.strokePath()
 
     var points: [CGPoint] = []
+    var lastAt: Date?
     func drawSegment() {
         guard let first = points.first, let last = points.last else { return }
         if points.count == 1 {
@@ -58,15 +60,42 @@ func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, rang
         guard let value = sample.value, value.isFinite else {
             drawSegment()
             points.removeAll(keepingCapacity: true)
+            lastAt = nil
             continue
         }
         let age = now.timeIntervalSince(sample.at)
         guard (0...window).contains(age) else { continue }
+        if let gapAfter, let previous = lastAt, sample.at.timeIntervalSince(previous) > gapAfter {
+            drawSegment()
+            points.removeAll(keepingCapacity: true)
+        }
         let share = min(1, max(0, (value - range.lowerBound) / (range.upperBound - range.lowerBound)))
         points.append(CGPoint(x: rect.maxX - rect.width * age / window, y: base + direction * share * rect.height))
+        lastAt = sample.at
     }
     drawSegment()
     ctx.restoreGState()
+}
+
+/// Rings the samples of a minute chart taken at the `marked` times, at the points its line passes through.
+func drawMinuteMarks(_ samples: [MinuteSamples<Double?>.Sample], at marked: Set<Date>, now: Date,
+                     range: ClosedRange<Double>, in rect: NSRect, color: NSColor, fill: NSColor, radius: CGFloat,
+                     flipped: Bool = false, window: TimeInterval = 60) {
+    let base = flipped ? rect.maxY : rect.minY
+    let direction: CGFloat = flipped ? -1 : 1
+    for sample in samples where marked.contains(sample.at) {
+        let age = now.timeIntervalSince(sample.at)
+        guard let value = sample.value, value.isFinite, (0...window).contains(age) else { continue }
+        let share = min(1, max(0, (value - range.lowerBound) / (range.upperBound - range.lowerBound)))
+        let center = NSPoint(x: rect.maxX - rect.width * age / window, y: base + direction * share * rect.height)
+        let ring = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                               width: 2 * radius, height: 2 * radius))
+        fill.setFill()
+        ring.fill()
+        color.setStroke()
+        ring.lineWidth = 1
+        ring.stroke()
+    }
 }
 
 /// One line of a chart tooltip: an optional color swatch, a label, and a bold value.

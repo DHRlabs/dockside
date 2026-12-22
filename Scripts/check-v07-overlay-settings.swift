@@ -313,7 +313,7 @@ private enum OverlaySettingsCheck {
     }
 
     /// Option A Spark cell: bolt and speed on top, lanes in the weekly bar row, state text and "tok/s" below;
-    /// an offline Spark says "offline" alone with no "tok/s".
+    /// an offline Spark keeps an older Ladder's plotted figure, and with none says "offline" alone with no "tok/s".
     private static func verifySparkPillCell() throws {
         let now = Date()
         let time = UsageDate.format(now)
@@ -341,7 +341,13 @@ private enum OverlaySettingsCheck {
         let speed = NSRect(x: 50, y: 3, width: 50, height: 17)
         let lanes = NSRect(x: 10, y: 23, width: 90, height: 8)
         for dark in [false, true] {
+            // Both passes reuse one reading time, so each starts from an empty series.
+            panel.updateSpark(nil)
             let live = cell(busy, dark: dark)
+            let kept = cell(offline, dark: dark)
+            precondition(inkBounds(kept, speed) != nil && inkBounds(kept, unit) != nil,
+                         "An offline Spark keeps the plotted figure with its unit, as the hover card does (dark=\(dark))")
+            panel.updateSpark(nil)
             let down = cell(offline, dark: dark)
             precondition(inkBounds(live, left) != nil && inkBounds(live, unit) != nil,
                          "A live Spark shows its state text and tok/s (dark=\(dark))")
@@ -979,6 +985,8 @@ private enum OverlaySettingsCheck {
         precondition(inkBounds(render(card), speedRow).map { $0.maxX - $0.minX } == cached.maxX - cached.minX,
                      "The idle Spark card must still render its cached speed")
 
+        // Plotted samples are a cached speed too (the fallback average), so clear them for the placeholder case.
+        panel.updateSpark(nil)
         panel.updateSpark(status("""
             {"reachable":false,"models":["Sample Model"],"running":0,"waiting":0,"lanes_total":6,"checked_at":"\(time)"}
             """), at: now)
@@ -2096,7 +2104,7 @@ private enum OverlaySettingsCheck {
         for dark in [true, false] {
             let palette = DocksidePalette(dark: dark)
             card.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-            precondition(card.sparkStateText(stale, at: now) == "offline" && card.sparkStateText(fresh, at: now).contains("busy"))
+            precondition(card.sparkStateText(stale, at: now) == "stale" && card.sparkStateText(fresh, at: now).contains("busy"))
             let staleImage = render(card)
             try save(staleImage, name: "zoom-spark-stale-" + (dark ? "dark" : "light"))
             precondition(!hasColor(palette.spark, in: staleImage, region: laneRegion),

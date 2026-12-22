@@ -250,8 +250,8 @@ extension UsageOverlayView {
 
     func sparkStateText(_ rawStatus: SparkStatus, at now: Date) -> String {
         let status = rawStatus.normalized(at: now)
-        let lanes = SparkLanes(status, setting: sparkLanes)
-        if status.reachable, lanes.shown > 0, status.running > 0, !status.isStale(at: now) { return "\(lanes.lit)/\(lanes.shown) busy" }
+        let lanes = SparkLanes(status, setting: sparkLanes, at: now)
+        if status.reachable, lanes.lit > 0, !status.isStale(at: now) { return "\(lanes.lit)/\(lanes.shown) busy" }
         return status.stateText(at: now)
     }
 
@@ -327,13 +327,16 @@ extension UsageOverlayView {
         return rect
     }
 
-    private func drawSubtitleLine(bold: String, rest: String, y: CGFloat, palette: DocksidePalette) {
+    private func drawSubtitleLine(bold: String, rest: String, y: CGFloat, maxWidth: CGFloat? = nil,
+                                  palette: DocksidePalette) {
         let font = NSFont.systemFont(ofSize: 11.5)
         let boldFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let maxWidth = bounds.width - 2 * Self.padding
-        let boldWidth = min(maxWidth, ceil(textSize(bold, font: boldFont).width) + 1)
+        let limit = maxWidth ?? (bounds.width - 2 * Self.padding)
+        // The text after the model (the live rates while prefill runs) takes its room first; a long model name truncates.
+        let restWidth = min(limit, ceil(textSize(rest, font: font).width) + 1)
+        let boldWidth = min(max(0, limit - restWidth), ceil(textSize(bold, font: boldFont).width) + 1)
         line(bold, x: Self.padding, centerY: y, width: boldWidth, font: boldFont, color: palette.primary)
-        line(rest, x: Self.padding + boldWidth, centerY: y, width: max(0, maxWidth - boldWidth), font: font,
+        line(rest, x: Self.padding + boldWidth, centerY: y, width: max(0, limit - boldWidth), font: font,
              color: palette.secondary)
     }
 
@@ -361,7 +364,13 @@ extension UsageOverlayView {
             .font: NSFont.systemFont(ofSize: 9.5, weight: .semibold), .foregroundColor: palette.tertiary, .kern: 0.6])
         caption.draw(at: NSPoint(x: x, y: y))
         if let trailing {
-            line(trailing, x: x + width / 2, centerY: y + 6.5, width: width / 2, font: .systemFont(ofSize: 10),
+            let room = max(0, width - ceil(caption.size().width) - 6)
+            var font = NSFont.systemFont(ofSize: 10)
+            while font.pointSize > 7.5, ceil(textSize(trailing, font: font).width) + 1 > room {
+                font = .systemFont(ofSize: font.pointSize - 0.25)
+            }
+            let measured = min(room, ceil(textSize(trailing, font: font).width) + 1)
+            line(trailing, x: x + width - measured, centerY: y + 6.5, width: measured, font: font,
                  color: palette.tertiary, alignment: .right)
         }
     }
@@ -896,16 +905,46 @@ extension UsageOverlayView {
         var low: Double
     }
 
-    private func sparkFigures(_ status: SparkStatus, now: Date) -> SparkFigures? {
+    func sparkFigures(_ status: SparkStatus, now: Date) -> SparkFigures? {
         let window = TimeInterval(sparkMinutes * 60)
         let valid = sparkSamples.filter { sample in
+            guard let value = sample.value, value.isFinite, value > 0 else { return false }
             let age = now.timeIntervalSince(sample.at)
-            return sample.value != nil && age >= 0 && age <= window
+            return age >= 0 && age <= window
         }
         guard let peak = valid.max(by: { ($0.value ?? 0) < ($1.value ?? 0) }), let peakValue = peak.value else { return nil }
         let values = valid.compactMap(\.value)
         return SparkFigures(last: valid.last?.value, peak: peakValue, peakAt: peak.at,
                             average: values.reduce(0, +) / Double(values.count), low: values.min() ?? peakValue)
+    }
+
+    private static func compactSpeed(_ value: Double) -> String {
+        value >= 0.1 && abs(value - value.rounded()) < 0.05 ? String(format: "%.0f", value) : SparkStatus.speedString(value)
+    }
+
+    private func sparkPhaseChip(_ status: SparkStatus, at now: Date, palette: DocksidePalette)
+        -> (text: String, fill: NSColor, ink: NSColor)? {
+        guard status.reachable, !status.isStale(at: now) else {
+            return (status.downWord(at: now).capitalized, palette.ghostWhite, palette.secondary)
+        }
+        guard let phase = status.effectivePhase(at: now) else { return nil }
+        switch phase {
+        case .decoding:
+            let text = status.liveDecodeSpeed(at: now).map { "Decoding \(Self.compactSpeed($0)) now" } ?? "Decoding"
+            return (text, palette.spark.withAlphaComponent(0.18), palette.legible(palette.spark))
+        case .mixed:
+            return (phase.label, palette.amber.withAlphaComponent(0.18), palette.legible(palette.amber))
+        case .prefilling:
+            return ("Prefilling", palette.amber.withAlphaComponent(0.18), palette.legible(palette.amber))
+        case .idle:
+            return ("Idle", palette.ghostWhite, palette.secondary)
+        }
+    }
+
+    private func sparkHeadlineCaption(_ status: SparkStatus, headline: SparkStatus.Headline?, at now: Date) -> String {
+        guard let headline else { return "" }
+        guard let date = status.ageDate(of: headline, at: now) else { return headline.label }
+        return "\(headline.label) · \(SparkStatus.longAge(of: date, at: now))"
     }
 
     private func sparkTop(_ figures: SparkFigures?) -> Double {
@@ -919,7 +958,7 @@ extension UsageOverlayView {
     }
 
     private func sparkLeftHeight(_ status: SparkStatus, now: Date) -> CGFloat {
-        let lanes = SparkLanes(status.normalized(at: now), setting: sparkLanes)
+        let lanes = SparkLanes(status.normalized(at: now), setting: sparkLanes, at: now)
         let rows = sparkLaneRows(lanes).rows
         return 238 + CGFloat(rows) * 33 + 36 + (lanes.hiddenBusy > 0 ? 20 : 0)
     }
@@ -927,19 +966,54 @@ extension UsageOverlayView {
     private func sparkCards(_ rawStatus: SparkStatus, now: Date, palette: DocksidePalette) -> [RailCard] {
         let status = rawStatus.normalized(at: now)
         let live = isLive(status, at: now)
-        let lanes = SparkLanes(status, setting: sparkLanes)
+        let lanes = SparkLanes(status, setting: sparkLanes, at: now)
         let queued = lanes.extraWaiting
         let figures = sparkFigures(status, now: now)
         let window = DocksideSettings.historyShort(sparkMinutes)
-        func tokens(_ value: Double?) -> String { value.map { String(format: "%.1f", $0) } ?? "--" }
-        let currentSpeed = live ? status.tps : nil
-        let displayedSpeed = currentSpeed ?? status.tps ?? figures?.last
-        var cards = [keyValueCard("Throughput", rows: [
-            (currentSpeed != nil ? "Live" : "Last reading", displayedSpeed.map { String(format: "%.1f tok/s", $0) } ?? "--"),
-            ("\(window) peak", tokens(figures?.peak)), ("\(window) avg", tokens(figures?.average)),
-            ("\(window) low", tokens(figures?.low))], palette: palette)]
+        func tokens(_ value: Double?) -> String { value.map(SparkStatus.speedString) ?? "--" }
+        func rate(_ value: Double) -> String { "\(SparkStatus.speedString(value)) tok/s" }
+        let headline = status.headline(plottedAverage: figures?.average)
+        let native = status.hasActiveDecodeFields
+        var throughputRows: [(String, String)] = [
+            (headline?.label ?? (native ? "Avg decoding" : "Avg while running"), headline.map { rate($0.value) } ?? "--")
+        ]
+        if native {
+            if let perLane = status.laneAverage { throughputRows.append(("Per lane", rate(perLane))) }
+            throughputRows.append(contentsOf: status.prefillDetails.map { ($0.label, $0.value) })
+            // While prefill runs, the header's line carries both live rates.
+            if status.prefillLine(at: now) == nil {
+                if let decode = status.liveDecodeSpeed(at: now) {
+                    throughputRows.append(("Decode now", rate(decode)))
+                } else if let at = status.lastActiveAt {
+                    throughputRows.append(("Last decode", SparkStatus.longAge(of: at, at: now)))
+                }
+            }
+        } else if live || headline?.source == .plottedAverage, let speed = status.tps ?? figures?.last, speed > 0 {
+            throughputRows.append((live ? "Live" : "Last reading", rate(speed)))
+        }
+        throughputRows.append(("\(window) peak", tokens(figures?.peak)))
+        // A Ladder's averages are the only averages shown; an older one leaves Dockside its own chart's.
+        if !native { throughputRows.append(("\(window) chart avg", tokens(figures?.average))) }
+        throughputRows.append(("\(window) low", tokens(figures?.low)))
+        let samples: (count: Int?, word: String)? = switch headline?.source {
+        case .cleanAverage: (status.cleanSamples, "samples")
+        case .activeAverage: (status.activeSamples, "active")
+        default: nil
+        }
+        let throughputTrailing: String? = if let samples, let count = samples.count, count > 0 {
+            if let activeWindow = status.activeWindowSeconds, activeWindow > 0 {
+                "\(count) \(samples.word) · \(SparkStatus.windowShort(activeWindow))"
+            } else {
+                "\(count) \(samples.word)"
+            }
+        } else if let headline, headline.isCarried, let at = headline.at {
+            "last · \(SparkStatus.longAge(of: at, at: now))"
+        } else {
+            nil
+        }
+        var cards = [keyValueCard("Throughput", trailing: throughputTrailing, rows: throughputRows, palette: palette)]
         cards.append(RailCard(title: "Queue", trailing: nil, body: Self.railRow * 2) { [self] rect in
-            keyValue("Busy", "\(lanes.lit)/\(lanes.shown)", in: NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: Self.railRow),
+            keyValue("Busy", lanes.busyText, in: NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: Self.railRow),
                      palette: palette)
             let center = rect.minY + Self.railRow * 1.5
             line("Queued", x: rect.minX, centerY: center, width: 60, font: .systemFont(ofSize: 11), color: palette.secondary)
@@ -948,7 +1022,7 @@ extension UsageOverlayView {
                 SparkDrawing.drawWaitingPill(queued, x: rect.maxX - width, centerY: center, height: 16, maxRight: rect.maxX + 1,
                                              fontSize: 10.5, radius: 8, palette: palette)
             } else {
-                line("0", x: rect.maxX - 40, centerY: center, width: 40, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                line(lanes.queuedText, x: rect.maxX - 40, centerY: center, width: 40, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
                      color: palette.primary, alignment: .right)
             }
         })
@@ -986,7 +1060,7 @@ extension UsageOverlayView {
         let status = rawStatus.normalized(at: now)
         let pad = Self.padding
         let live = isLive(status, at: now)
-        let lanes = SparkLanes(status, setting: sparkLanes)
+        let lanes = SparkLanes(status, setting: sparkLanes, at: now)
         let queued = lanes.extraWaiting
         drawBackButton(palette: palette)
         var cursor = backRect.maxX + 10
@@ -998,28 +1072,50 @@ extension UsageOverlayView {
         line("Spark", x: cursor, centerY: 25, width: nameWidth + 2, font: nameFont, color: palette.primary)
         cursor += nameWidth + 8
         let rightEdge = bounds.width - pad
+        let figures = sparkFigures(status, now: now)
+        let headline = status.headline(plottedAverage: figures?.average)
         let bigLeft: CGFloat
-        if let speed = status.speedText {
-            bigLeft = drawBigValue(speed, unit: " tok/s", right: rightEdge, centerY: 25, color: live ? palette.primary : palette.secondary,
+        if let headline {
+            bigLeft = drawBigValue(SparkStatus.speedString(headline.value), unit: " tok/s", right: rightEdge, centerY: 25,
+                                   color: live && !headline.isCarried ? palette.primary : palette.secondary,
                                    palette: palette)
         } else {
             bigLeft = drawBigValue("--", unit: "", right: rightEdge, centerY: 25, color: palette.secondary, palette: palette)
+        }
+        if let chip = sparkPhaseChip(status, at: now, palette: palette) {
+            let chipFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+            let chipWidth = ceil(textSize(chip.text, font: chipFont).width) + 16
+            if cursor + chipWidth <= bigLeft - 8 {
+                let rect = drawPill(chip.text, x: cursor, centerY: 25, height: 18, fill: chip.fill, ink: chip.ink,
+                                    font: chipFont)
+                cursor = rect.maxX + 6
+            }
         }
         if queued > 0 {
             SparkDrawing.drawWaitingPill(queued, x: cursor, centerY: 25, height: 16, maxRight: bigLeft - 8, fontSize: 10.5,
                                          radius: 5, palette: palette)
         }
+        let rightCaption = sparkHeadlineCaption(status, headline: headline, at: now)
+        let captionFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        let captionWidth = rightCaption.isEmpty ? 0 : ceil(textSize(rightCaption, font: captionFont).width) + 2
+        if !rightCaption.isEmpty {
+            line(rightCaption, x: rightEdge - captionWidth, centerY: 50, width: captionWidth, font: captionFont,
+                 color: palette.secondary, alignment: .right)
+        }
+        // While prefill runs, the line that explains the speed replaces busy and queued, which the lanes repeat.
         drawSubtitleLine(bold: status.shortModel ?? "Model unavailable",
-                         rest: " · \(sparkStateText(status, at: now)) · \(queued) queued", y: 50, palette: palette)
+                         rest: " · " + (status.prefillLine(at: now)
+                                        ?? "\(sparkStateText(status, at: now)) · \(lanes.queuedText) queued"), y: 50,
+                         maxWidth: bounds.width - 2 * pad - (captionWidth > 0 ? captionWidth + 10 : 0),
+                         palette: palette)
 
         let top = Self.zoomBodyTop
         let chart = zoomChart(.spark)
-        let figures = sparkFigures(status, now: now)
         drawSparkChart(status, figures: figures, in: chart, live: live, now: now, palette: palette)
 
         var y = chart.maxY + 6
         drawSeparator(y: y, x: pad, width: Self.zoomLeft, palette: palette)
-        drawCap("Lanes", trailing: "\(lanes.lit)/\(lanes.shown) busy · \(queued) queued", x: pad, y: y + 8,
+        drawCap("Lanes", trailing: "\(lanes.busyText) busy · \(lanes.queuedText) queued", x: pad, y: y + 8,
                 width: Self.zoomLeft, palette: palette)
         y += 32
         let grid = sparkLaneRows(lanes)
@@ -1029,16 +1125,15 @@ extension UsageOverlayView {
             let box = NSRect(x: pad + CGFloat(lane % grid.columns) * (boxWidth + gap),
                              y: y + CGFloat(lane / grid.columns) * 33, width: boxWidth, height: 30)
             let lit = lane < lanes.lit
-            (lit ? palette.spark : palette.ghost(palette.spark)).setFill()
-            NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7).fill()
+            SparkDrawing.drawLane(box, radius: 7, known: lanes.known, lit: lit, palette: palette)
             let ink = lit ? SparkDrawing.pillInk(palette) : palette.secondary
             line("\(lane + 1)", x: box.minX + 7, centerY: box.minY + 10, width: box.width - 10,
                  font: .systemFont(ofSize: 11, weight: .bold), color: ink)
-            line(lit ? "busy" : "idle", x: box.minX + 7, centerY: box.minY + 21, width: box.width - 10,
+            line(!lanes.known ? "--" : lit ? "busy" : "idle", x: box.minX + 7, centerY: box.minY + 21, width: box.width - 10,
                  font: .systemFont(ofSize: 9.5), color: ink)
         }
         y += CGFloat(grid.rows) * 33 + 4
-        drawQueue(queued, y: y, palette: palette)
+        drawQueue(lanes, y: y, palette: palette)
         if lanes.hiddenBusy > 0 {
             line("\(status.waiting) waiting on the Sparks plus \(lanes.hiddenBusy) busy past lane \(lanes.shown), because Settings shows \(lanes.shown) of \(lanes.reported).",
                  x: pad, centerY: y + 44, width: Self.zoomLeft, font: .systemFont(ofSize: 10), color: palette.tertiary)
@@ -1074,11 +1169,12 @@ extension UsageOverlayView {
     static let queueBoxGap: CGFloat = 3
     static let queueBoxLimit = 8
 
-    private func drawQueue(_ queued: Int, y: CGFloat, palette: DocksidePalette) {
+    private func drawQueue(_ lanes: SparkLanes, y: CGFloat, palette: DocksidePalette) {
         let pad = Self.padding
+        let queued = lanes.extraWaiting
         drawnQueue = nil
         guard queued > 0 else {
-            line("No sessions waiting", x: pad, centerY: y + 15, width: Self.zoomLeft, font: .systemFont(ofSize: 10.5),
+            line(lanes.known ? "No sessions waiting" : "Sessions waiting: --", x: pad, centerY: y + 15, width: Self.zoomLeft, font: .systemFont(ofSize: 10.5),
                  color: palette.tertiary)
             return
         }
@@ -1144,43 +1240,84 @@ extension UsageOverlayView {
             default: line(tick.1, x: x - 30, centerY: plot.y1 + 13, width: 60, font: axis, color: palette.tertiary, alignment: .center)
             }
         }
-        drawMinuteChart(sparkSamples, now: now, range: 0...top,
+        let plotted = sparkSamples.filter { $0.value == nil || ($0.value ?? 0) > 0 }
+        drawMinuteChart(plotted, now: now, range: 0...top,
                         in: NSRect(x: plot.x0, y: plot.y0, width: plot.x1 - plot.x0, height: plot.y1 - plot.y0),
-                        color: palette.spark, palette: palette, flipped: true, window: window, levels: [])
+                        color: palette.spark, palette: palette, flipped: true, window: window, levels: [],
+                        gapAfter: status.hasActiveDecodeFields ? 90 : nil)
+        drawMinuteMarks(plotted, at: sparkMixedTimes, now: now, range: 0...top,
+                        in: NSRect(x: plot.x0, y: plot.y0, width: plot.x1 - plot.x0, height: plot.y1 - plot.y0),
+                        color: palette.amber, fill: palette.plate, radius: 2.4, flipped: true, window: window)
         guard let figures else {
-            line("No readings in this window", x: plot.x0, centerY: plot.y(0.5), width: plot.x1 - plot.x0,
+            line("No decoding samples in this window", x: plot.x0, centerY: plot.y(0.5), width: plot.x1 - plot.x0,
                  font: .systemFont(ofSize: 10.5), color: palette.tertiary, alignment: .center)
             return
         }
         func x(_ date: Date) -> CGFloat { plot.x1 - (plot.x1 - plot.x0) * CGFloat(now.timeIntervalSince(date) / window) }
-        stroke(segment(NSPoint(x: plot.x0, y: plot.y(figures.average / top)), NSPoint(x: plot.x1, y: plot.y(figures.average / top))),
-               color: palette.secondary.withAlphaComponent(0.75), width: 1, dash: [4, 3])
-        stroke(segment(NSPoint(x: plot.x1 - 62, y: plot.y0 - 10), NSPoint(x: plot.x1 - 50, y: plot.y0 - 10)),
-               color: palette.secondary, width: 1, dash: [4, 3])
-        line(String(format: "avg %.1f", figures.average), x: plot.x1 - 70, centerY: plot.y0 - 7, width: 70,
-             font: .systemFont(ofSize: 9, weight: .semibold), color: palette.secondary, alignment: .right)
+        // The peak and latest markers cover a sample's own ring, so a prefill-throttled one is ringed outside them.
+        func ringOutside(_ center: NSPoint, radius: CGFloat, sampledAt: Date) {
+            guard sparkMixedTimes.contains(sampledAt) else { return }
+            stroke(NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
+                                               width: 2 * radius, height: 2 * radius)), color: palette.amber, width: 1.5)
+        }
+        // The strip above the plot holds the legend, filled from the right.
+        let legendFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
+        var legendRight = plot.x1
+        func legend(_ text: String, mark: ((NSRect) -> Void)? = nil) {
+            let width = ceil(textSize(text, font: legendFont).width) + 2
+            line(text, x: legendRight - width, centerY: plot.y0 - 7, width: width, font: legendFont,
+                 color: palette.secondary, alignment: .right)
+            legendRight -= width
+            if let mark {
+                mark(NSRect(x: legendRight - 16, y: plot.y0 - 10, width: 12, height: 6))
+                legendRight -= 16
+            }
+            legendRight -= 10
+        }
+        // Only an older Ladder's chart carries an average of its own, the same one its headline shows.
+        if !status.hasActiveDecodeFields {
+            let y = plot.y(figures.average / top)
+            stroke(segment(NSPoint(x: plot.x0, y: y), NSPoint(x: plot.x1, y: y)),
+                   color: palette.secondary.withAlphaComponent(0.75), width: 1, dash: [4, 3])
+            legend("chart avg \(SparkStatus.speedString(figures.average))") { [self] box in
+                stroke(segment(NSPoint(x: box.minX, y: box.midY), NSPoint(x: box.maxX, y: box.midY)),
+                       color: palette.secondary, width: 1, dash: [4, 3])
+            }
+        }
+        if plotted.contains(where: { sparkMixedTimes.contains($0.at) && now.timeIntervalSince($0.at) <= window }) {
+            legend("prefill-throttled") { [self] box in
+                let ring = NSBezierPath(ovalIn: NSRect(x: box.midX - 2.4, y: box.midY - 2.4, width: 4.8, height: 4.8))
+                stroke(ring, color: palette.amber, width: 1)
+            }
+        }
         if let peakAt = figures.peakAt {
             let center = NSPoint(x: x(peakAt), y: plot.y(figures.peak / top))
             let ring = NSBezierPath(ovalIn: NSRect(x: center.x - 3.2, y: center.y - 3.2, width: 6.4, height: 6.4))
             palette.plate.setFill()
             ring.fill()
             stroke(ring, color: palette.spark, width: 1.5)
-            let label = String(format: "peak %.1f", figures.peak)
+            ringOutside(center, radius: 5.4, sampledAt: peakAt)
+            let label = "peak \(SparkStatus.speedString(figures.peak))"
             let alignment: NSTextAlignment = center.x < plot.x0 + 50 ? .left : center.x > plot.x1 - 50 ? .right : .center
             let labelX = alignment == .left ? center.x - 4 : alignment == .right ? center.x - 76 : center.x - 40
-            line(label, x: labelX, centerY: center.y - 9, width: 80, font: .systemFont(ofSize: 9, weight: .bold),
+            // A throttled peak's outer ring reaches higher than its marker, so the label steps up.
+            line(label, x: labelX, centerY: center.y - (sparkMixedTimes.contains(peakAt) ? 13 : 9), width: 80, font: .systemFont(ofSize: 9, weight: .bold),
                  color: palette.primary, alignment: alignment)
         }
-        if let last = sparkSamples.last(where: { $0.value != nil && now.timeIntervalSince($0.at) <= window }), let value = last.value {
+        if let last = plotted.last(where: { ($0.value ?? 0) > 0 && now.timeIntervalSince($0.at) <= window }), let value = last.value {
             let center = NSPoint(x: x(last.at), y: plot.y(value / top))
             let dot = NSBezierPath(ovalIn: NSRect(x: center.x - 4, y: center.y - 4, width: 8, height: 8))
             (live ? palette.spark : palette.secondary).setFill()
             dot.fill()
             stroke(dot, color: palette.primary, width: 1)
+            ringOutside(center, radius: 6.2, sampledAt: last.at)
             if !live {
-                let idle = status.stateText(at: now)
-                line(String(format: "last %.1f · %@", value, idle), x: center.x - 190, centerY: center.y - 12, width: 186,
-                     font: .systemFont(ofSize: 9, weight: .semibold), color: palette.secondary, alignment: .right)
+                let offline = !status.reachable || status.isStale(at: now)
+                let state = status.hasActiveDecodeFields
+                    ? (offline ? status.downWord(at: now).capitalized : status.effectivePhase(at: now)?.label)
+                    : Optional(status.stateText(at: now))
+                // In the legend strip, where it can never print over the peak label.
+                legend(["last \(SparkStatus.speedString(value))", state].compactMap { $0 }.joined(separator: " · "))
             }
         }
     }
@@ -1199,18 +1336,38 @@ extension UsageOverlayView {
         var lines = [TipLine(color: nil, label: label, value: nil)]
         var dots: [(point: NSPoint, color: NSColor)] = []
         let top = sparkTop(figures)
-        let nearest = sparkSamples.min { abs(now.timeIntervalSince($0.at) - age) < abs(now.timeIntervalSince($1.at) - age) }
+        let positive = sparkSamples.filter { ($0.value ?? 0) > 0 }
+        let gaps = sparkSamples.filter { $0.value == nil }.map(\.at)
+        let pointed = now.addingTimeInterval(-age)
+        // A gap between the pointer and a sample, or under either, keeps that sample's speed out of the tooltip.
+        let slop = 0.001
+        let nearest = positive.filter { sample in
+            !gaps.contains { $0 >= min(sample.at, pointed) - slop && $0 <= max(sample.at, pointed) + slop }
+        }.min { abs(now.timeIntervalSince($0.at) - age) < abs(now.timeIntervalSince($1.at) - age) }
         if let nearest, let value = nearest.value, abs(now.timeIntervalSince(nearest.at) - age) <= 25 {
-            lines.append(TipLine(color: palette.spark, label: "", value: String(format: "%.1f tok/s", value)))
+            lines.append(TipLine(color: palette.spark, label: "", value: "\(SparkStatus.speedString(value)) tok/s"))
             let x = plot.x1 - (plot.x1 - plot.x0) * CGFloat(now.timeIntervalSince(nearest.at) / window)
             dots.append((NSPoint(x: x, y: plot.y(value / top)), palette.spark))
+            if sparkMixedTimes.contains(nearest.at) {
+                lines.append(TipLine(color: palette.amber, label: "Prefill-throttled", value: nil))
+            }
         } else {
             lines.append(TipLine(color: nil, label: "No speed reading", value: nil))
         }
-        if let figures {
-            lines.append(TipLine(color: palette.secondary, label: "\(DocksideSettings.historyShort(sparkMinutes)) avg",
-                                 value: String(format: "%.1f", figures.average)))
+        if let headline = status.headline(plottedAverage: figures?.average) {
+            lines.append(TipLine(color: palette.secondary, label: headline.label,
+                                 value: "\(SparkStatus.speedString(headline.value)) tok/s"))
+            if let laneAverage = status.laneAverage {
+                lines.append(TipLine(color: palette.tertiary, label: "Per lane",
+                                     value: "\(SparkStatus.speedString(laneAverage)) tok/s"))
+            }
+            if let date = status.ageDate(of: headline, at: now) {
+                lines.append(TipLine(color: palette.tertiary, label: "From", value: SparkStatus.longAge(of: date, at: now)))
+            }
         }
+        lines.append(contentsOf: status.prefillDetails.map {
+            TipLine(color: palette.tertiary, label: $0.label, value: $0.value)
+        })
         return Scrub(lines: lines, x: plot.x(fraction), dots: dots)
     }
 
