@@ -71,9 +71,10 @@ final class HoverCardPanel: NSPanel {
     var scrollView: NSScrollView { scroll }
 
     func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample],
-                history: UsageHistory? = nil, feed: String? = nil) {
+                history: UsageHistory? = nil, feed: String? = nil, claudeOrganizationID: String? = nil) {
         card.history = history
         card.historyFeed = feed
+        card.historyClaudeOrganizationID = claudeOrganizationID
         card.update(readings, spark: spark, sparkSamples: sparkSamples)
     }
 
@@ -162,6 +163,7 @@ final class UsageOverlayView: NSView {
     var history: UsageHistory?
     /// The usage feed URL readings came from, if any; each reading's saved history is bound to where it came from.
     var historyFeed: String?
+    var historyClaudeOrganizationID: String?
     var theme: DocksideTheme = .material
     var now: Date?
     /// The Spark Lanes setting (0 is Auto) and the Spark History length in minutes.
@@ -635,7 +637,8 @@ final class UsageOverlayView: NSView {
                          weekDuration: TimeInterval) -> Curve {
         let saved = reading.resetsAt.flatMap { date in
             history?.points(account: group.key, fable: fable, resetsAt: date, duration: reading.duration ?? weekDuration,
-                            source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed))
+                            source: UsageHistory.sourceID(historyFeed, fromFeed: reading.usesFeedHistory, account: group.key,
+                                                          claudeOrganizationID: historyClaudeOrganizationID))
         } ?? []
         var measured = saved.filter { $0.x >= 0 && $0.x < elapsed }
         if let last = measured.last, last.x > 0, last.y == endShare,

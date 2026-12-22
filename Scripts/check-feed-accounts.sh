@@ -69,10 +69,11 @@ private func hexOf(_ color: NSColor) -> String {
                   Int((color.blueComponent * 255).rounded()))
 }
 
-private func usageCacheEntry(key: String, used: Int, directory: URL) throws -> Data {
+private func usageCacheEntry(key: String, used: Int, directory: URL,
+                             reset: String = "2099-11-17T01:00:00Z") throws -> Data {
     let input = directory.appendingPathComponent("payload.json")
     try Data("""
-    {"seven_day":{"utilization":\(used),"resets_at":"2099-11-17T01:00:00Z"}}
+    {"seven_day":{"utilization":\(used),"resets_at":"\(reset)"}}
     """.utf8).write(to: input)
     let zstd = Process()
     let paths = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"]
@@ -239,7 +240,7 @@ private func checkClaudeUsage(in directory: URL) async throws {
     let now = UsageDate.parse("2026-12-04T17:00:00Z")!
     func merge(_ local: [UsageReading], _ json: String = sample, at time: Date? = nil) -> [UsageReading] {
         UsageClient.mergedReadings(localClaude: local, feed: UsageClient.feedReadings(from: accounts(json), names: names),
-                                   feedURL: feedURL, feedAccountNames: names, now: time ?? now)
+                                   feedURL: feedURL, feedAccountNames: names, enabledSources: feedOnlyForListed(names), now: time ?? now)
     }
     let merged = merge(olderLocal)
     assert(describe(merged) == "Claude 5h=100 Claude=52 Work 5h=7 Work=3 Codex=61", describe(merged))
@@ -250,7 +251,7 @@ private func checkClaudeUsage(in directory: URL) async throws {
     let leanNames = ["Claude", "Grok", "DeepSeek", "OpenRouter"]
     func leanMerge(_ json: String) -> [UsageReading] {
         UsageClient.mergedReadings(localClaude: [], feed: UsageClient.feedReadings(from: accounts(json), names: leanNames),
-                                   feedURL: feedURL, feedAccountNames: leanNames, now: now)
+                                   feedURL: feedURL, feedAccountNames: leanNames, enabledSources: feedOnlyForListed(leanNames), now: now)
     }
     let leanProviders = leanMerge(sample).map(\.provider)
     assert(!leanProviders.contains(.grok) && !leanProviders.contains(.deepseek) && !leanProviders.contains(.openrouter),
@@ -310,13 +311,13 @@ private func checkClaudeUsage(in directory: URL) async throws {
     let otherNames = UsageClient.accountNames(from: "Work,Codex")
     let otherFeed = UsageClient.feedReadings(from: accounts(sample), names: otherNames)
     assert(UsageClient.mergedReadings(localClaude: olderLocal, feed: otherFeed, feedURL: feedURL,
-                                      feedAccountNames: otherNames, now: now) == olderLocal + remainder)
+                                      feedAccountNames: otherNames, enabledSources: feedOnlyForListed(otherNames), now: now) == olderLocal + remainder)
     let mixedCase = UsageClient.accountNames(from: " cLaUdE , Work, Codex ")
     let mixedFeed = UsageClient.feedReadings(from: accounts(sample), names: mixedCase)
     assert(UsageClient.mergedReadings(localClaude: newerLocal, feed: mixedFeed, feedURL: feedURL,
-                                      feedAccountNames: mixedCase, now: now) == merged)
+                                      feedAccountNames: mixedCase, enabledSources: feedOnlyForListed(mixedCase), now: now) == merged)
     let mixedMerged = UsageClient.mergedReadings(localClaude: olderLocal, feed: mixedFeed, feedURL: feedURL,
-                                                  feedAccountNames: mixedCase, now: now)
+                                                  feedAccountNames: mixedCase, enabledSources: feedOnlyForListed(mixedCase), now: now)
     assert(mixedMerged == merged, describe(mixedMerged))
     assert(UsageClient.feedReadings(from: accounts(hoverOnly), names: mixedCase).prefix(2).map(\.label)
         == ["Claude", "Claude Fable"])
@@ -324,21 +325,58 @@ private func checkClaudeUsage(in directory: URL) async throws {
     let workFirstFeed = UsageClient.feedReadings(from: accounts(sample), names: workFirst)
     for feed in [workFirstFeed, mixedFeed] {
         let workFirstMerged = UsageClient.mergedReadings(localClaude: olderLocal, feed: feed, feedURL: feedURL,
-                                                         feedAccountNames: workFirst, now: now)
+                                                         feedAccountNames: workFirst, enabledSources: feedOnlyForListed(workFirst), now: now)
         assert(describe(workFirstMerged) == "Work 5h=7 Work=3 Claude 5h=100 Claude=52 Codex=61", describe(workFirstMerged))
     }
     let workFirstLocal = UsageClient.mergedReadings(localClaude: newerLocal, feed: workFirstFeed, feedURL: feedURL,
-                                                     feedAccountNames: workFirst, now: now)
+                                                     feedAccountNames: workFirst, enabledSources: feedOnlyForListed(workFirst), now: now)
     assert(describe(workFirstLocal) == "Work 5h=7 Work=3 Claude 5h=100 Claude=52 Codex=61", describe(workFirstLocal))
     print("Claude merge -> a listed Claude shows the feed alone; local Claude fills only when the feed omits it")
     print("Claude merge -> Work,Claude,Codex keeps Claude in the middle; mixed-case settings use canonical Claude labels")
     await checkClaudePolling(in: directory, orgA: orgA, orgB: orgB)
 }
 
+/// The choice of a user who reads every listed account from the feed alone; unlisted accounts keep their local sources.
+private func feedOnlyForListed(_ names: [String]) -> (String) -> Set<UsageSource> {
+    let listed = Set(names.map(DocksideSettings.accountKey))
+    return { listed.contains($0) ? [.feed] : Set(DocksideSettings.candidateSources(for: $0)) }
+}
+
 private final class FixtureDefaults: UserDefaults {
     var values: [String: String] = [:]
+    var sources: [String: [String]] = [:]
+    /// With no saved choice, behaves like a user who reads each listed account from the feed alone and every other
+    /// account from its main local source (no T3 logs), the way the older pollers did.
+    var legacySources = true
+
+    var disabledAccounts: [String]?
 
     override func string(forKey defaultName: String) -> String? { values[defaultName] }
+    override func stringArray(forKey defaultName: String) -> [String]? {
+        defaultName == "DocksideDisabledAccounts" ? disabledAccounts : nil
+    }
+
+    override func dictionary(forKey defaultName: String) -> [String: Any]? {
+        guard defaultName == DocksideSettings.accountSourcesKey else { return nil }
+        if !sources.isEmpty { return sources }
+        guard legacySources else { return nil }
+        let listed = UsageClient.feedURL(in: self) == nil ? []
+            : Set(UsageClient.feedAccountNames(in: self).map(DocksideSettings.accountKey))
+        return ["claude": [listed.contains("claude") ? "feed" : "claudeDesktopCache"],
+                "codex": [listed.contains("codex") ? "feed" : "localCodexCLI"],
+                "gemini": [listed.contains("gemini") ? "feed" : "localAntigravityCLI"]]
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        values.removeValue(forKey: defaultName)
+        if defaultName == DocksideSettings.accountSourcesKey { sources = [:] }
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        if defaultName == DocksideSettings.accountSourcesKey { sources = value as? [String: [String]] ?? [:] }
+        else if let text = value as? String { values[defaultName] = text }
+        else { super.set(value, forKey: defaultName) }
+    }
 }
 
 @MainActor
@@ -1138,7 +1176,7 @@ private func checkCodexPolling(in directory: URL) async throws {
         let configurations: [(URL?, [String])] = [(nil, []), (feed.url, ["Work"])]
         for (url, names) in configurations {
             let merged = UsageClient.mergedReadings(localClaude: [], localCodex: group, feed: [], feedURL: url,
-                                                   feedAccountNames: names, now: atReset)
+                                                   feedAccountNames: names, enabledSources: feedOnlyForListed(names), now: atReset)
             assert(merged == expected && merged.allSatisfy { $0.isCurrent(at: atReset) && $0.percentageText(at: atReset) != "--" },
                    "Codex meters should drop a window at its reset without waiting for a poll")
         }
@@ -1231,6 +1269,776 @@ private func checkCodexPolling(in directory: URL) async throws {
     print("Codex polling -> configured order, canonical labels, retention until reset, expired fallback, and stop passed")
 }
 
+private extension UsagePoller {
+    var t3IsStopped: Bool { t3Task == nil && t3Timer == nil }
+    var t3IsScheduled: Bool { t3Timer?.isValid == true }
+    var nextT3Poll: TimeInterval? { t3Timer?.fireDate.timeIntervalSinceNow }
+    var nextClaudePoll: TimeInterval? { claudeTimer?.fireDate.timeIntervalSinceNow }
+    var nextCodexPoll: TimeInterval? { codexTimer?.fireDate.timeIntervalSinceNow }
+    var claudeIsStopped: Bool { claudeTask == nil && claudeTimer == nil }
+    func finishT3Check() async { await t3Task?.value }
+    func beginT3Check() -> Task<Void, Never> {
+        fetchT3()
+        return t3Task!
+    }
+    var claudeIsScheduled: Bool { claudeTimer?.isValid == true }
+    var claudeIsPolling: Bool { claudeTask != nil || claudeTimer != nil }
+    var t3IsPolling: Bool { t3Task != nil || t3Timer != nil }
+    var feedIsPolling: Bool { feedTask != nil }
+    var localPollersOnlyT3: Bool { codexTask == nil && codexTimer == nil && antigravityTask == nil && antigravityTimer == nil && t3IsScheduled }
+}
+
+private let farFuture = 4_070_908_800.0
+
+private func t3Line(session: String = "provider-session:provider-instance:claudeAgent:thread:fixture",
+                    at: String, five: Double? = nil, week: Double? = nil, fable: Double? = nil,
+                    prefix: Bool = true, type: String = "rate_limit_event") -> String {
+    var windows: [String] = []
+    if let five { windows.append("\"five_hour\":{\"utilization\":\(five),\"resetsAt\":\(farFuture - 3600)}") }
+    if let week { windows.append("\"seven_day\":{\"utilization\":\(week),\"resetsAt\":\(farFuture)}") }
+    if let fable { windows.append("\"seven_day_overage_included\":{\"utilization\":\(fable),\"resetsAt\":\(farFuture)}") }
+    let body = "{\"provider\":\"claudeAgent\",\"kind\":\"notification\",\"providerSessionId\":\"\(session)\","
+        + "\"event\":{\"payload\":{\"type\":\"\(type)\",\(prefix ? "\"written_at\":\"\(at)\"," : "")"
+        + "\"rate_limit_info\":{\"status\":\"allowed\",\"unifiedWindows\":{\(windows.joined(separator: ","))}}}}}"
+    return "[\(at)] NATIVE: \(body)\n"
+}
+
+@MainActor
+private func checkMultiSource(in directory: URL) async throws {
+    let files = FileManager.default
+
+    // Source preferences: every applicable source is on until the user chooses, and a choice is exact.
+    let defaults = FixtureDefaults()
+    defaults.legacySources = false
+    let settings = DocksideSettings(defaults: defaults)
+    assert(settings.pollingCadence == .fast && PollingCadence.allCases.map(\.rawValue) == ["fast", "balanced", "calm"])
+    assert(PollingCadence.allCases.map(\.localFeedInterval) == [15, 30, 60] && PollingCadence.allCases.map(\.cliInterval) == [60, 60, 180])
+    assert(PollingCadence.allCases.map(\.title) == ["Fast (15s / 60s)", "Balanced (30s / 60s)", "Calm (60s / 180s)"])
+    defaults.values[PollingCadence.preferenceKey] = "calm"
+    assert(settings.pollingCadence == .calm)
+    defaults.values[PollingCadence.preferenceKey] = "bogus"
+    assert(settings.pollingCadence == .fast, "An unknown cadence falls back to Fast")
+    assert(UsageSource.allCases.map(\.title) == ["Usage Feed", "Claude Desktop Cache", "Local T3 Logs", "Local Codex CLI", "Local agy CLI"])
+    assert(UsageSource.allCases.map(\.pillTitle) == ["Feed", "Cache", "T3 Logs", "Codex CLI", "agy CLI"])
+    let feedKeys: Set<String> = ["claude", "codex", "gemini", "bryten", "bryten admin"]
+    assert(settings.availableSources(for: "claude", feedConfigured: true, feedAccountKeys: feedKeys) == [.feed, .claudeDesktopCache, .localT3Logs])
+    assert(settings.availableSources(for: "claude", feedConfigured: false, feedAccountKeys: feedKeys) == [.claudeDesktopCache, .localT3Logs])
+    assert(settings.availableSources(for: "claude", feedConfigured: true, feedAccountKeys: ["codex"]) == [.claudeDesktopCache, .localT3Logs])
+    assert(settings.availableSources(for: "codex", feedConfigured: true, feedAccountKeys: feedKeys) == [.feed, .localCodexCLI])
+    assert(settings.availableSources(for: "codex", feedConfigured: false, feedAccountKeys: []) == [.localCodexCLI])
+    assert(settings.availableSources(for: "gemini", feedConfigured: true, feedAccountKeys: feedKeys) == [.feed, .localAntigravityCLI])
+    assert(settings.availableSources(for: "bryten", feedConfigured: true, feedAccountKeys: feedKeys) == [.feed])
+    assert(settings.availableSources(for: "bryten admin", feedConfigured: true, feedAccountKeys: feedKeys) == [.feed])
+    assert(settings.availableSources(for: "bryten", feedConfigured: false, feedAccountKeys: []).isEmpty)
+    assert(settings.enabledSources(for: "claude") == [.feed, .claudeDesktopCache, .localT3Logs])
+    assert(settings.enabledSources(for: "codex") == [.feed, .localCodexCLI] && settings.enabledSources(for: "bryten") == [.feed])
+    settings.setSource(.claudeDesktopCache, enabled: false, for: "claude")
+    assert(settings.enabledSources(for: "claude") == [.feed, .localT3Logs] && settings.enabledSources(for: "codex") == [.feed, .localCodexCLI])
+    settings.setSource(.feed, enabled: false, for: "claude")
+    settings.setSource(.localT3Logs, enabled: false, for: "claude")
+    assert(settings.enabledSources(for: "claude").isEmpty && settings.hasSourceOverride(for: "claude"),
+           "Unchecking every source saves the empty choice instead of resetting to the default")
+    settings.setSource(.localT3Logs, enabled: true, for: "claude")
+    assert(settings.enabledSources(for: "claude") == [.localT3Logs])
+    settings.setSource(.localCodexCLI, enabled: true, for: "claude")
+    assert(settings.enabledSources(for: "claude") == [.localT3Logs], "A source an account cannot use is never saved")
+    defaults.values["UsageFeedURL"] = "https://example.invalid/feed"
+    defaults.values["UsageFeedAccounts"] = "Claude,Bryten"
+    assert(settings.activeSources(for: "claude") == [.localT3Logs] && settings.activeSources(for: "bryten") == [.feed])
+    assert(settings.activeSources(for: "codex") == [.localCodexCLI], "A feed that does not list the account is not an active source")
+    settings.setFeedAccountNames([" Claude ", "claude", "Bryten Admin", "", "BRYTEN ADMIN", "Codex"])
+    assert(defaults.values["UsageFeedAccounts"] == "Claude,Bryten Admin,Codex", defaults.values["UsageFeedAccounts"] ?? "nil")
+    settings.setFeedAccountNames([" ", ""])
+    assert(defaults.values["UsageFeedAccounts"] == nil && UsageClient.feedAccountNames(in: defaults) == ["Codex"])
+    print("PASS Source preferences default to every applicable source, save exact choices (even none), and cadence falls back to Fast")
+
+    // Local T3 logs: personal Claude only, the freshest window of each kind, regular files, tail reads, cached parses.
+    let logs = directory.appendingPathComponent("t3-logs", isDirectory: true)
+    try files.createDirectory(at: logs, withIntermediateDirectories: true)
+    func write(_ name: String, _ text: String, at modified: Date) throws {
+        let url = logs.appendingPathComponent(name)
+        try Data(text.utf8).write(to: url)
+        try files.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+    }
+    let clock = Date()
+    let missing = T3ProviderLogReader(directory: directory.appendingPathComponent("no-such-logs", isDirectory: true))
+    assert(missing.read() == .unavailable, "A missing log directory is unavailable")
+    assert(T3ProviderLogReader(directory: logs).read() == .unavailable, "An empty log directory is unavailable")
+    let bryten = "provider-session:provider-instance:claudeAgent_claude_bryten:thread:x"
+    let brytenAdmin = "provider-session:provider-instance:claudeAgent_claude_bryten_admin:thread:y"
+    try write("events.old.log", "garbage line\n" + t3Line(at: "2026-12-21T10:00:00.000Z", five: 0.10, week: 0.20, fable: 0.30),
+              at: clock.addingTimeInterval(-300))
+    try write("events.new.log", t3Line(at: "2026-12-21T11:00:00.000Z", week: 0.55)
+              + t3Line(at: "2026-12-21T10:30:00.000Z", week: 0.40), at: clock.addingTimeInterval(-200))
+    try write("events.bryten.log", t3Line(session: bryten, at: "2026-12-21T12:00:00.000Z", week: 0.99)
+              + t3Line(session: brytenAdmin, at: "2026-12-21T12:00:00.000Z", five: 0.98), at: clock.addingTimeInterval(-100))
+    try write("events.other-type.log", t3Line(at: "2026-12-21T13:00:00.000Z", week: 0.88, type: "query.open"), at: clock.addingTimeInterval(-90))
+    try write("notes.txt", t3Line(at: "2026-12-21T13:00:00.000Z", week: 0.77), at: clock.addingTimeInterval(-80))
+    let outside = directory.appendingPathComponent("outside-events.log")
+    try Data(t3Line(at: "2026-12-21T14:00:00.000Z", week: 0.66).utf8).write(to: outside)
+    try files.createSymbolicLink(at: logs.appendingPathComponent("events.link.log"), withDestinationURL: outside)
+    try files.createDirectory(at: logs.appendingPathComponent("events.folder.log"), withIntermediateDirectories: true)
+    let reader = T3ProviderLogReader(directory: logs)
+    guard case .reading(let observation) = reader.read() else { fatalError("T3 logs produced no reading") }
+    assert(observation.fiveHour?.used == 10 && observation.sevenDay?.used == 55 && observation.fable?.used == 30,
+           "Each window keeps its freshest personal reading: \(observation)")
+    assert(observation.sevenDay?.observedAt == UsageDate.parse("2026-12-21T11:00:00.000Z")
+           && observation.sevenDay?.resetsAt == Date(timeIntervalSince1970: farFuture)
+           && observation.fiveHour?.resetsAt == Date(timeIntervalSince1970: farFuture - 3600))
+    assert(observation.observedAt == UsageDate.parse("2026-12-21T11:00:00.000Z"))
+    assert(reader.filesParsed == 4, "Only regular events files are parsed (old, new, bryten, other-type): \(reader.filesParsed)")
+    _ = reader.read()
+    assert(reader.filesParsed == 4, "Unchanged files are not parsed again")
+    let append = try FileHandle(forWritingTo: logs.appendingPathComponent("events.new.log"))
+    try append.seekToEnd()
+    try append.write(contentsOf: Data(t3Line(at: "2026-12-21T11:30:00.000Z", week: 0.60).utf8))
+    try append.close()
+    guard case .reading(let grown) = reader.read() else { fatalError("Grown log lost its reading") }
+    assert(reader.filesParsed == 5 && grown.sevenDay?.used == 60, "A grown file is parsed again: \(reader.filesParsed)")
+    let clamped = T3ProviderLogReader.parse(line: Data(t3Line(at: "2026-12-21T11:00:00.000Z", five: 1.4, week: -0.2).utf8))
+    assert(clamped?.fiveHour?.used == 100 && clamped?.sevenDay == nil, "Fractions clamp to 100 and negatives drop")
+    let prefixOnly = T3ProviderLogReader.parse(line: Data(t3Line(at: "2026-12-21T09:15:00.000Z", week: 0.5, prefix: false).utf8))
+    assert(prefixOnly?.sevenDay?.observedAt == UsageDate.parse("2026-12-21T09:15:00.000Z"), "The log prefix time stands in for written_at")
+    assert(T3ProviderLogReader.parse(line: Data("[2026-12-21T09:15:00Z] {\"providerSessionId\":\"provider-session:provider-instance:claudeAgent:\",\"event\":{}}".utf8)) == nil)
+    // Only the last 256 KB of a log is read, and a line cut by the tail is dropped.
+    let filler = String(repeating: "{\"note\":\"filler line that is not a rate limit\"}\n", count: 6000)
+    try write("events.big.log", t3Line(at: "2026-12-21T15:00:00.000Z", week: 0.91) + filler
+              + t3Line(at: "2026-12-21T09:00:00.000Z", week: 0.12), at: clock)
+    assert(filler.utf8.count > 256 * 1024)
+    guard case .reading(let tail) = reader.read() else { fatalError("Tail read lost its reading") }
+    assert(tail.sevenDay?.used == 60, "An event before the last 256 KB is not read, a later one is: \(tail)")
+    // A line starting exactly at the tail is read; one cut a byte later is dropped.
+    let edge = t3Line(at: "2026-12-21T17:00:00.000Z", week: 0.81)
+    for (shift, used) in [(0, 81.0), (1, 60.0)] {
+        let padding = String(repeating: " ", count: T3ProviderLogReader.tailBytes + shift - edge.utf8.count - 1) + "\n"
+        try write("events.edge.log", "{\"note\":1}\n" + edge + padding, at: clock.addingTimeInterval(1))
+        guard case .reading(let bounded) = T3ProviderLogReader(directory: logs).read() else { fatalError("Edge read lost") }
+        assert(bounded.sevenDay?.used == used, "Tail boundary shifted by \(shift): \(bounded)")
+    }
+    try files.removeItem(at: logs.appendingPathComponent("events.edge.log"))
+    for index in 0..<70 {
+        try write("events.bulk\(index).log", t3Line(at: "2026-12-21T16:\(String(format: "%02d", index % 60)):00.000Z", week: 0.05),
+                  at: clock.addingTimeInterval(-1000 - Double(index)))
+    }
+    let bulk = T3ProviderLogReader(directory: logs)
+    _ = bulk.read()
+    assert(bulk.filesParsed == T3ProviderLogReader.maxFiles, "Only the 60 newest logs are scanned: \(bulk.filesParsed)")
+    for index in 0..<70 { try files.removeItem(at: logs.appendingPathComponent("events.bulk\(index).log")) }
+    print("PASS T3 logs read personal Claude only, keep the freshest window of each kind, skip links and folders, tail-read big logs, and parse changed files once")
+
+    // Freshest wins across the enabled sources.
+    let now = UsageDate.parse("2026-12-04T17:00:00Z")!
+    let reset = Date(timeIntervalSince1970: farFuture)
+    func claudeRows(_ used: Double, at offset: TimeInterval, fable: Double? = nil, resets: Date? = nil) -> [UsageReading] {
+        let observed = now.addingTimeInterval(offset)
+        var rows = [UsageReading(label: "Claude", provider: .claude, duration: 7 * 86400, used: used, resetsAt: resets ?? reset,
+                                 observedAt: observed, stateIsOK: true, account: "claude", isWeekly: true)]
+        if let fable {
+            rows.append(UsageReading(label: "Claude Fable", provider: .claude, duration: 7 * 86400, used: fable, resetsAt: resets ?? reset,
+                                     observedAt: observed, stateIsOK: true, hoverOnly: true, account: "claude"))
+        }
+        return rows
+    }
+    func feedJSON(_ name: String, _ used: Int, at offset: TimeInterval, fable: Int? = nil) -> String {
+        let at = UsageDate.format(now.addingTimeInterval(offset))
+        let extra = fable.map { ",{\"label\":\"Fable\",\"used\":\($0),\"resetsAt\":\"2099-11-20T11:00:00Z\"}" } ?? ""
+        return "{\"accounts\":[{\"maker\":\"Anthropic\",\"name\":\"\(name)\",\"state\":\"ok\",\"at\":\"\(at)\",\"windows\":["
+            + "{\"label\":\"week\",\"used\":\(used),\"resetsAt\":\"2099-11-20T11:00:00Z\"}\(extra)]}]}"
+    }
+    let url = URL(string: "https://example.invalid/feed")
+    func merged(cache: [UsageReading] = [], t3: [UsageReading] = [], feedRows: [UsageReading] = [],
+                names: [String] = ["Claude"], enabled: @escaping (String) -> Set<UsageSource> = { Set(DocksideSettings.candidateSources(for: $0)) })
+        -> UsageClient.MergedUsage {
+        UsageClient.merge(localClaude: cache, localT3: t3, feed: feedRows, feedURL: url, feedAccountNames: names,
+                          enabledSources: enabled, now: now)
+    }
+    func feedClaude(_ used: Int, at offset: TimeInterval, fable: Int? = nil) -> [UsageReading] {
+        UsageClient.feedReadings(from: accounts(feedJSON("Claude", used, at: offset, fable: fable)), names: ["Claude"])
+    }
+    func claudeUsed(_ result: UsageClient.MergedUsage) -> Double? { result.readings.first { $0.account == "claude" }?.used }
+    let t3Wins = merged(cache: claudeRows(10, at: -300), t3: claudeRows(20, at: -10), feedRows: feedClaude(30, at: -120))
+    assert(claudeUsed(t3Wins) == 20 && t3Wins.statuses["claude"]?.activeSource == .localT3Logs, "Newer T3 logs beat an older cache and feed")
+    let cacheWins = merged(cache: claudeRows(10, at: -5), t3: claudeRows(20, at: -10), feedRows: feedClaude(30, at: -120))
+    assert(claudeUsed(cacheWins) == 10 && cacheWins.statuses["claude"]?.activeSource == .claudeDesktopCache, "A newer cache beats T3 logs and the feed")
+    let feedWins = merged(cache: claudeRows(10, at: -300), t3: claudeRows(20, at: -200), feedRows: feedClaude(30, at: -2))
+    assert(claudeUsed(feedWins) == 30 && feedWins.statuses["claude"]?.activeSource == .feed, "A newer feed beats the local sources")
+    let status = feedWins.statuses["claude"]!
+    assert(status.perSourceObservedAt[.feed] == now.addingTimeInterval(-2) && status.perSourceObservedAt[.localT3Logs] == now.addingTimeInterval(-200)
+           && status.perSourceObservedAt[.claudeDesktopCache] == now.addingTimeInterval(-300)
+           && status.activeObservedAt == now.addingTimeInterval(-2) && status.enabledSources == [.feed, .claudeDesktopCache, .localT3Logs])
+    let tie = merged(cache: claudeRows(10, at: -30), t3: claudeRows(20, at: -30), feedRows: feedClaude(30, at: -30))
+    assert(tie.statuses["claude"]?.activeSource == .feed, "Equally fresh sources resolve feed, cache, then T3 logs")
+    let expiredT3 = merged(cache: claudeRows(10, at: -300), t3: claudeRows(20, at: -10, resets: now.addingTimeInterval(-1)))
+    assert(claudeUsed(expiredT3) == 10 && expiredT3.statuses["claude"]?.activeSource == .claudeDesktopCache,
+           "A newer source with no current reading falls back to another enabled source")
+    let onlyCache = merged(cache: claudeRows(10, at: -300), t3: claudeRows(20, at: -10), feedRows: feedClaude(30, at: -2),
+                           enabled: { _ in [.claudeDesktopCache] })
+    assert(claudeUsed(onlyCache) == 10 && onlyCache.statuses["claude"]?.perSourceObservedAt.keys.contains(.localT3Logs) == false,
+           "Cache-only ignores the feed and T3 logs")
+    let onlyT3 = merged(cache: claudeRows(10, at: -5), t3: claudeRows(20, at: -300), feedRows: feedClaude(30, at: -2),
+                        enabled: { _ in [.localT3Logs] })
+    assert(claudeUsed(onlyT3) == 20 && onlyT3.statuses["claude"]?.activeSource == .localT3Logs)
+    let onlyFeed = merged(cache: claudeRows(10, at: -5), t3: claudeRows(20, at: -5), feedRows: feedClaude(30, at: -300),
+                          enabled: { _ in [.feed] })
+    assert(claudeUsed(onlyFeed) == 30 && onlyFeed.statuses["claude"]?.activeSource == .feed)
+    let none = merged(cache: claudeRows(10, at: -5), t3: claudeRows(20, at: -5), feedRows: feedClaude(30, at: -5), enabled: { _ in [] })
+    assert(none.readings.isEmpty && none.statuses["claude"]?.activeSource == nil && none.statuses["claude"]?.enabledSources.isEmpty == true,
+           "An account with every source unchecked shows no readings and no active source")
+    let waiting = merged(t3: UsageClient.emptyClaude, enabled: { _ in [.localT3Logs] })
+    assert(waiting.readings.count == 1 && waiting.readings[0].used == nil && waiting.statuses["claude"]?.activeSource == nil,
+           "An enabled source with no data yet keeps one empty Claude row")
+    let fableKept = merged(cache: claudeRows(10, at: -300, fable: 44), t3: claudeRows(20, at: -10))
+    assert(fableKept.readings.map(\.label) == ["Claude", "Claude Fable"] && fableKept.readings[1].used == 44
+           && fableKept.readings[1].hoverOnly && claudeUsed(fableKept) == 20,
+           "A winner without Fable keeps the Fable row another enabled source has")
+    let fableWinner = merged(cache: claudeRows(10, at: -300, fable: 44), t3: claudeRows(20, at: -10, fable: 55))
+    assert(fableWinner.readings.map(\.used) == [20, 55], "The winner's own Fable row is used")
+    // Codex and Gemini compare their feed and local readings the same way.
+    func codexRows(_ used: Double, at offset: TimeInterval) -> [UsageReading] {
+        [UsageReading(label: "Codex", provider: .codex, duration: 7 * 86400, used: used, resetsAt: reset,
+                      observedAt: now.addingTimeInterval(offset), stateIsOK: true, account: "codex", isWeekly: true)]
+    }
+    func geminiRows(_ used: Double, at offset: TimeInterval) -> [UsageReading] {
+        [UsageReading(label: "Gemini", provider: .gemini, duration: 7 * 86400, used: used, resetsAt: reset,
+                      observedAt: now.addingTimeInterval(offset), stateIsOK: true, account: "gemini", isWeekly: true)]
+    }
+    let codexFeed = UsageClient.feedReadings(from: accounts(feedJSON("Codex", 61, at: -90)), names: ["Codex"])
+    let geminiFeed = UsageClient.feedReadings(from: accounts(feedJSON("Gemini", 71, at: -2)), names: ["Gemini"])
+    let both = UsageClient.merge(localClaude: [], localCodex: codexRows(40, at: -5), localGemini: geminiRows(50, at: -60),
+                                 feed: codexFeed + geminiFeed, feedURL: url, feedAccountNames: ["Codex", "Gemini"], now: now)
+    assert(describe(both.readings) == "Codex=40 Gemini=71", describe(both.readings))
+    assert(both.statuses["codex"]?.activeSource == .localCodexCLI && both.statuses["gemini"]?.activeSource == .feed)
+    let olderCodex = UsageClient.merge(localClaude: [], localCodex: codexRows(40, at: -500), feed: codexFeed, feedURL: url,
+                                       feedAccountNames: ["Codex"], now: now)
+    assert(describe(olderCodex.readings) == "Codex=61" && olderCodex.statuses["codex"]?.activeSource == .feed)
+    let noFeedURL = UsageClient.merge(localClaude: claudeRows(10, at: -5), localCodex: codexRows(40, at: -5), localGemini: geminiRows(50, at: -5),
+                                      feed: [], feedURL: nil, feedAccountNames: ["Codex"], now: now)
+    assert(describe(noFeedURL.readings) == "Claude=10 Codex=40 Gemini=50" && noFeedURL.statuses["claude"]?.enabledSources == [.feed, .claudeDesktopCache, .localT3Logs],
+           "Without a feed URL the local sources run: \(describe(noFeedURL.readings))")
+    // Feed-only accounts and their order beside Claude.
+    let brytenJSON = "{\"accounts\":[{\"name\":\"Bryten\",\"state\":\"ok\",\"at\":\"\(UsageDate.format(now.addingTimeInterval(-20)))\",\"windows\":["
+        + "{\"label\":\"week\",\"used\":9,\"resetsAt\":\"2099-11-20T11:00:00Z\"}]}]}"
+    let brytenFeed = UsageClient.feedReadings(from: accounts(brytenJSON), names: ["Bryten"])
+    let brytenOnly = UsageClient.merge(localClaude: claudeRows(10, at: -5), localCodex: codexRows(40, at: -5), feed: brytenFeed, feedURL: url,
+                                       feedAccountNames: ["Bryten"], now: now)
+    assert(describe(brytenOnly.readings) == "Claude=10 Codex=40 Bryten=9" && brytenOnly.statuses["bryten"]?.activeSource == .feed,
+           describe(brytenOnly.readings))
+    print("PASS Freshest wins across feed, cache, T3 logs, Codex CLI and agy CLI; Fable survives; unchecked sources and no sources behave")
+
+    // The poller follows the chosen sources and cadence.
+    let pollDefaults = FixtureDefaults()
+    pollDefaults.legacySources = false
+    pollDefaults.sources = ["claude": ["localT3Logs"], "codex": [], "gemini": []]
+    var rows: [UsageReading] = []
+    var snapshots: [UsageSourceSnapshot] = []
+    let emptyCache = directory.appendingPathComponent("empty-claude-cache", isDirectory: true)
+    try files.createDirectory(at: emptyCache, withIntermediateDirectories: true)
+    let marker = directory.appendingPathComponent("never-run.marker")
+    let poller = UsagePoller(defaults: pollDefaults, claudeCacheDirectory: emptyCache, t3LogDirectory: logs,
+                             feedCacheURL: directory.appendingPathComponent("t3-poll-feed.json"),
+                             codexPath: marker.path, antigravityPath: marker.path,
+                             onSourceStatus: { snapshots.append($0) }) { rows = $0 }
+    poller.start()
+    defer { poller.stop() }
+    await poller.finishT3Check()
+    assert(describe(rows).hasPrefix("Claude 5h=") && rows.contains { $0.label == "Claude" && $0.used == 60 }
+           && rows.contains { $0.label == "Claude Fable" && $0.used == 30 && $0.hoverOnly }, describe(rows))
+    assert(poller.claudeIsStopped && poller.localPollersOnlyT3, "T3-only runs no cache, Codex or agy poller")
+    assert(snapshots.last?.accounts["claude"]?.activeSource == .localT3Logs && snapshots.last?.accounts["codex"]?.enabledSources.isEmpty == true
+           && snapshots.last?.feedConnected == false && snapshots.last?.feedAccountCount == 0)
+    assert((10...15.1).contains(poller.nextT3Poll!), "Fast polls T3 logs every 15 seconds")
+    pollDefaults.values[PollingCadence.preferenceKey] = "calm"
+    poller.reloadSettings()
+    assert((50...60.1).contains(poller.nextT3Poll!), "A cadence change reschedules the waiting timer: \(poller.nextT3Poll ?? -1)")
+    pollDefaults.values[PollingCadence.preferenceKey] = "balanced"
+    poller.reloadSettings()
+    assert((20...30.1).contains(poller.nextT3Poll!))
+    pollDefaults.sources["claude"] = ["claudeDesktopCache"]
+    poller.reloadSettings()
+    assert(poller.t3IsStopped, "Unchecking Local T3 Logs stops its poller")
+    await poller.finishLocalChecks()
+    assert(poller.claudeIsScheduled && (20...30.1).contains(poller.nextClaudePoll!), "Checking the cache starts its poller")
+    pollDefaults.sources["claude"] = []
+    poller.reloadSettings()
+    assert(poller.claudeIsStopped && poller.t3IsStopped && snapshots.last?.accounts["claude"]?.activeSource == nil
+           && snapshots.last?.accounts["claude"]?.enabledSources.isEmpty == true && rows.allSatisfy { $0.account != "claude" },
+           "No source stops every Claude poller and clears its rows")
+    pollDefaults.sources = [:]
+    pollDefaults.values["UsageFeedURL"] = "http://127.0.0.1:1/unreachable"
+    pollDefaults.values["UsageFeedAccounts"] = "Claude,Codex,Gemini"
+    pollDefaults.values["SparkStatusURL"] = "http://127.0.0.1:2/spark"
+    pollDefaults.values[PollingCadence.preferenceKey] = "fast"
+    pollDefaults.sources = ["claude": ["feed"], "codex": ["feed"], "gemini": ["feed"]]
+    poller.reloadSettings()
+    assert(poller.localPollersAreStopped && poller.t3IsStopped && poller.feedIsPolling, "Feed-only runs the feed and no local poller")
+    pollDefaults.sources = ["claude": ["claudeDesktopCache"], "codex": ["localCodexCLI"], "gemini": []]
+    poller.reloadSettings()
+    assert(poller.feedIsStopped, "With every account off the feed, a distinct Spark URL leaves the feed unpolled")
+    pollDefaults.sources = [:]
+    poller.reloadSettings()
+    assert(poller.feedIsPolling && poller.claudeIsPolling, "By default the feed and the local sources run together")
+    assert(poller.t3IsPolling)
+    print("PASS Poller polls only checked sources, stops unchecked ones, follows the cadence, and runs feed and local sources together by default")
+}
+
+/// Feed and local sources of one account, compared window by window.
+@MainActor
+private func checkWindowMerging() throws {
+    let now = Date()
+    let weekReset = now.addingTimeInterval(3 * 86400), fiveReset = now.addingTimeInterval(2 * 3600)
+    let url = URL(string: "https://example.invalid/feed")!
+    func window(_ label: String, _ used: Int, _ reset: Date, series: [(TimeInterval, Int)] = []) -> String {
+        let points = series.map { "[\(Int(now.timeIntervalSince1970 + $0.0)),\($0.1)]" }.joined(separator: ",")
+        return "{\"label\":\"\(label)\",\"used\":\(used),\"resetsAt\":\"\(UsageDate.format(reset))\""
+            + (series.isEmpty ? "" : ",\"series\":[\(points)]") + "}"
+    }
+    func feedRows(_ name: String, at offset: TimeInterval, _ windows: [String], extra: String = "",
+                  names: [String]? = nil) -> [UsageReading] {
+        let json = "{\"accounts\":[{\"maker\":\"Anthropic\",\"name\":\"\(name)\",\"state\":\"ok\","
+            + "\"at\":\"\(UsageDate.format(now.addingTimeInterval(offset)))\"\(extra),\"windows\":[\(windows.joined(separator: ","))]}]}"
+        return UsageClient.feedReadings(from: accounts(json), names: names ?? [name])
+    }
+    func row(_ label: String, _ used: Double, at offset: TimeInterval, reset: Date, duration: TimeInterval = 7 * 86400,
+             hover: Bool = false, account: String = "claude") -> UsageReading {
+        UsageReading(label: label, provider: .claude, duration: duration, used: used, resetsAt: reset,
+                     observedAt: now.addingTimeInterval(offset), stateIsOK: true, hoverOnly: hover, account: account,
+                     isWeekly: !hover && duration == 7 * 86400)
+    }
+    func five(_ used: Double, at offset: TimeInterval) -> UsageReading {
+        row("Claude 5h", used, at: offset, reset: fiveReset, duration: 5 * 3600)
+    }
+    func merged(t3: [UsageReading], feed: [UsageReading]) -> UsageClient.MergedUsage {
+        UsageClient.merge(localClaude: [], localT3: t3, feed: feed, feedURL: url, feedAccountNames: ["Claude"], now: now)
+    }
+
+    // a. A newer five-hour reading keeps the weekly reading another source has.
+    let weekly42 = feedRows("Claude", at: -60, [window("week", 42, weekReset)])
+    let a = merged(t3: [five(12, at: -5), .empty("Claude", provider: .claude, duration: 7 * 86400, account: "claude")],
+                   feed: weekly42)
+    assert(describe(a.readings) == "Claude 5h=12 Claude=42", describe(a.readings))
+    assert(a.statuses["claude"]?.activeSource == .feed, "The pill names the weekly window's source")
+    // b. An older weekly reading beside a newer five-hour one does not replace a fresher weekly.
+    let b = merged(t3: [five(12, at: -5), row("Claude", 9, at: -600, reset: weekReset)], feed: weekly42)
+    assert(describe(b.readings) == "Claude 5h=12 Claude=42", describe(b.readings))
+    // c. An expired Fable row never masks a current one.
+    let c = merged(t3: [row("Claude", 30, at: -5, reset: weekReset),
+                        row("Claude Fable", 77, at: -5, reset: now.addingTimeInterval(-1), hover: true)],
+                   feed: feedRows("Claude", at: -60, [window("week", 29, weekReset), window("Fable", 18, weekReset)]))
+    assert(describe(c.readings) == "Claude=30 Claude Fable=18", describe(c.readings))
+    assert(BubblePanel.groups(c.readings).first?.fable?.used == 18)
+    print("PASS Each window takes its own freshest current reading; an older or expired row never masks a current one")
+
+    // Gemini and Antigravity name one feed account in either order or alone.
+    for names in [["Antigravity", "Gemini"], ["Gemini", "Antigravity"], ["Antigravity"], ["Gemini"]] {
+        for sent in ["Gemini", "Antigravity"] {
+            let feed = feedRows(sent, at: -60, [window("week", 42, weekReset)], names: names)
+            let result = UsageClient.merge(localClaude: [], feed: feed, feedURL: url, feedAccountNames: names, now: now)
+            let gemini = result.readings.filter { DocksideSettings.accountKey($0.account ?? "") == "gemini" }
+            assert(gemini.count == 1 && gemini[0].used == 42, "\(names) reading \(sent): \(describe(result.readings))")
+        }
+    }
+    print("PASS Gemini and Antigravity feed aliases resolve to one 42% meter in either order")
+
+    // A local winner keeps the feed's series, banked resets and telemetry, and the saved trajectory.
+    // Ladder's machine split, re-encoded the way a cached legacy account carries telemetry.
+    let ladder = "{\"accounts\":[{\"family\":\"claude\",\"key\":\"main\",\"label\":\"Seat\",\"source\":\"fixture\","
+        + "\"seven_day\":{\"used\":40,\"resets_at\":\"\(UsageDate.format(weekReset))\"},"
+        + "\"machine_usage\":{\"seven_day\":{\"used\":40,\"tokens\":1000,\"machines\":{\"laptop\":{\"tokens\":500,\"share\":0.5}}}}}]}"
+    let telemetry = String(decoding: try JSONEncoder().encode(accounts(ladder)[0].telemetry!), as: UTF8.self)
+    let extra = ",\"resets\":[{\"kind\":\"full\",\"title\":\"Full reset\",\"expiresAt\":\"\(UsageDate.format(weekReset))\"}]"
+        + ",\"telemetry\":\(telemetry)"
+    let series: [(TimeInterval, Int)] = [(-3 * 86400, 10), (-2 * 86400, 20), (-86400, 30), (-3600, 40)]
+    for (name, account, local) in [("Claude", "claude", "claude"), ("Codex", "feed:Codex", "codex")] {
+        let fed = feedRows(name, at: -20, [window("week", 42, weekReset, series: series),
+                                           window("Fable", 18, weekReset, series: series)], extra: extra)
+        let newer = [row(name, 43, at: -10, reset: weekReset.addingTimeInterval(20), account: local),
+                     row("\(name) Fable", 19, at: -10, reset: weekReset, hover: true, account: local)]
+        let bare = feedRows(name, at: -1, [window("week", 44, weekReset), window("Fable", 20, weekReset)])
+        func shown(_ fed: [UsageReading], _ newer: [UsageReading]) -> [UsageReading] {
+            UsageClient.merge(localClaude: [], localT3: name == "Claude" ? newer : [],
+                              localCodex: name == "Codex" ? newer : [], feed: fed, feedURL: url,
+                              feedAccountNames: [name], now: now).readings.filter { $0.account == account }
+        }
+        let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+        defer { panel.stop() }
+        func saved(_ fable: Bool) -> Int {
+            panel.usageHistory.points(account: account, fable: fable, resetsAt: weekReset, duration: 7 * 86400,
+                                      source: UsageHistory.sourceID(url.absoluteString)).count
+        }
+        panel.update(shown(fed, []), feed: url.absoluteString)
+        assert(saved(false) >= 4 && saved(true) >= 4, "Feed series saved: \(saved(false)) \(saved(true))")
+        let localWins = shown(fed, newer)
+        // The Codex CLI reports no Fable window, so Codex keeps the feed's.
+        assert(describe(localWins) == "\(name)=43 \(name) Fable=\(name == "Claude" ? 19 : 18)", describe(localWins))
+        let group = BubblePanel.groups(localWins)
+        assert(group.count == 1 && group[0].weekly?.series?.count == 4 && group[0].fable?.series?.count == 4
+               && group[0].weekly?.availableResets(at: now).count == 1
+               && group[0].telemetry?.machineUsage?.sevenDay?.machines.first?.name == "laptop",
+               "A local winner keeps the feed's series, banked resets and machines: \(group)")
+        panel.update(localWins, feed: url.absoluteString)
+        assert(saved(false) >= 4 && saved(true) >= 4, "A local winner wiped the trajectory: \(saved(false)) \(saved(true))")
+        panel.update(shown(bare, []), feed: url.absoluteString)
+        assert(saved(false) >= 4 && saved(true) >= 4, "Returning to the feed lost the trajectory: \(saved(false)) \(saved(true))")
+        // An explicit local-only choice is a different history context.
+        let localOnly = UsageClient.merge(localClaude: [], localT3: name == "Claude" ? newer : [],
+                                          localCodex: name == "Codex" ? newer : [], feed: fed, feedURL: url,
+                                          feedAccountNames: [name],
+                                          enabledSources: { _ in [.localT3Logs, .localCodexCLI] }, now: now)
+        assert(localOnly.readings.allSatisfy { !$0.usesFeedHistory && $0.series == nil })
+    }
+    print("PASS An automatic winner change keeps the feed's trajectory, banked resets and machine telemetry")
+}
+
+/// A Gemini account the feed lists still runs agy when its local source is on.
+@MainActor
+private func checkFeedListedAntigravity(in directory: URL) async throws {
+    let marker = directory.appendingPathComponent("agy-feed-listed.ran")
+    let agy = directory.appendingPathComponent("agy-feed-listed")
+    let usage = antigravitySample.replacingOccurrences(of: "2026-12-", with: "2099-12-")
+    try "#!/bin/bash\ntouch '\(marker.path)'\ncat <<'JSON'\n\(usage)\nJSON\n".write(to: agy, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: agy.path)
+    for listed in ["Gemini", "Antigravity"] {
+        for (sources, disabled, runs) in [(["localAntigravityCLI"], false, true), (["feed", "localAntigravityCLI"], false, true),
+                                          (["feed"], false, false), (["feed", "localAntigravityCLI"], true, false)] {
+            try? FileManager.default.removeItem(at: marker)
+            let defaults = FixtureDefaults()
+            defaults.legacySources = false
+            defaults.values["UsageFeedURL"] = "http://127.0.0.1:1/unreachable"
+            defaults.values["UsageFeedAccounts"] = listed
+            defaults.sources = ["gemini": sources]
+            defaults.disabledAccounts = disabled ? ["gemini"] : nil
+            var rows: [UsageReading] = []
+            let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory,
+                                     feedCacheURL: directory.appendingPathComponent("agy-feed-listed.json")) { rows = $0 }
+            defer { poller.stop() }
+            await poller.checkAntigravity(at: agy.path)
+            assert(FileManager.default.fileExists(atPath: marker.path) == runs,
+                   "agy with \(listed) listed, sources \(sources), disabled \(disabled)")
+            let gemini = rows.filter { DocksideSettings.accountKey($0.account ?? "") == "gemini" }
+            assert(!runs || gemini.compactMap(\.used).map { Int($0.rounded()) } == [34, 71], describe(rows))
+        }
+    }
+    print("PASS A feed-listed Gemini or Antigravity account still reads agy when checked, and never when unchecked or disabled")
+}
+
+/// Each feed window keeps its own freshest reading while polling and after a cold start from `last-feed.json`.
+@MainActor
+private func checkFeedWindowFreshness(in directory: URL) async throws {
+    let feed = try await FeedFixture.start()
+    defer { feed.listener.cancel() }
+    let defaults = FixtureDefaults()
+    defaults.values["UsageFeedURL"] = feed.url.absoluteString
+    defaults.values["UsageFeedAccounts"] = "Claude"
+    let base = Date().addingTimeInterval(-1000)
+    let reset = UsageDate.format(Date().addingTimeInterval(3 * 3600))
+    func body(_ windows: [(label: String, used: Int, at: TimeInterval)]) -> String {
+        let rows = windows.map {
+            "{\"label\":\"\($0.label)\",\"used\":\($0.used),\"resetsAt\":\"\(reset)\","
+                + "\"measuredAt\":\"\(UsageDate.format(base.addingTimeInterval($0.at)))\"}"
+        }
+        return "{\"accounts\":[{\"maker\":\"Anthropic\",\"name\":\"Claude\",\"state\":\"ok\",\"at\":\"\(UsageDate.format(Date()))\","
+            + "\"windows\":[\(rows.joined(separator: ","))]}]}"
+    }
+    let newWeek = body([("5 hours", 5, 100), ("week", 42, 200), ("Fable", 18, 200)])
+    let newFive = body([("5 hours", 13, 300), ("week", 9, 150), ("Fable", 8, 150)])
+    let fiveOnly = body([("5 hours", 14, 400)])
+    for (index, (replies, five)) in [([newWeek, newFive], 13), ([newFive, newWeek], 13), ([newWeek, newFive, fiveOnly], 14)].enumerated() {
+        let cache = directory.appendingPathComponent("window-freshness-\(index)/last-feed.json")
+        let expected = "Claude 5h=\(five) Claude=42 Claude Fable=18"
+        // One poller for the whole sequence, then a cold start before every reply after the first.
+        for restarts in [false, true] {
+            try? FileManager.default.removeItem(at: cache)
+            var rows: [UsageReading] = []
+            func makePoller() -> UsagePoller {
+                UsagePoller(defaults: defaults, claudeCacheDirectory: directory, feedCacheURL: cache) { rows = $0 }
+            }
+            var poller = makePoller()
+            for reply in replies {
+                if restarts { poller.stop(); poller = makePoller() }
+                await feed.poll(poller, body: reply)
+            }
+            assert(describe(rows) == expected, "Sequence \(index), restarts \(restarts): \(describe(rows))")
+            assert(rows.map(\.observedAt) == [Double(five == 13 ? 300 : 400), 200, 200].map {
+                UsageDate.parse(UsageDate.format(base.addingTimeInterval($0)))
+            }, "Each window keeps its own measurement time")
+            poller.stop()
+            rows = []
+            let cold = makePoller()
+            defer { cold.stop() }
+            cold.publishFeedCheck()
+            assert(describe(rows) == expected, "Cold start of sequence \(index), restarts \(restarts): \(describe(rows))")
+        }
+    }
+    // A tie goes to the incoming reading, and the account's own date stands in when a cached window has none.
+    func account(_ used: Int, at offset: TimeInterval, dated: Bool) -> [FeedAccount] {
+        let at = UsageDate.format(base.addingTimeInterval(offset))
+        return accounts("{\"accounts\":[{\"name\":\"Claude\",\"state\":\"ok\",\"at\":\"\(at)\",\"windows\":["
+            + "{\"label\":\"week\",\"used\":\(used),\"resetsAt\":\"\(reset)\"\(dated ? ",\"measuredAt\":\"\(at)\"" : "")}]}]}")
+    }
+    let tied = UsageClient.lastGoodAccounts(after: account(50, at: 200, dated: true), previous: account(40, at: 200, dated: true))
+    assert(tied[0].windows?.map(\.used) == [50])
+    let undated = UsageClient.lastGoodAccounts(after: accounts(newFive), previous: account(42, at: 200, dated: false))
+    assert(describe(UsageClient.feedReadings(from: undated, names: ["Claude"])) == "Claude 5h=13 Claude=42 Claude Fable=8")
+    print("PASS Feed windows keep their own freshest reading in both orders, live, across restarts and from the saved snapshot")
+
+    // Whole-account replies: live rows, the saved snapshot and a cold start agree on what a reply removes or replaces.
+    func reply(_ name: String, at offset: TimeInterval, _ windows: [(label: String, used: Int, at: TimeInterval?)]) -> String {
+        let rows = windows.map { window in
+            "{\"label\":\"\(window.label)\",\"used\":\(window.used),\"resetsAt\":\"\(reset)\""
+                + (window.at.map { ",\"measuredAt\":\"\(UsageDate.format(base.addingTimeInterval($0)))\"" } ?? "") + "}"
+        }
+        return "{\"accounts\":[{\"name\":\"\(name)\",\"state\":\"ok\",\"at\":\"\(UsageDate.format(base.addingTimeInterval(offset)))\","
+            + "\"windows\":[\(rows.joined(separator: ","))]}]}"
+    }
+    func check(_ title: String, listed: String, _ replies: [String], _ expected: String) async {
+        let cache = directory.appendingPathComponent("reply-order-\(UUID().uuidString)/last-feed.json")
+        defaults.values["UsageFeedAccounts"] = listed
+        var rows: [UsageReading] = []
+        func shown() -> String { describe(rows.filter { $0.isFromFeed && $0.isCurrent() }) }
+        let live = UsagePoller(defaults: defaults, claudeCacheDirectory: directory, feedCacheURL: cache) { rows = $0 }
+        for body in replies { await feed.poll(live, body: body) }
+        live.stop()
+        assert(shown() == expected, "\(title), live: \(shown())")
+        let saved = FeedCache(file: cache).load(for: feed.url)?.accounts ?? []
+        assert(saved.count == 1, "\(title), saved accounts: \(saved.map(\.name))")
+        let names = UsageClient.accountNames(from: listed)
+        assert(describe(UsageClient.feedReadings(from: saved, names: names)) == expected, "\(title), saved snapshot")
+        rows = []
+        let cold = UsagePoller(defaults: defaults, claudeCacheDirectory: directory, feedCacheURL: cache) { rows = $0 }
+        cold.publishFeedCheck()
+        cold.stop()
+        assert(shown() == expected, "\(title), cold start: \(shown())")
+    }
+    let kept = "Claude 5h=13 Claude=42 Claude Fable=18"
+    await check("An older partial reply", listed: "Claude",
+                [reply("Claude", at: 200, [("week", 42, nil), ("Fable", 18, nil)]), reply("Claude", at: 150, [("5 hours", 13, nil)])], kept)
+    // The account was last read at 200, so the older reply cannot remove windows measured before it either.
+    let mixedDates = reply("Claude", at: 200, [("5 hours", 13, 200), ("week", 42, 100), ("Fable", 18, 100)])
+    await check("An older partial reply beside earlier measurements", listed: "Claude",
+                [mixedDates, reply("Claude", at: 150, [("5 hours", 9, nil)])], kept)
+    for offset in [200.0, 250] {
+        await check("A reply at \(offset) that omits windows", listed: "Claude",
+                    [mixedDates, reply("Claude", at: offset, [("5 hours", 14, nil)])], "Claude 5h=14")
+    }
+    print("PASS An older partial reply keeps weekly 42% and Fable 18% live and on disk; one at least as fresh still removes them")
+
+    for (listed, label) in [("Gemini", "Gemini"), ("Antigravity", "Antigravity"), ("Gemini,Antigravity", "Gemini"),
+                            ("Antigravity,Gemini", "Antigravity")] {
+        for (first, second) in [("Gemini", "Antigravity"), ("Antigravity", "Gemini")] {
+            let older = reply(first, at: 100, [("week", 42, nil)]), newer = reply(second, at: 200, [("week", 65, nil)])
+            await check("\(first) renamed \(second), listing \(listed)", listed: listed, [older, newer], "\(label)=65")
+            await check("\(second) then an older \(first), listing \(listed)", listed: listed, [newer, older], "\(label)=65")
+        }
+    }
+    print("PASS Gemini and Antigravity share one saved account, so the newer 65% survives a restart in either order")
+
+    // One reply can carry both names; live rows, the saved snapshot and a cold start all merge them per window.
+    func together(_ replies: String...) -> String {
+        let entries = replies.map { String($0.dropFirst("{\"accounts\":[".count).dropLast("]}".count)) }
+        return "{\"accounts\":[\(entries.joined(separator: ","))]}"
+    }
+    for (listed, label) in [("Gemini", "Gemini"), ("Antigravity", "Antigravity"), ("Gemini,Antigravity", "Gemini"),
+                            ("Antigravity,Gemini", "Antigravity")] {
+        for (first, second) in [("Gemini", "Antigravity"), ("Antigravity", "Gemini")] {
+            let older = reply(first, at: 100, [("week", 42, nil)]), newer = reply(second, at: 200, [("week", 65, nil)])
+            for (order, both) in [("older first", together(older, newer)), ("newer first", together(newer, older))] {
+                let title = "\(first) 42% with a newer \(second) 65%, \(order), listing \(listed)"
+                await check(title, listed: listed, [both], "\(label)=65")
+                await check("\(title), then \(first) alone", listed: listed, [both, older], "\(label)=65")
+                await check("\(first) alone, then \(title)", listed: listed, [older, both], "\(label)=65")
+            }
+            let split = together(reply(first, at: 200, [("5 hours", 13, nil), ("week", 42, nil)]),
+                                 reply(second, at: 250, [("week", 65, nil)]))
+            await check("\(first) five-hour beside a newer \(second) week, listing \(listed)", listed: listed,
+                        [split, older], "\(label) 5h=13 \(label)=65")
+            await check("Both names omitting Fable, listing \(listed)", listed: listed,
+                        [reply(first, at: 150, [("week", 40, nil), ("Fable", 18, nil)]), split], "\(label) 5h=13 \(label)=65")
+            let tie = together(reply(first, at: 200, [("week", 42, nil)]), newer)
+            await check("\(first) and \(second) at one time, listing \(listed)", listed: listed, [tie, older], "\(label)=42")
+        }
+    }
+    print("PASS A reply with both Gemini 42% and a newer Antigravity 65% reads 65% live, on disk and after a restart, in either order")
+}
+
+/// A Fable-only rate limit event updates Fable and leaves the other windows alone.
+@MainActor
+private func checkFableOnlyT3Events(in directory: URL) async throws {
+    let logs = directory.appendingPathComponent("t3-fable-logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+    let log = logs.appendingPathComponent("events.one.log")
+    func append(_ text: String) throws {
+        let handle = try FileHandle(forWritingTo: log)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(text.utf8))
+    }
+    try Data(t3Line(at: "2026-12-21T10:00:00.000Z", five: 0.12, week: 0.42, fable: 0.19).utf8).write(to: log)
+    let defaults = FixtureDefaults()
+    defaults.legacySources = false
+    defaults.sources = ["claude": ["localT3Logs"], "codex": [], "gemini": []]
+    var rows: [UsageReading] = []
+    let poller = UsagePoller(defaults: defaults, claudeCacheDirectory: directory, t3LogDirectory: logs,
+                             feedCacheURL: directory.appendingPathComponent("t3-fable-feed.json")) { rows = $0 }
+    defer { poller.stop() }
+    let reader = T3ProviderLogReader(directory: logs)
+    guard case .reading(let first) = reader.read() else { fatalError("The first event produced no reading") }
+    assert(first.fable?.used == 19)
+    await poller.beginT3Check().value
+    assert(describe(rows) == "Claude 5h=12 Claude=42 Claude Fable=19", describe(rows))
+
+    try append(t3Line(at: "2026-12-21T10:05:00.000Z", fable: 0.31))
+    for _ in 0..<2 {
+        guard case .reading(let next) = reader.read() else { fatalError("The Fable-only event lost the reading") }
+        assert(next.fiveHour == first.fiveHour && next.sevenDay == first.sevenDay && next.fable?.used == 31
+               && next.fable?.observedAt == UsageDate.parse("2026-12-21T10:05:00.000Z"), "\(next)")
+    }
+    assert(reader.filesParsed == 2, "The cached windows of an unchanged file are reused: \(reader.filesParsed)")
+    await poller.beginT3Check().value
+    assert(describe(rows) == "Claude 5h=12 Claude=42 Claude Fable=31", describe(rows))
+
+    // Once the full event leaves the 256 KB tail, the poller still holds its current windows.
+    try append(String(repeating: "{\"note\":\"filler line that is not a rate limit\"}\n", count: 6000)
+               + t3Line(at: "2026-12-21T10:10:00.000Z", fable: 0.33))
+    guard case .reading(let tail) = reader.read() else { fatalError("The tail lost the Fable-only event") }
+    assert(tail.fiveHour == nil && tail.sevenDay == nil && tail.fable?.used == 33)
+    await poller.beginT3Check().value
+    assert(describe(rows) == "Claude 5h=12 Claude=42 Claude Fable=33", describe(rows))
+    assert(T3ProviderLogReader.parse(line: Data(t3Line(at: "2026-12-21T10:00:00.000Z").utf8)) == nil,
+           "An event with no valid window is still rejected")
+    print("PASS A Fable-only T3 event moves Fable from 19% to 31% and keeps the current five-hour and weekly readings")
+}
+
+/// Switching the feed URL or the Claude organization starts separate charts, even when the shown readings are equal.
+@MainActor
+private func checkHistoryIsolation(in directory: URL) async throws {
+    let week: TimeInterval = 7 * 86400
+    let reset = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 3 * 86400).rounded())
+    let resetText = UsageDate.format(reset)
+    let logs = directory.appendingPathComponent("t3-history-logs", isDirectory: true)
+    try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+    try Data(t3Line(at: UsageDate.format(Date().addingTimeInterval(-5)), week: 0.53, fable: 0.19)
+        .replacingOccurrences(of: "\(farFuture)", with: "\(Int(reset.timeIntervalSince1970))").utf8)
+        .write(to: logs.appendingPathComponent("events.history.log"))
+    let feedA = try await FeedFixture.start(), feedB = try await FeedFixture.start()
+    defer { feedA.listener.cancel(); feedB.listener.cancel() }
+    let body = "{\"accounts\":[{\"maker\":\"Anthropic\",\"name\":\"Claude\",\"state\":\"ok\","
+        + "\"at\":\"\(UsageDate.format(Date().addingTimeInterval(-600)))\",\"windows\":["
+        + "{\"label\":\"week\",\"used\":50,\"resetsAt\":\"\(resetText)\"},"
+        + "{\"label\":\"Fable\",\"used\":18,\"resetsAt\":\"\(resetText)\"}]}]}"
+
+    let defaults = FixtureDefaults()
+    defaults.legacySources = false
+    defaults.sources = ["claude": ["feed", "localT3Logs"], "codex": [], "gemini": []]
+    defaults.values["UsageFeedURL"] = feedA.url.absoluteString
+    defaults.values["UsageFeedAccounts"] = "Claude"
+    let file = directory.appendingPathComponent("isolation-history.json")
+    let panel = BubblePanel(usageHistory: UsageHistory(file: file))
+    defer { panel.stop() }
+    func chart(_ fable: Bool, feed: String?, organization: String? = nil) -> [Double] {
+        panel.usageHistory.points(account: "claude", fable: fable, resetsAt: reset, duration: week,
+                                  source: UsageHistory.sourceID(feed, fromFeed: feed != nil, account: "claude",
+                                                                claudeOrganizationID: organization))
+            .map { ($0.y * 100).rounded() }
+    }
+    for (index, used) in [10.0, 20, 30, 40, 50].enumerated() {
+        for (fable, value) in [(false, used), (true, used / 5)] {
+            panel.usageHistory.record(account: "claude", fable: fable, used: value, resetsAt: reset, duration: week,
+                                      source: UsageHistory.sourceID(feedA.url.absoluteString),
+                                      at: Date().addingTimeInterval(Double(index - 5) * 3600))
+        }
+    }
+    var updates: [(feed: String?, organization: String?, rows: [UsageReading])] = []
+    func makePoller(_ defaults: FixtureDefaults, cache: URL) -> UsagePoller {
+        UsagePoller(defaults: defaults, claudeCacheDirectory: cache, t3LogDirectory: logs,
+                    feedCacheURL: directory.appendingPathComponent("isolation-feed.json")) { rows in
+            let feed = UsageClient.feedURL(in: defaults)?.absoluteString
+            let organization = UsageClient.claudeOrganizationID(in: defaults)
+            updates.append((feed, organization, rows))
+            panel.update(rows, feed: feed, claudeOrganizationID: organization)
+        }
+    }
+    let poller = makePoller(defaults, cache: directory)
+    defer { poller.stop() }
+    poller.start()
+    await poller.finishT3Check()
+    feedA.reply(to: await feedA.nextRequest(), body: body)
+    await poller.finishFeedCheck()
+    let before = updates.last!
+    assert(describe(before.rows) == "Claude=53 Claude Fable=19" && before.feed == feedA.url.absoluteString, describe(before.rows))
+    assert(chart(false, feed: before.feed) == [10, 20, 30, 40, 50, 53] && chart(true, feed: before.feed).count == 6,
+           "Feed A starts with its own five points: \(chart(false, feed: before.feed)) \(chart(true, feed: before.feed))")
+
+    defaults.values["UsageFeedURL"] = feedB.url.absoluteString
+    let seen = updates.count
+    poller.reloadSettings()
+    feedB.reply(to: await feedB.nextRequest(), body: body)
+    await poller.finishFeedCheck()
+    let after = updates.last!
+    assert(after.rows == before.rows, "The local T3 readings must win unchanged for this check")
+    assert(updates.count > seen && after.feed == feedB.url.absoluteString, "Switching the feed did not republish")
+    assert(chart(false, feed: after.feed) == [53] && chart(true, feed: after.feed) == [19],
+           "Feed B kept Feed A's points: \(chart(false, feed: after.feed)) \(chart(true, feed: after.feed))")
+    assert(chart(false, feed: before.feed).isEmpty && chart(true, feed: before.feed).isEmpty)
+    let settled = updates.count
+    poller.reloadSettings()
+    assert(updates.count == settled, "Unchanged readings, feed and organization must not republish")
+    defaults.values["ClaudeOrganizationID"] = "Fixture-Org-One"
+    poller.reloadSettings()
+    assert(updates.count == settled + 1 && updates.last!.rows == after.rows && updates.last!.organization == "fixture-org-one"
+           && chart(false, feed: after.feed).isEmpty && chart(false, feed: after.feed, organization: "fixture-org-one") == [53],
+           "Switching the organization with equal readings must republish into a new chart")
+    poller.stop()
+    print("PASS Switching from Feed A to Feed B under equal local T3 readings republishes and drops Feed A's weekly and Fable points")
+
+    let cache = directory.appendingPathComponent("isolation-claude-cache", isDirectory: true)
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    for (org, used) in [("fixture-org-a", 53), ("fixture-org-b", 62)] {
+        try usageCacheEntry(key: "1/0/https://claude.ai/api/organizations/\(org)/usage", used: used, directory: directory,
+                            reset: resetText).write(to: cache.appendingPathComponent(org + "_0"))
+    }
+    for listed in [false, true] {
+        let orgDefaults = FixtureDefaults()
+        orgDefaults.legacySources = false
+        orgDefaults.sources = ["claude": listed ? ["feed", "claudeDesktopCache"] : ["claudeDesktopCache"], "codex": [], "gemini": []]
+        if listed {
+            orgDefaults.values["UsageFeedURL"] = "http://127.0.0.1:1/unreachable"
+            orgDefaults.values["UsageFeedAccounts"] = "Claude"
+        }
+        let feed = orgDefaults.values["UsageFeedURL"]
+        orgDefaults.values["ClaudeOrganizationID"] = "Fixture-Org-A"
+        updates = []
+        let orgPoller = makePoller(orgDefaults, cache: cache)
+        defer { orgPoller.stop() }
+        orgPoller.start()
+        await orgPoller.finishClaudeCheck()
+        assert(chart(false, feed: feed, organization: "fixture-org-a") == [53], "\(updates.map { describe($0.rows) })")
+        orgDefaults.values["ClaudeOrganizationID"] = "fixture-org-b"
+        orgPoller.reloadSettings()
+        await orgPoller.finishClaudeCheck()
+        assert(chart(false, feed: feed, organization: "fixture-org-b") == [62],
+               "Org B's chart holds Org A's points: \(chart(false, feed: feed, organization: "fixture-org-b"))")
+        assert(chart(false, feed: feed, organization: "fixture-org-a").isEmpty)
+        // A change made outside Settings is picked up by the timer and must not carry readings across either.
+        orgDefaults.values["ClaudeOrganizationID"] = "fixture-org-a"
+        orgPoller.fireSettingsTimer()
+        await orgPoller.finishClaudeCheck()
+        assert(chart(false, feed: feed, organization: "fixture-org-a") == [53])
+        let owners = ["fixture-org-a": 53.0, "fixture-org-b": 62.0]
+        assert(updates.allSatisfy { update in
+            update.rows.compactMap(\.used).allSatisfy { $0 == owners[update.organization ?? ""] }
+        }, "A reading was published under the other organization")
+        orgPoller.stop()
+    }
+    let saved = try String(contentsOf: file, encoding: .utf8).lowercased()
+    assert(!saved.contains("fixture-org") && !saved.contains("127.0.0.1"), "The history file names an organization or a feed")
+    let url = feedA.url.absoluteString
+    assert(UsageHistory.sourceID(url, account: "claude") == UsageHistory.sourceID(url)
+           && UsageHistory.sourceID(url, account: "feed:Codex", claudeOrganizationID: "x") == UsageHistory.sourceID(url)
+           && UsageHistory.sourceID(url, account: "claude", claudeOrganizationID: "x") != UsageHistory.sourceID(url),
+           "Only a chosen organization changes the source, and only for Claude")
+    print("PASS Switching Claude organizations with one reset time keeps 53% and 62% in separate charts, live and by timer, and saves no organization ID")
+}
+
 @main
 struct FeedAccountsCheck {
     @MainActor
@@ -1245,6 +2053,13 @@ struct FeedAccountsCheck {
         try! await checkFeedPolling(in: directory)
         try! await checkLadderPolling(in: directory)
         try! await checkCodexPolling(in: directory)
+        try! await checkMultiSource(in: directory)
+        _ = NSApplication.shared
+        try! checkWindowMerging()
+        try! await checkFeedListedAntigravity(in: directory)
+        try! await checkFeedWindowFreshness(in: directory)
+        try! await checkFableOnlyT3Events(in: directory)
+        try! await checkHistoryIsolation(in: directory)
         let all = accounts(sample)
         let unique = UsageClient.accountNames(from: " Work, codex, WORK, CoDeX, work ")
         assert(unique == ["Work", "codex"], "Expected one configured account per case-insensitive name")
@@ -1339,8 +2154,7 @@ struct FeedAccountsCheck {
           "windows":[{"label":"week","used":1e300,"resetsAt":"2099-11-20T20:00:00Z"}]}]}
         """)
         let neon = UsageClient.feedReadings(from: malformed, names: ["Gemini", "Antigravity"])
-        assert(neon.count == 2 && neon[0].used == 84.5 && neon[1].used == nil)
-        assert(neon[0].verdictLine() != nil && neon[1].verdictLine() == nil)
+        assert(neon.count == 1 && neon[0].used == 84.5 && neon[0].verdictLine() != nil)
         assert(neon.allSatisfy { hex($0) == "#CF52FF" && hex($0, dark: false) == "#AA1FE0" })
         assert(hex(two[2], dark: false) == "#0E766E")
         assert(UsageClient.validatedFeedURL("https://example.invalid/feed") != nil)
@@ -1631,15 +2445,6 @@ struct FeedAccountsCheck {
         }
         assert(seconds(burst) < 20, "burst took \(burst)")
         print("agy child -> 40 rapid instant/failing/self-killed/output runs reaped and finished in \(String(format: "%.1f", seconds(burst)))s")
-
-        let feedURL = UsageClient.validatedFeedURL("https://example.invalid/feed")!
-        for setting in ["Codex, Gemini", " aNtIgRaViTy "] {
-            let names = UsageClient.accountNames(from: setting)
-            assert(UsageClient.feedCoversAntigravity(url: feedURL, names: names))
-            assert(!UsageClient.feedCoversAntigravity(url: nil, names: names))
-        }
-        assert(!UsageClient.feedCoversAntigravity(url: feedURL, names: ["Codex", "Gemini Work"]))
-        print("agy usage -> skipped when the configured feed covers Gemini or Antigravity")
 
         let codexWindows = """
         {"name":"Codex","state":"ok","at":"2026-12-04T16:00:00Z","windows":[

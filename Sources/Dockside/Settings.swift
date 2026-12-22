@@ -6,6 +6,62 @@ enum DockAlignment: String, CaseIterable {
     var title: String { self == .beside ? "Beside Dock" : "Centered" }
 }
 
+/// A place Dockside can read one account's usage from. Every source is local to this Mac or the configured feed.
+enum UsageSource: String, CaseIterable, Hashable {
+    case feed
+    case claudeDesktopCache
+    case localT3Logs
+    case localCodexCLI
+    case localAntigravityCLI
+
+    var title: String {
+        switch self {
+        case .feed: "Usage Feed"
+        case .claudeDesktopCache: "Claude Desktop Cache"
+        case .localT3Logs: "Local T3 Logs"
+        case .localCodexCLI: "Local Codex CLI"
+        case .localAntigravityCLI: "Local agy CLI"
+        }
+    }
+
+    /// The short name shown on an account row's active-source pill.
+    var pillTitle: String {
+        switch self {
+        case .feed: "Feed"
+        case .claudeDesktopCache: "Cache"
+        case .localT3Logs: "T3 Logs"
+        case .localCodexCLI: "Codex CLI"
+        case .localAntigravityCLI: "agy CLI"
+        }
+    }
+}
+
+/// How often the local sources are read. The first interval serves the feed, the Claude cache and T3 logs;
+/// the second serves the Codex and agy command-line tools.
+enum PollingCadence: String, CaseIterable {
+    case fast, balanced, calm
+
+    static let preferenceKey = "DocksidePollingCadence"
+
+    var title: String {
+        switch self {
+        case .fast: "Fast (15s / 60s)"
+        case .balanced: "Balanced (30s / 60s)"
+        case .calm: "Calm (60s / 180s)"
+        }
+    }
+
+    var localFeedInterval: TimeInterval {
+        switch self {
+        case .fast: 15
+        case .balanced: 30
+        case .calm: 60
+        }
+    }
+
+    var cliInterval: TimeInterval { self == .calm ? 180 : 60 }
+}
+
 struct DocksideSettings {
     enum Toggle: String, CaseIterable {
         case aiUsage = "DocksideShowAIUsage"
@@ -49,6 +105,8 @@ struct DocksideSettings {
     static let sparkHistoryDefault = 30
     private static let orderKey = "DocksideAccountOrder"
     private static let disabledKey = "DocksideDisabledAccounts"
+    static let accountSourcesKey = "DocksideAccountSources"
+    static let feedAccountsKey = "UsageFeedAccounts"
     let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -120,6 +178,78 @@ struct DocksideSettings {
     }
 
     func accountEnabled(_ key: String) -> Bool { !disabled.contains(key) }
+
+    var pollingCadence: PollingCadence {
+        PollingCadence(rawValue: defaults.string(forKey: PollingCadence.preferenceKey) ?? "") ?? .fast
+    }
+
+    func setPollingCadence(_ cadence: PollingCadence) {
+        defaults.set(cadence.rawValue, forKey: PollingCadence.preferenceKey)
+    }
+
+    /// Every source an account can ever use, whether or not the feed is configured.
+    static func candidateSources(for accountKey: String) -> [UsageSource] {
+        switch accountKey {
+        case "claude": [.feed, .claudeDesktopCache, .localT3Logs]
+        case "codex": [.feed, .localCodexCLI]
+        case "gemini": [.feed, .localAntigravityCLI]
+        default: [.feed]
+        }
+    }
+
+    /// The sources that exist right now: the feed counts only when it is configured and lists the account.
+    func availableSources(for accountKey: String, feedConfigured: Bool, feedAccountKeys: Set<String>) -> [UsageSource] {
+        let feedAvailable = feedConfigured && feedAccountKeys.contains(accountKey)
+        return Self.candidateSources(for: accountKey).filter { $0 != .feed || feedAvailable }
+    }
+
+    /// Available sources for this account under the saved feed settings.
+    func availableSources(for accountKey: String) -> [UsageSource] {
+        availableSources(for: accountKey, feedConfigured: UsageClient.feedURL(in: defaults) != nil,
+                         feedAccountKeys: Set(UsageClient.feedAccountNames(in: defaults).map(Self.accountKey)))
+    }
+
+    private var savedSources: [String: [String]] {
+        defaults.dictionary(forKey: Self.accountSourcesKey) as? [String: [String]] ?? [:]
+    }
+
+    /// True once the user has checked or unchecked a source for this account.
+    func hasSourceOverride(for accountKey: String) -> Bool { savedSources[accountKey] != nil }
+
+    /// The user's chosen sources, which may be empty. With no saved choice every source the account can use is on,
+    /// so a feed and the local sources run together and the freshest reading wins.
+    func enabledSources(for accountKey: String) -> Set<UsageSource> {
+        guard let saved = savedSources[accountKey] else { return Set(Self.candidateSources(for: accountKey)) }
+        return Set(saved.compactMap(UsageSource.init(rawValue:)))
+            .intersection(Self.candidateSources(for: accountKey))
+    }
+
+    /// The sources that can run now: chosen and available.
+    func activeSources(for accountKey: String) -> Set<UsageSource> {
+        enabledSources(for: accountKey).intersection(availableSources(for: accountKey))
+    }
+
+    func setSource(_ source: UsageSource, enabled: Bool, for accountKey: String) {
+        guard Self.candidateSources(for: accountKey).contains(source) else { return }
+        var chosen = enabledSources(for: accountKey)
+        if enabled { chosen.insert(source) } else { chosen.remove(source) }
+        var saved = savedSources
+        saved[accountKey] = UsageSource.allCases.filter(chosen.contains).map(\.rawValue)
+        defaults.set(saved, forKey: Self.accountSourcesKey)
+    }
+
+    /// Saves the feed account list: trimmed, de-duplicated without regard to case, and cleared when empty.
+    func setFeedAccountNames(_ names: [String]) {
+        var cleaned: [String] = []
+        for name in names {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !cleaned.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                cleaned.append(trimmed)
+            }
+        }
+        if cleaned.isEmpty { defaults.removeObject(forKey: Self.feedAccountsKey) }
+        else { defaults.set(cleaned.joined(separator: ","), forKey: Self.feedAccountsKey) }
+    }
 
     func setAccount(_ key: String, enabled: Bool) {
         var keys = disabled
@@ -216,6 +346,15 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     private var organizationField: NSTextField?
     private var sidebarButtons: [NSButton] = []
     private var accountRows: NSStackView?
+    private var feedAccountsField: NSTextField?
+    private var cadencePicker: NSPopUpButton?
+    private var expandedAccounts: Set<String> = []
+    private var liveViews: [String: AccountLiveViews] = [:]
+    private nonisolated(unsafe) var liveTimer: Timer?
+    private var feedValidationError: String?
+    /// The window's occlusion state; replaced in checks that cannot cover or uncover a real window.
+    var occlusionState: (NSWindow) -> NSWindow.OcclusionState = { $0.occlusionState }
+    private let sourceStatus: () -> UsageSourceSnapshot?
     private var themePicker: NSPopUpButton?
     private var unitPicker: NSPopUpButton?
     private var loginSwitch: NSSwitch?
@@ -229,12 +368,14 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
 
     init(settings: DocksideSettings, onChange: @escaping () -> Void,
          loginEnabled: @escaping () -> Bool, onLogin: @escaping (Bool) -> Bool,
-         reportedLanes: @escaping () -> Int? = { nil }) {
+         reportedLanes: @escaping () -> Int? = { nil },
+         sourceStatus: @escaping () -> UsageSourceSnapshot? = { nil }) {
         self.settings = settings
         self.onChange = onChange
         self.loginEnabled = loginEnabled
         self.onLogin = onLogin
         self.reportedLanes = reportedLanes
+        self.sourceStatus = sourceStatus
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 665, height: 460),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.title = "Dockside Settings"
@@ -249,18 +390,22 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
 
     required init?(coder: NSCoder) { nil }
 
+    deinit { liveTimer?.invalidate() }
+
     func open(section: Section? = nil) {
         if let section { showSection(section) }
         else if window?.isVisible == false { showSection(currentSection) }
         else { syncMenuSelections() }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        updateLiveTimer()
     }
 
     func syncMenuSelections() {
         themePicker?.selectItem(at: DocksideTheme.allCases.firstIndex(of: settings.theme) ?? 0)
         unitPicker?.selectItem(at: TemperatureUnit.allCases.firstIndex(of: settings.unit) ?? 0)
         loginSwitch?.state = loginEnabled() ? .on : .off
+        cadencePicker?.selectItem(at: PollingCadence.allCases.firstIndex(of: settings.pollingCadence) ?? 0)
         syncSparkRows()
     }
 
@@ -382,9 +527,14 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         for button in sidebarButtons { button.state = button.tag == section.rawValue ? .on : .off }
         for child in page.arrangedSubviews { child.removeFromSuperview() }
         feedField = nil
+        // The field is refilled with the saved URL, so an error about unsaved text no longer applies.
+        feedValidationError = nil
         feedStatus = nil
+        feedAccountsField = nil
+        cadencePicker = nil
         organizationField = nil
         accountRows = nil
+        liveViews = [:]
         themePicker = nil
         unitPicker = nil
         loginSwitch = nil
@@ -414,6 +564,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         }
         syncMenuSelections()
         scroll.contentView.scroll(to: .zero)
+        updateLiveTimer()
     }
 
     private func buildGeneral() {
@@ -518,6 +669,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         url.setAccessibilityLabel("Usage Feed URL")
         url.target = self
         url.action = #selector(applyFeed)
+        url.delegate = self
         url.cell?.sendsActionOnEndEditing = false
         feedField = url
         let apply = NSButton(title: "Apply", target: self, action: #selector(applyFeed))
@@ -529,42 +681,257 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         feedEditor.spacing = 8
         let status = caption("")
         feedStatus = status
-        updateFeedStatus()
-        let org = NSTextField(string: settings.defaults.string(forKey: "ClaudeOrganizationID") ?? "")
-        org.placeholderString = "Optional"
-        org.setAccessibilityLabel("Claude Organization ID")
-        org.delegate = self
-        org.target = self
-        org.action = #selector(commitOrganization)
-        organizationField = org
-        addFullWidth(box("Usage Feed URL", rows: [feedEditor, status]), to: page)
-        addFullWidth(box("Claude Organization ID", rows: [org]), to: page)
+
+        let names = NSTextField(string: UsageClient.feedAccountNames(in: settings.defaults).joined(separator: ", "))
+        names.placeholderString = "Claude, Codex, Gemini"
+        names.setAccessibilityLabel("Feed Accounts")
+        names.target = self
+        names.action = #selector(applyFeedAccounts)
+        names.cell?.sendsActionOnEndEditing = false
+        feedAccountsField = names
+        let applyNames = NSButton(title: "Apply", target: self, action: #selector(applyFeedAccounts))
+        applyNames.setAccessibilityLabel("Apply Feed Accounts")
+        applyNames.setContentHuggingPriority(.required, for: .horizontal)
+        let namesEditor = NSStackView(views: [names, applyNames])
+        namesEditor.orientation = .horizontal
+        namesEditor.spacing = 8
+        let namesTitle = NSTextField(labelWithString: "Feed Accounts")
+        let namesNote = caption("Comma-separated names the feed supplies, such as Claude, Bryten, Codex, Gemini.")
+        let namesGroup = NSStackView(views: [namesTitle, namesEditor, namesNote])
+        namesGroup.orientation = .vertical
+        namesGroup.alignment = .leading
+        namesGroup.spacing = 4
+        namesGroup.arrangedSubviews.forEach { $0.translatesAutoresizingMaskIntoConstraints = false }
+        namesGroup.arrangedSubviews.forEach { $0.widthAnchor.constraint(equalTo: namesGroup.widthAnchor).isActive = true }
+        addFullWidth(box("Usage Feed", rows: [feedEditor, status, namesGroup]), to: page)
 
         let accounts = NSStackView()
         accounts.orientation = .vertical
         accounts.alignment = .leading
-        accounts.spacing = 6
+        accounts.spacing = 8
         accountRows = accounts
         addFullWidth(box("Accounts", rows: [accounts]), to: page)
+
+        let cadence = popup(PollingCadence.allCases.map(\.title), action: #selector(changeCadence(_:)))
+        cadence.setAccessibilityLabel("Polling Cadence")
+        cadencePicker = cadence
+        let cadenceNote = caption("The first number is how often the feed, Claude cache and T3 logs refresh. "
+                                  + "The second is how often the Codex and agy command-line tools run.")
+        addFullWidth(box("Refresh Interval", rows: [row("Polling Cadence", cadence), cadenceNote]), to: page)
         refreshAccounts()
     }
 
+    /// Rebuilds the account rows and any open drawers. Live ages and pills update in place without a rebuild.
     private func refreshAccounts() {
         guard let accountRows else { return }
         for child in accountRows.arrangedSubviews { child.removeFromSuperview() }
+        organizationField = nil
+        liveViews = [:]
         let accounts = settings.accounts()
         for (index, account) in accounts.enumerated() {
-            let check = NSButton(checkboxWithTitle: account.name, target: self, action: #selector(changeAccount(_:)))
-            check.identifier = NSUserInterfaceItemIdentifier(account.key)
-            check.state = settings.accountEnabled(account.key) ? .on : .off
-            let up = moveButton(account, direction: -1, enabled: index > 0)
-            let down = moveButton(account, direction: 1, enabled: index + 1 < accounts.count)
-            let spacer = NSView()
-            let line = NSStackView(views: [check, spacer, up, down])
-            line.spacing = 4
-            addFullWidth(line, to: accountRows)
+            addFullWidth(accountBlock(account, index: index, count: accounts.count), to: accountRows)
+        }
+        refreshLive()
+    }
+
+    private func accountBlock(_ account: DocksideSettings.Account, index: Int, count: Int) -> NSStackView {
+        let expanded = expandedAccounts.contains(account.key)
+        let disclosure = NSButton(title: expanded ? "▾" : "▸", target: self, action: #selector(toggleDrawer(_:)))
+        disclosure.isBordered = false
+        disclosure.font = .systemFont(ofSize: 13)
+        disclosure.identifier = NSUserInterfaceItemIdentifier(account.key)
+        disclosure.setAccessibilityLabel("\(expanded ? "Collapse" : "Expand") \(account.name)")
+        disclosure.setContentHuggingPriority(.required, for: .horizontal)
+        disclosure.translatesAutoresizingMaskIntoConstraints = false
+        disclosure.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let check = NSButton(checkboxWithTitle: account.name, target: self, action: #selector(changeAccount(_:)))
+        check.identifier = NSUserInterfaceItemIdentifier(account.key)
+        check.state = settings.accountEnabled(account.key) ? .on : .off
+        check.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        check.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        let (pillBox, pillLabel) = makePill()
+        let age = NSTextField(labelWithString: "—")
+        age.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        age.textColor = .secondaryLabelColor
+        age.alignment = .right
+        age.translatesAutoresizingMaskIntoConstraints = false
+        age.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        let up = moveButton(account, direction: -1, enabled: index > 0)
+        let down = moveButton(account, direction: 1, enabled: index + 1 < count)
+        let header = NSStackView(views: [disclosure, check, pillBox, age, up, down])
+        header.alignment = .centerY
+        header.spacing = 6
+        let views = AccountLiveViews(pillBox: pillBox, pill: pillLabel, age: age)
+        liveViews[account.key] = views
+        let block = NSStackView(views: [header])
+        block.orientation = .vertical
+        block.alignment = .leading
+        block.spacing = 6
+        header.translatesAutoresizingMaskIntoConstraints = false
+        header.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+        if expanded {
+            let drawer = accountDrawer(account, views: views)
+            block.addArrangedSubview(drawer)
+            drawer.translatesAutoresizingMaskIntoConstraints = false
+            drawer.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+        }
+        return block
+    }
+
+    private func makePill() -> (NSBox, NSTextField) {
+        let pill = NSBox()
+        pill.boxType = .custom
+        pill.borderWidth = 0
+        pill.cornerRadius = 8
+        pill.contentViewMargins = .zero
+        pill.titlePosition = .noTitle
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        if let content = pill.contentView {
+            content.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
+                label.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
+                label.topAnchor.constraint(equalTo: content.topAnchor, constant: 2),
+                label.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -2)
+            ])
+        }
+        pill.widthAnchor.constraint(greaterThanOrEqualToConstant: 76).isActive = true
+        pill.setContentHuggingPriority(.required, for: .horizontal)
+        pill.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return (pill, label)
+    }
+
+    private func accountDrawer(_ account: DocksideSettings.Account, views: AccountLiveViews) -> NSStackView {
+        let drawer = NSStackView()
+        drawer.orientation = .vertical
+        drawer.alignment = .leading
+        drawer.spacing = 6
+        drawer.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 2, right: 0)
+        let feedUsable = settings.availableSources(for: account.key).contains(.feed)
+        let enabled = settings.enabledSources(for: account.key)
+        for source in DocksideSettings.candidateSources(for: account.key) {
+            let check = NSButton(checkboxWithTitle: source.title, target: self, action: #selector(changeSource(_:)))
+            check.identifier = NSUserInterfaceItemIdentifier("\(account.key)|\(source.rawValue)")
+            check.setAccessibilityLabel("\(account.name) \(source.title)")
+            let usable = source != .feed || feedUsable
+            check.isEnabled = usable
+            check.state = usable && enabled.contains(source) ? .on : .off
+            let age = NSTextField(labelWithString: "—")
+            age.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            age.textColor = .secondaryLabelColor
+            age.alignment = .right
+            views.sourceAges[source] = age
+            views.unavailable[source] = usable ? nil : "Not set up"
+            let line = NSStackView(views: [check, NSView(), age])
+            line.alignment = .centerY
+            line.spacing = 8
+            drawer.addArrangedSubview(line)
+            line.translatesAutoresizingMaskIntoConstraints = false
+            line.widthAnchor.constraint(equalTo: drawer.widthAnchor, constant: -26).isActive = true
+        }
+        if account.key == "claude" {
+            let org = NSTextField(string: settings.defaults.string(forKey: "ClaudeOrganizationID") ?? "")
+            org.placeholderString = "Optional"
+            org.setAccessibilityLabel("Claude Organization ID")
+            org.delegate = self
+            org.target = self
+            org.action = #selector(commitOrganization)
+            organizationField = org
+            let label = NSTextField(labelWithString: "Claude Organization ID")
+            let line = NSStackView(views: [label, org])
+            line.alignment = .centerY
+            line.spacing = 8
+            org.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            drawer.addArrangedSubview(line)
+            line.translatesAutoresizingMaskIntoConstraints = false
+            line.widthAnchor.constraint(equalTo: drawer.widthAnchor, constant: -26).isActive = true
+        }
+        let note: String
+        switch account.key {
+        case "claude": note = "Merge rule: Freshest wins. Dockside reads no credentials."
+        case "codex", "gemini": note = "Merge rule: Freshest wins."
+        default: note = "Supplied by the configured Usage Feed."
+        }
+        let noteLabel = caption(note)
+        drawer.addArrangedSubview(noteLabel)
+        noteLabel.translatesAutoresizingMaskIntoConstraints = false
+        noteLabel.widthAnchor.constraint(equalTo: drawer.widthAnchor, constant: -26).isActive = true
+        return drawer
+    }
+
+    /// "12s", "4m", "3h", "2d"; a dash when there is no reading.
+    static func ageText(_ date: Date?, now: Date = Date()) -> String {
+        guard let date else { return "—" }
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3600 { return "\(seconds / 60)m" }
+        if seconds < 86400 { return "\(seconds / 3600)h" }
+        return "\(seconds / 86400)d"
+    }
+
+    /// The pill text for an account: its active source, "No source" when none is on, "No data" while waiting.
+    func pillText(for key: String) -> String {
+        if settings.activeSources(for: key).isEmpty { return "No source" }
+        if let status = sourceStatus()?.accounts[key], let active = status.activeSource,
+           settings.activeSources(for: key).contains(active) { return active.pillTitle }
+        return "No data"
+    }
+
+    /// Updates pills, ages and the feed line in place, so typing in a drawer is never interrupted.
+    func refreshLive() {
+        updateFeedStatus()
+        let snapshot = sourceStatus()
+        let now = Date()
+        for (key, views) in liveViews {
+            let text = pillText(for: key)
+            views.pill.stringValue = text
+            let live = text != "No source" && text != "No data"
+            views.pillBox.fillColor = live ? NSColor.controlAccentColor.withAlphaComponent(0.2)
+                : NSColor.tertiaryLabelColor.withAlphaComponent(0.16)
+            views.pill.textColor = live ? .labelColor : .secondaryLabelColor
+            let status = snapshot?.accounts[key]
+            views.age.stringValue = live ? Self.ageText(status?.activeObservedAt, now: now) : "—"
+            for (source, label) in views.sourceAges {
+                label.stringValue = views.unavailable[source]
+                    ?? Self.ageText(status?.perSourceObservedAt[source], now: now)
+            }
         }
     }
+
+    func sourceStatusChanged() { refreshLive() }
+
+    private var accountsOnScreen: Bool {
+        guard let window, window.isVisible, occlusionState(window).contains(.visible) else { return false }
+        return currentSection == .accounts
+    }
+
+    private func updateLiveTimer() {
+        if accountsOnScreen {
+            guard liveTimer == nil else { return }
+            refreshLive()
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    // Ordering a window out posts no immediate notification, so each tick checks too.
+                    if self.accountsOnScreen { self.refreshLive() } else { self.stopLiveTimer() }
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            liveTimer = timer
+        } else {
+            stopLiveTimer()
+        }
+    }
+
+    private func stopLiveTimer() {
+        liveTimer?.invalidate()
+        liveTimer = nil
+    }
+
+    var isLiveTimerRunning: Bool { liveTimer?.isValid == true }
 
     private func moveButton(_ account: DocksideSettings.Account, direction: Int, enabled: Bool) -> NSButton {
         let title = direction < 0 ? "Up" : "Down"
@@ -680,9 +1047,11 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         let input = feedField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if input.isEmpty { clearFeed(); return }
         guard let url = UsageClient.validatedFeedURL(input) else {
-            feedStatus?.stringValue = "Enter a valid HTTP or HTTPS URL."
+            feedValidationError = "Enter a valid HTTP or HTTPS URL."
+            updateFeedStatus()
             return
         }
+        feedValidationError = nil
         settings.defaults.set(url.absoluteString, forKey: "UsageFeedURL")
         onChange()
         refreshAccounts()
@@ -692,6 +1061,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     @objc private func clearFeed() {
         window?.makeFirstResponder(nil)
         settings.defaults.removeObject(forKey: "UsageFeedURL")
+        feedValidationError = nil
         feedField?.stringValue = ""
         onChange()
         refreshAccounts()
@@ -699,20 +1069,47 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     }
 
     private func updateFeedStatus() {
-        feedStatus?.stringValue = UsageClient.feedURL(in: settings.defaults) == nil
-            ? "Local only. Uses supported apps on this Mac."
-            : "Uses the feed for accounts listed in UsageFeedAccounts."
+        if let feedValidationError {
+            feedStatus?.stringValue = feedValidationError
+            return
+        }
+        guard UsageClient.feedURL(in: settings.defaults) != nil else {
+            feedStatus?.stringValue = "Local only. Uses supported apps on this Mac."
+            return
+        }
+        let snapshot = sourceStatus()
+        let count = snapshot?.feedAccountCount ?? UsageClient.feedAccountNames(in: settings.defaults).count
+        let accounts = count == 1 ? "1 feed account" : "\(count) feed accounts"
+        guard let updated = snapshot?.feedLastUpdatedAt else {
+            feedStatus?.stringValue = "Connecting · \(accounts)"
+            return
+        }
+        let age = Self.ageText(updated)
+        feedStatus?.stringValue = snapshot?.feedConnected == true
+            ? "Connected · \(accounts) · updated \(age) ago"
+            : "Offline · \(accounts) · last updated \(age) ago"
     }
 
     func controlTextDidChange(_ notification: Notification) {
         if notification.object as? NSTextField === organizationField { commitOrganization() }
+        if notification.object as? NSTextField === feedField, feedValidationError != nil {
+            feedValidationError = nil
+            updateFeedStatus()
+        }
     }
 
     func controlTextDidEndEditing(_ notification: Notification) {
         if notification.object as? NSTextField === organizationField { commitOrganization() }
     }
 
-    func windowWillClose(_ notification: Notification) { window?.makeFirstResponder(nil) }
+    func windowDidChangeOcclusionState(_ notification: Notification) { updateLiveTimer() }
+    func windowDidMiniaturize(_ notification: Notification) { updateLiveTimer() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateLiveTimer() }
+
+    func windowWillClose(_ notification: Notification) {
+        window?.makeFirstResponder(nil)
+        stopLiveTimer()
+    }
 
     @objc private func commitOrganization() {
         guard let field = organizationField else { return }
@@ -729,11 +1126,58 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         onChange()
     }
 
+    @objc private func toggleDrawer(_ sender: NSButton) {
+        guard let key = sender.identifier?.rawValue else { return }
+        window?.makeFirstResponder(nil)
+        if !expandedAccounts.insert(key).inserted { expandedAccounts.remove(key) }
+        refreshAccounts()
+    }
+
+    @objc private func changeSource(_ sender: NSButton) {
+        let parts = (sender.identifier?.rawValue ?? "").split(separator: "|").map(String.init)
+        guard parts.count == 2, let source = UsageSource(rawValue: parts[1]) else { return }
+        settings.setSource(source, enabled: sender.state == .on, for: parts[0])
+        refreshLive()
+        onChange()
+    }
+
+    @objc private func changeCadence(_ sender: NSPopUpButton) {
+        let options = PollingCadence.allCases
+        guard options.indices.contains(sender.indexOfSelectedItem) else { return }
+        settings.setPollingCadence(options[sender.indexOfSelectedItem])
+        onChange()
+    }
+
+    @objc private func applyFeedAccounts() {
+        window?.makeFirstResponder(nil)
+        let names = (feedAccountsField?.stringValue ?? "").split(separator: ",").map(String.init)
+        settings.setFeedAccountNames(names)
+        feedAccountsField?.stringValue = UsageClient.feedAccountNames(in: settings.defaults).joined(separator: ", ")
+        refreshAccounts()
+        onChange()
+    }
+
     @objc private func moveAccount(_ sender: NSButton) {
         guard let key = sender.identifier?.rawValue else { return }
         settings.moveAccount(key, by: sender.tag)
         refreshAccounts()
         onChange()
+    }
+}
+
+/// The labels of one account row that change as readings arrive.
+@MainActor
+private final class AccountLiveViews {
+    let pillBox: NSBox
+    let pill: NSTextField
+    let age: NSTextField
+    var sourceAges: [UsageSource: NSTextField] = [:]
+    var unavailable: [UsageSource: String] = [:]
+
+    init(pillBox: NSBox, pill: NSTextField, age: NSTextField) {
+        self.pillBox = pillBox
+        self.pill = pill
+        self.age = age
     }
 }
 

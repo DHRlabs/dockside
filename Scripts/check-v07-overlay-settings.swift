@@ -2416,6 +2416,27 @@ private enum OverlaySettingsCheck {
         precondition(feedPanel.usageHistory.series[UsageHistory.key("Sample", fable: false)]?.points.map(\.used) == [29],
                      "The bubble must keep a feed reading apart from the local reading of the same account")
 
+        // Two Claude organizations with one reset time draw separate curves.
+        let claudeReset = now + 84 * 3600
+        func claude(_ used: Double) -> UsageReading {
+            UsageReading(label: "Claude", provider: .claude, duration: 7 * 86400, used: used, resetsAt: claudeReset,
+                         observedAt: now, stateIsOK: true, account: UsageClient.claudeAccount, isWeekly: true)
+        }
+        for feed in [nil, url] {
+            let orgPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+            defer { orgPanel.stop() }
+            func curve(_ row: UsageReading) -> [Double] {
+                orgPanel.usageOverlay.card.trajectoryCurve(BubblePanel.groups([row])[0], fable: false, reading: row, elapsed: 0.75,
+                                                           endShare: row.used! / 100, weekDuration: 7 * 86400)
+                    .measured.map { ($0.1 * 100).rounded() }
+            }
+            orgPanel.update([claude(53)], feed: feed, claudeOrganizationID: "org-a")
+            precondition(curve(claude(54)) == [53, 54], "Org A draws its saved point: \(curve(claude(54)))")
+            orgPanel.update([claude(62)], feed: feed, claudeOrganizationID: "org-b")
+            precondition(orgPanel.usageHistory.series[UsageHistory.key("claude", fable: false)]?.points.map(\.used) == [62]
+                         && curve(claude(63)) == [62, 63], "Org B's chart must not hold Org A's 53%: \(curve(claude(63)))")
+        }
+
         // 5. Eleven reset badges at 330 points all draw, in tiers, clear of the caption.
         let colors: [String] = (0..<11).map { index in
             let color = NSColor(hue: 0.10 + CGFloat(index) * 0.075, saturation: 0.7, brightness: 0.9, alpha: 1)
@@ -2641,6 +2662,7 @@ private enum OverlaySettingsCheck {
             stats.setTheme(settings.theme)
             strip.setSettings(settings)
         }, loginEnabled: { simulatedLogin }, onLogin: { simulatedLogin = $0; return true })
+        controller.occlusionState = { _ in .visible }
         controller.open()
         let window = controller.window!
         defer { window.close() }
@@ -2774,6 +2796,7 @@ private enum OverlaySettingsCheck {
         change(.spark, to: false)
         let reportedController = SettingsWindowController(settings: settings, onChange: {}, loginEnabled: { false },
                                                           onLogin: { _ in true }, reportedLanes: { 6 })
+        reportedController.occlusionState = { _ in .visible }
         reportedController.open()
         let reportedPicker = descendants(reportedController.window!.contentView!).compactMap { $0 as? NSPopUpButton }
             .first { $0.accessibilityLabel() == "Spark Lanes" }!
@@ -2786,10 +2809,34 @@ private enum OverlaySettingsCheck {
             descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityLabel() == label }!
         }
         await pump(until: { NSApp.keyWindow === window })
+        precondition(controller.isLiveTimerRunning, "The live refresh runs while Accounts & Feed is on screen")
         verifySettingsShortcuts(window, field: field("Usage Feed URL"))
-        precondition(!window.isVisible)
+        precondition(!window.isVisible && !controller.isLiveTimerRunning, "Closing Settings stops the live refresh")
         controller.open()
-        let url = field("Usage Feed URL")
+        precondition(controller.isLiveTimerRunning, "Reopening Accounts & Feed restarts the live refresh")
+        var url = field("Usage Feed URL")
+        func showsURLError() -> Bool {
+            descendants(content).compactMap { $0 as? NSTextField }.contains { $0.stringValue == "Enter a valid HTTP or HTTPS URL." }
+        }
+        type("ftp://nope", into: url, in: window)
+        buttonNamed("Apply").performClick(nil)
+        precondition(showsURLError())
+        controller.refreshLive()
+        precondition(showsURLError(), "The live refresh must not overwrite the URL error")
+        type("http://localhost:1/edit", into: url, in: window)
+        precondition(!showsURLError(), "Editing the URL clears its error")
+        type("ftp://nope", into: url, in: window)
+        buttonNamed("Apply").performClick(nil)
+        precondition(showsURLError())
+        buttonNamed("General").performClick(nil)
+        buttonNamed("Accounts & Feed").performClick(nil)
+        url = field("Usage Feed URL")
+        precondition(url.stringValue == "http://localhost:1/example" && !showsURLError(),
+                     "Returning to Accounts & Feed shows the saved URL without the old error")
+        type("ftp://nope", into: url, in: window)
+        buttonNamed("Apply").performClick(nil)
+        buttonNamed("Clear").performClick(nil)
+        precondition(!showsURLError(), "Clear removes the URL error")
         type("http://localhost:1/updated", into: url, in: window)
         buttonNamed("Apply").performClick(nil)
         precondition(UsageClient.feedURL(in: defaults)?.path == "/updated")
@@ -2805,6 +2852,9 @@ private enum OverlaySettingsCheck {
         buttonNamed("Studio").performClick(nil)
         precondition(!settings.accountEnabled("studio"))
         precondition(!settings.displayedReadings(usage(at: Date())).contains { $0.account == "Studio" })
+        precondition(!descendants(content).compactMap { $0 as? NSTextField }
+            .contains { $0.accessibilityLabel() == "Claude Organization ID" }, "Account rows start collapsed")
+        descendants(content).compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Expand Claude" }!.performClick(nil)
         let organization = field("Claude Organization ID")
         type("  example-organization  ", into: organization, in: window)
         precondition(defaults.string(forKey: "ClaudeOrganizationID") == "example-organization",
@@ -2829,6 +2879,155 @@ private enum OverlaySettingsCheck {
         buttonNamed("Clear").performClick(nil)
         precondition(UsageClient.feedURL(in: defaults) == nil)
         precondition(defaults.string(forKey: "UsageFeedAccounts") == "Sample,Codex")
+
+        // Option C: provider rows start collapsed; each drawer holds that account's sources.
+        func controls<Control: NSView>(_ root: NSView, _ type: Control.Type = Control.self) -> [Control] {
+            descendants(root).compactMap { $0 as? Control }
+        }
+        defaults.set("http://localhost:1/option-c", forKey: "UsageFeedURL")
+        defaults.set("Claude,Bryten,Codex,Gemini", forKey: "UsageFeedAccounts")
+        defaults.removeObject(forKey: DocksideSettings.accountSourcesKey)
+        for key in ["claude", "bryten", "codex", "gemini", "studio", "sample"] { settings.setAccount(key, enabled: true) }
+        var snapshot: UsageSourceSnapshot?
+        var optionChanges = 0
+        let optionC = SettingsWindowController(settings: settings, onChange: { optionChanges += 1 },
+                                               loginEnabled: { false }, onLogin: { _ in true },
+                                               sourceStatus: { snapshot })
+        optionC.occlusionState = { _ in .visible }
+        optionC.open(section: .accounts)
+        let cWindow = optionC.window!
+        let cContent = cWindow.contentView!
+        defer { cWindow.close() }
+        cContent.layoutSubtreeIfNeeded()
+        func disclosure(_ label: String) -> NSButton { controls(cContent, NSButton.self).first { $0.accessibilityLabel() == label }! }
+        func sourceBox(_ title: String, of account: String? = nil) -> NSButton {
+            controls(cContent, NSButton.self).first {
+                $0.title == title && $0.identifier?.rawValue.contains("|") == true
+                    && (account == nil || $0.identifier?.rawValue.hasPrefix(account! + "|") == true)
+            }!
+        }
+        func texts() -> [String] { controls(cContent, NSTextField.self).map(\.stringValue) }
+        let accountNames = settings.accounts().map(\.name)
+        precondition(Set(accountNames) == ["Claude", "Bryten", "Codex", "Gemini"] && accountNames.count == 4, "\(accountNames)")
+        precondition(controls(cContent, NSButton.self).filter { ["▸", "▾"].contains($0.title) }.map(\.title) == Array(repeating: "▸", count: 4),
+                     "Every account row starts collapsed")
+        precondition(!controls(cContent, NSButton.self).contains { $0.identifier?.rawValue.contains("|") == true }
+                     && !texts().contains("Claude Organization ID"), "A collapsed row shows no source or organization controls")
+        precondition(optionC.isLiveTimerRunning)
+        precondition(controls(cContent, NSPopUpButton.self).first { $0.accessibilityLabel() == "Polling Cadence" }?.titleOfSelectedItem
+                     == "Fast (15s / 60s)", "Fast is the default cadence")
+        precondition(accountNames.allSatisfy { name in controls(cContent, NSButton.self).contains { $0.title == name } })
+        precondition(texts().filter { $0 == "No data" }.count == 4, "Rows with no reading yet say No data: \(texts())")
+        let observed = Date().addingTimeInterval(-12)
+        snapshot = UsageSourceSnapshot(accounts: [
+            "claude": AccountSourceStatus(enabledSources: [.feed, .claudeDesktopCache, .localT3Logs], activeSource: .localT3Logs,
+                                          activeObservedAt: observed,
+                                          perSourceObservedAt: [.localT3Logs: observed, .claudeDesktopCache: Date().addingTimeInterval(-240)]),
+            "bryten": AccountSourceStatus(enabledSources: [.feed], activeSource: .feed, activeObservedAt: Date().addingTimeInterval(-3 * 3600),
+                                          perSourceObservedAt: [.feed: Date().addingTimeInterval(-3 * 3600)])
+        ], feedConnected: true, feedLastUpdatedAt: observed, feedAccountCount: 4)
+        optionC.sourceStatusChanged()
+        precondition(texts().contains("T3 Logs") && texts().contains { ["12s", "13s", "14s"].contains($0) }
+                     && texts().contains("Feed") && texts().contains("3h"), "Pills and ages show the live source: \(texts())")
+        precondition(texts().contains { $0.hasPrefix("Connected · 4 feed accounts · updated 1") && $0.hasSuffix("s ago") }, "\(texts())")
+        precondition(SettingsWindowController.ageText(nil) == "—" && SettingsWindowController.ageText(Date().addingTimeInterval(-259_200)) == "3d"
+                     && SettingsWindowController.ageText(Date().addingTimeInterval(60)) == "0s")
+
+        disclosure("Expand Claude").performClick(nil)
+        precondition(disclosure("Collapse Claude").title == "▾" && disclosure("Expand Bryten").title == "▸")
+        precondition(["Usage Feed", "Claude Desktop Cache", "Local T3 Logs"].allSatisfy { sourceBox($0).state == .on && sourceBox($0).isEnabled },
+                     "Every source is on by default")
+        precondition(texts().contains("Merge rule: Freshest wins. Dockside reads no credentials.")
+                     && texts().contains("4m") && texts().contains("Claude Organization ID"), "\(texts())")
+        precondition(controls(cContent, NSTextField.self).first { $0.accessibilityLabel() == "Claude Organization ID" } != nil)
+        let before = optionChanges
+        sourceBox("Claude Desktop Cache").performClick(nil)
+        precondition(settings.enabledSources(for: "claude") == [.feed, .localT3Logs] && optionChanges == before + 1)
+        sourceBox("Usage Feed").performClick(nil)
+        sourceBox("Local T3 Logs").performClick(nil)
+        precondition(settings.enabledSources(for: "claude").isEmpty && texts().contains("No source"),
+                     "Unchecking every source shows No source: \(texts())")
+        sourceBox("Local T3 Logs").performClick(nil)
+        precondition(settings.enabledSources(for: "claude") == [.localT3Logs] && !texts().contains("No source"))
+        disclosure("Collapse Claude").performClick(nil)
+        precondition(!texts().contains("Claude Organization ID") && disclosure("Expand Claude").title == "▸")
+        for name in ["Bryten", "Codex", "Gemini"] { disclosure("Expand \(name)").performClick(nil) }
+        precondition(sourceBox("Local Codex CLI").state == .on && sourceBox("Local agy CLI").state == .on
+                     && controls(cContent, NSButton.self).filter { $0.title == "Usage Feed" && $0.identifier?.rawValue.contains("|") == true }.count == 3)
+        precondition(texts().contains("Supplied by the configured Usage Feed.") && texts().filter { $0 == "Merge rule: Freshest wins." }.count == 2)
+        settings.setSource(.feed, enabled: false, for: "bryten")
+        precondition(settings.activeSources(for: "bryten").isEmpty)
+        optionC.refreshLive()
+        precondition(texts().contains("No source"))
+        settings.defaults.removeObject(forKey: DocksideSettings.accountSourcesKey)
+        // Feed accounts are edited as one comma-separated list.
+        func optionField(_ label: String) -> NSTextField { controls(cContent, NSTextField.self).first { $0.accessibilityLabel() == label }! }
+        precondition(optionField("Feed Accounts").stringValue == "Claude, Bryten, Codex, Gemini")
+        type("Claude, bryten admin, Bryten Admin, ", into: optionField("Feed Accounts"), in: cWindow)
+        controls(cContent, NSButton.self).first { $0.accessibilityLabel() == "Apply Feed Accounts" }!.performClick(nil)
+        precondition(defaults.string(forKey: "UsageFeedAccounts") == "Claude,bryten admin"
+                     && optionField("Feed Accounts").stringValue == "Claude, bryten admin"
+                     && settings.accounts().map(\.key).contains("bryten admin") && !settings.accounts().map(\.key).contains("bryten"),
+                     "Applying Feed Accounts saves a clean list and refreshes the rows: \(settings.accounts().map(\.key))")
+        precondition(controls(cContent, NSButton.self).contains { $0.title == "bryten admin" } && optionChanges > before)
+        // The feed's own status and the unavailable Usage Feed source.
+        disclosure("Expand Claude").performClick(nil)
+        precondition(sourceBox("Usage Feed", of: "claude").isEnabled)
+        controls(cContent, NSButton.self).first { $0.title == "Clear" }!.performClick(nil)
+        precondition(!sourceBox("Usage Feed", of: "claude").isEnabled && sourceBox("Usage Feed", of: "claude").state == .off
+                     && texts().contains("Not set up") && texts().contains("Local only. Uses supported apps on this Mac."),
+                     "Without a feed URL the Usage Feed source is disabled: \(texts())")
+        // Polling cadence.
+        let cadence = controls(cContent, NSPopUpButton.self).first { $0.accessibilityLabel() == "Polling Cadence" }!
+        precondition(cadence.itemTitles == ["Fast (15s / 60s)", "Balanced (30s / 60s)", "Calm (60s / 180s)"])
+        cadence.selectItem(withTitle: "Calm (60s / 180s)")
+        precondition(cadence.sendAction(cadence.action, to: cadence.target) && settings.pollingCadence == .calm)
+        defaults.set("balanced", forKey: PollingCadence.preferenceKey)
+        optionC.syncMenuSelections()
+        precondition(cadence.titleOfSelectedItem == "Balanced (30s / 60s)")
+        // Fit and appearance.
+        let scrollView = controls(cContent, NSScrollView.self).first!
+        let document = scrollView.documentView!
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            cWindow.appearance = NSAppearance(named: appearance)
+            cContent.layoutSubtreeIfNeeded()
+            document.layoutSubtreeIfNeeded()
+            for view in descendants(document) where !view.isHidden {
+                let frame = document.convert(view.bounds, from: view)
+                precondition(frame.maxX <= document.bounds.maxX + 0.5 && frame.minX >= document.bounds.minX - 0.5,
+                             "\(String(describing: Swift.type(of: view))) overflows the Accounts page: \(frame) in \(document.bounds)")
+            }
+            let name = appearance == .aqua ? "light" : "dark"
+            try save(render(document), name: "settings-accounts-expanded-" + name)
+            while let open = controls(cContent, NSButton.self).first(where: { $0.accessibilityLabel()?.hasPrefix("Collapse") == true }) {
+                open.performClick(nil)
+            }
+            document.layoutSubtreeIfNeeded()
+            try save(render(document), name: "settings-accounts-collapsed-" + name)
+            precondition(document.frame.height < 760, "Collapsed rows keep every account above the fold: \(document.frame.height)")
+            for _ in 0..<2 { controls(cContent, NSButton.self).first { $0.title == "▸" }!.performClick(nil) }
+        }
+        // The live refresh runs only on the Accounts page of a visible window.
+        controls(cContent, NSButton.self).first { $0.title == "General" }!.performClick(nil)
+        precondition(!optionC.isLiveTimerRunning, "Leaving Accounts & Feed stops the live refresh")
+        controls(cContent, NSButton.self).first { $0.title == "Accounts & Feed" }!.performClick(nil)
+        precondition(optionC.isLiveTimerRunning)
+        var occlusion: NSWindow.OcclusionState = []
+        optionC.occlusionState = { _ in occlusion }
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: cWindow)
+        precondition(!optionC.isLiveTimerRunning, "A covered window pauses the live refresh")
+        occlusion = .visible
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: cWindow)
+        precondition(optionC.isLiveTimerRunning, "Uncovering the window resumes the live refresh")
+        cWindow.orderOut(nil)
+        await pump(until: { !optionC.isLiveTimerRunning })
+        precondition(!optionC.isLiveTimerRunning, "Hiding the window stops the live refresh")
+        cWindow.makeKeyAndOrderFront(nil)
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: cWindow)
+        precondition(optionC.isLiveTimerRunning)
+        cWindow.performClose(nil)
+        precondition(!optionC.isLiveTimerRunning && !cWindow.isVisible)
+        controller.open()
 
         buttonNamed("General").performClick(nil)
         window.performClose(nil)

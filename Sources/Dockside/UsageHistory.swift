@@ -5,8 +5,8 @@ import Foundation
 /// Keeps a point when use moved enough or enough time passed, merges the measured points a feed supplies,
 /// holds at most `capacity` points per account (weekly and Fable combined), starts a fresh series when a
 /// window resets or the feed changes, and saves atomically beside
-/// `last-feed.json`. Stores only numbers, timestamps and an opaque hash of the feed; no credentials
-/// and no feed URL.
+/// `last-feed.json`. Stores only numbers, timestamps and an opaque hash of the feed and Claude organization;
+/// no credentials, no feed URL and no organization ID.
 @MainActor
 final class UsageHistory {
     struct Point: Codable, Equatable {
@@ -37,7 +37,7 @@ final class UsageHistory {
     /// Points closer together than this count as one when series merge.
     static let mergeSpacing: TimeInterval = 60
     /// The most a feed's reset time may wander inside one window.
-    static let resetJitter: TimeInterval = 300
+    nonisolated static let resetJitter: TimeInterval = 300
     /// A fall in use larger than this inside one window means the window was reset.
     private static let resetDrop = 5.0
     private static let maxFileBytes = 2_000_000
@@ -61,11 +61,14 @@ final class UsageHistory {
         for account in Set(saved.keys.map(Self.account)) { enforceCapacity(account: account) }
     }
 
-    /// An opaque, stable identifier for where readings come from. Readings that came from the feed are
-    /// bound to its URL; readings from this Mac's own pollers share one local identity, so switching an
-    /// account between its local cache and the feed never mixes their points.
-    nonisolated static func sourceID(_ feed: String?, fromFeed: Bool = true) -> String {
-        let origin = fromFeed && feed != nil ? "feed|" + feed! : "local|"
+    /// An opaque, stable identifier for where readings come from. An account that reads the feed is bound
+    /// to its URL, whichever source wins a window; a local-only account has one local identity. The Claude
+    /// account is also bound to the selected organization, since its local cache readings follow that choice.
+    nonisolated static func sourceID(_ feed: String?, fromFeed: Bool = true, account: String? = nil,
+                                     claudeOrganizationID: String? = nil) -> String {
+        var origin = fromFeed && feed != nil ? "feed|" + feed! : "local|"
+        // A feed URL never holds a newline, so the organization cannot be mistaken for part of it.
+        if account == UsageClient.claudeAccount, let claudeOrganizationID { origin += "\norg|" + claudeOrganizationID }
         let digest = SHA256.hash(data: Data(("dockside-history|" + origin).utf8))
         return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }

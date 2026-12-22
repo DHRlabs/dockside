@@ -88,18 +88,58 @@ struct UsageReading: Equatable {
     /// True when the source identifies this as the weekly window.
     let isWeekly: Bool
     /// The account's banked resets, when supplied by the source.
-    let bankedResets: [BankedReset]?
+    private(set) var bankedResets: [BankedReset]?
     let isAnthropicFeedAccount: Bool
     /// Measured points of this window the feed supplied, oldest first; nil when the feed sent none.
-    let series: [UsageSamplePoint]?
+    private(set) var series: [UsageSamplePoint]?
     /// Optional feed detail for the account (verdict, machines, draw guard); nil when the feed sent none.
-    let telemetry: AccountTelemetry?
+    private(set) var telemetry: AccountTelemetry?
     /// True when the reading came from the usage feed rather than this Mac's own pollers.
     private(set) var isFromFeed = false
+    /// True when the account reads the configured feed, whichever source won this window.
+    private(set) var isFeedBound = false
+
+    /// Saved history stays on the feed's series while the account reads the feed, so an automatic
+    /// change of winning source keeps the trajectory.
+    var usesFeedHistory: Bool { isFromFeed || isFeedBound }
 
     func markedFromFeed() -> UsageReading {
         var copy = self
         copy.isFromFeed = true
+        return copy
+    }
+
+    /// Fills the series, banked resets and telemetry this reading lacks from a feed reading of the same window.
+    func carryingMetadata(from feed: UsageReading) -> UsageReading {
+        guard let resetsAt, let other = feed.resetsAt,
+              abs(resetsAt.timeIntervalSince(other)) <= UsageHistory.resetJitter else { return self }
+        var copy = self
+        copy.series = series ?? feed.series
+        copy.bankedResets = bankedResets ?? feed.bankedResets
+        copy.telemetry = telemetry ?? feed.telemetry
+        return copy
+    }
+
+    /// This window under `lead`'s account identity and account-wide details, keeping its own numbers and series.
+    func adopting(_ lead: UsageReading, label: String) -> UsageReading {
+        var copy = UsageReading(label: label, provider: lead.provider, duration: duration, used: used, resetsAt: resetsAt,
+                                observedAt: observedAt, stateIsOK: stateIsOK, hoverOnly: hoverOnly, account: lead.account,
+                                isWeekly: isWeekly, bankedResets: lead.bankedResets,
+                                isAnthropicFeedAccount: lead.isAnthropicFeedAccount, series: series,
+                                telemetry: lead.telemetry)
+        copy.isFromFeed = isFromFeed
+        copy.isFeedBound = isFeedBound
+        return copy
+    }
+
+    /// This reading under the feed account's identity, so every source of the account groups as one.
+    func boundToFeed(label: String, provider: Provider, account: String, isAnthropic: Bool) -> UsageReading {
+        var copy = UsageReading(label: label, provider: provider, duration: duration, used: used, resetsAt: resetsAt,
+                                observedAt: observedAt, stateIsOK: stateIsOK, hoverOnly: hoverOnly, account: account,
+                                isWeekly: isWeekly, bankedResets: bankedResets, isAnthropicFeedAccount: isAnthropic,
+                                series: series, telemetry: telemetry)
+        copy.isFromFeed = isFromFeed
+        copy.isFeedBound = true
         return copy
     }
 
@@ -190,26 +230,52 @@ struct UsageReading: Equatable {
     }
 }
 
+/// Where one account's reading currently comes from and how fresh each enabled source is.
+struct AccountSourceStatus: Equatable {
+    /// The sources the user left on for this account, whether or not they can run right now.
+    var enabledSources: Set<UsageSource> = []
+    /// The source whose reading is on screen; nil when none of the enabled sources has a current reading.
+    var activeSource: UsageSource?
+    var activeObservedAt: Date?
+    var perSourceObservedAt: [UsageSource: Date] = [:]
+}
+
+/// The live source picture the Settings window shows: one status per account key plus the feed's own state.
+struct UsageSourceSnapshot: Equatable {
+    var accounts: [String: AccountSourceStatus] = [:]
+    var feedConnected = false
+    var feedLastUpdatedAt: Date?
+    var feedAccountCount = 0
+}
+
 @MainActor
 final class UsagePoller {
     private let onReadings: ([UsageReading]) -> Void
     private let onSpark: (SparkStatus?) -> Void
+    private let onSourceStatus: (UsageSourceSnapshot) -> Void
     private let defaults: UserDefaults
     private let feedCache: FeedCache
     private let codexPath: String?
     private let antigravityPath: String?
+    private let t3Reader: T3ProviderLogReader
     private var settingsTimer: Timer?
     private var claudeTimer: Timer?
     private var feedTimer: Timer?
     private var codexTimer: Timer?
     private var antigravityTimer: Timer?
+    private var t3Timer: Timer?
     private var claudeTask: Task<Void, Never>?
     private var feedTask: Task<Void, Never>?
     private var codexTask: Task<Void, Never>?
     private var antigravityTask: Task<Void, Never>?
+    private var t3Task: Task<Void, Never>?
+    private var armedIntervals: [UsageSource: TimeInterval] = [:]
     private var claudeCache: ClaudeDesktopUsageCache
     private var claudeReadings: [UsageReading]
+    private var t3Readings = UsageClient.emptyClaude
     private var feedReadings: [UsageReading] = []
+    private var feedLastUpdatedAt: Date?
+    private var feedLastFetchSucceeded = false
     private var lastFeedURL: URL?
     private var lastFeedSnapshot: FeedCache.Snapshot?
     private var lastSparkURL: URL?
@@ -222,26 +288,30 @@ final class UsagePoller {
     private var codexReadings: [UsageReading] = []
     private var antigravityReadings: [UsageReading] = []
     private var lastPublished: [UsageReading]?
+    /// Saved history is bound to the feed and the Claude organization, so a change of either republishes equal readings.
+    private var lastPublishedFeedURL: URL?
+    private var lastPublishedClaudeOrgID: String?
+    private var lastPublishedSources: UsageSourceSnapshot?
     private var settings: DocksideSettings { DocksideSettings(defaults: defaults) }
-
-    private static let emptyClaude = [
-        UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400, account: UsageClient.claudeAccount)
-    ]
 
     init(defaults: UserDefaults = .standard,
          claudeCacheDirectory: URL = ClaudeDesktopUsageCache.defaultDirectory,
+         t3LogDirectory: URL = T3ProviderLogReader.defaultDirectory,
          feedCacheURL: URL = FeedCache.defaultURL, codexPath: String? = nil, antigravityPath: String? = nil,
          onSpark: @escaping (SparkStatus?) -> Void = { _ in },
+         onSourceStatus: @escaping (UsageSourceSnapshot) -> Void = { _ in },
          onReadings: @escaping ([UsageReading]) -> Void) {
         self.defaults = defaults
         self.onReadings = onReadings
         self.onSpark = onSpark
+        self.onSourceStatus = onSourceStatus
         feedCache = FeedCache(file: feedCacheURL)
         self.codexPath = codexPath
         self.antigravityPath = antigravityPath
+        t3Reader = T3ProviderLogReader(directory: t3LogDirectory)
         claudeCache = ClaudeDesktopUsageCache(directory: claudeCacheDirectory,
                                               organizationID: UsageClient.claudeOrganizationID(in: defaults))
-        claudeReadings = Self.emptyClaude
+        claudeReadings = UsageClient.emptyClaude
     }
 
     func start() {
@@ -254,12 +324,6 @@ final class UsagePoller {
 
     func reloadSettings() {
         guard settingsTimer != nil else { return }
-        if claudeCache.organizationID != UsageClient.claudeOrganizationID(in: defaults) {
-            Self.cancel(timer: &claudeTimer, task: &claudeTask)
-            claudeCache = ClaudeDesktopUsageCache(directory: claudeCache.directory,
-                                                  organizationID: UsageClient.claudeOrganizationID(in: defaults))
-            claudeReadings = Self.emptyClaude
-        }
         synchronizePolling()
     }
 
@@ -270,6 +334,7 @@ final class UsagePoller {
         Self.cancel(timer: &feedTimer, task: &feedTask)
         Self.cancel(timer: &codexTimer, task: &codexTask)
         Self.cancel(timer: &antigravityTimer, task: &antigravityTask)
+        Self.cancel(timer: &t3Timer, task: &t3Task)
         sparkPoller.stop()
         lastSparkURL = nil
         publishSpark(nil)
@@ -282,10 +347,59 @@ final class UsagePoller {
         task = nil
     }
 
+    /// True when the account is shown and the user left this source on, and the source can run now.
+    private func wants(_ source: UsageSource, _ account: String) -> Bool {
+        settings.accountEnabled(account) && settings.activeSources(for: account).contains(source)
+    }
+
+    /// The feed is polled when a URL is set and an enabled account reads it, or Spark shares its URL.
+    private var feedWanted: Bool {
+        guard UsageClient.feedURL(in: defaults) != nil else { return false }
+        if settings.enabled(.spark) && UsageClient.independentSparkURL(in: defaults) == nil { return true }
+        return settings.accounts().contains { wants(.feed, $0.key) }
+    }
+
+    private func interval(for source: UsageSource) -> TimeInterval {
+        let cadence = settings.pollingCadence
+        switch source {
+        case .feed, .claudeDesktopCache, .localT3Logs: return cadence.localFeedInterval
+        case .localCodexCLI, .localAntigravityCLI: return cadence.cliInterval
+        }
+    }
+
+    private func arm(_ source: UsageSource) -> Timer {
+        let seconds = interval(for: source)
+        armedIntervals[source] = seconds
+        return Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                switch source {
+                case .feed: self?.fetchFeed()
+                case .claudeDesktopCache: self?.fetchClaude()
+                case .localT3Logs: self?.fetchT3()
+                case .localCodexCLI: self?.fetchCodex()
+                case .localAntigravityCLI: self?.fetchAntigravity()
+                }
+            }
+        }
+    }
+
+    /// A cadence change reschedules every waiting timer at the new interval.
+    private func rearmChangedTimers() {
+        func rearm(_ source: UsageSource, _ timer: inout Timer?) {
+            guard let current = timer, current.isValid, armedIntervals[source] != interval(for: source) else { return }
+            current.invalidate()
+            timer = arm(source)
+        }
+        rearm(.feed, &feedTimer)
+        rearm(.claudeDesktopCache, &claudeTimer)
+        rearm(.localT3Logs, &t3Timer)
+        rearm(.localCodexCLI, &codexTimer)
+        rearm(.localAntigravityCLI, &antigravityTimer)
+    }
+
     private func synchronizePolling() {
         synchronizeSources()
         let url = lastFeedURL
-        let names = UsageClient.feedAccountNames(in: defaults)
         let sparkURL = settings.enabled(.spark) ? UsageClient.independentSparkURL(in: defaults) : nil
         if lastSparkURL != sparkURL {
             sparkPoller.stop()
@@ -299,59 +413,74 @@ final class UsagePoller {
         }
         publish()
         if sparkURL == nil { publishSpark(feedSpark) }
-        if url != nil && feedTimer?.isValid != true { fetchFeed() }
+        if feedWanted {
+            if feedTimer?.isValid != true { fetchFeed() }
+        } else {
+            Self.cancel(timer: &feedTimer, task: &feedTask)
+        }
 
-        if !settings.accountEnabled("claude") || UsageClient.feedCoversClaude(url: url, names: names) {
+        if wants(.claudeDesktopCache, "claude") {
+            if claudeTimer?.isValid != true { fetchClaude() }
+        } else {
             Self.cancel(timer: &claudeTimer, task: &claudeTask)
-        } else if claudeTimer?.isValid != true {
-            fetchClaude()
         }
-        if !settings.accountEnabled("codex") || UsageClient.feedCoversCodex(url: url, names: names) {
+        if wants(.localT3Logs, "claude") {
+            if t3Timer?.isValid != true { fetchT3() }
+        } else {
+            Self.cancel(timer: &t3Timer, task: &t3Task)
+        }
+        if wants(.localCodexCLI, "codex") {
+            if codexTimer?.isValid != true { fetchCodex() }
+        } else {
             Self.cancel(timer: &codexTimer, task: &codexTask)
-        } else if codexTimer?.isValid != true {
-            fetchCodex()
         }
-        if !settings.accountEnabled("gemini") || UsageClient.feedCoversAntigravity(url: url, names: names) {
+        if wants(.localAntigravityCLI, "gemini") {
+            if antigravityTimer?.isValid != true { fetchAntigravity() }
+        } else {
             Self.cancel(timer: &antigravityTimer, task: &antigravityTask)
-        } else if antigravityTimer?.isValid != true {
-            fetchAntigravity()
         }
+        rearmChangedTimers()
     }
 
     private func fetchClaude() {
-        guard settings.accountEnabled("claude"), claudeTask == nil, !UsageClient.feedCoversClaude(url: UsageClient.feedURL(in: defaults),
-                                                               names: UsageClient.feedAccountNames(in: defaults)) else { return }
+        guard wants(.claudeDesktopCache, "claude"), claudeTask == nil else { return }
         let organizationID = UsageClient.claudeOrganizationID(in: defaults)
-        let organizationChanged = claudeCache.organizationID != organizationID
-        if organizationChanged {
-            claudeCache = ClaudeDesktopUsageCache(directory: claudeCache.directory, organizationID: organizationID)
-            claudeReadings = Self.emptyClaude
-        }
+        if claudeCache.organizationID != organizationID { publish() }
         claudeTask = Task { [claudeCache] in
             let result = await UsageClient.fetchClaude(cache: claudeCache)
             guard !Task.isCancelled else { return }
             claudeTask = nil
-            guard !UsageClient.feedCoversClaude(url: UsageClient.feedURL(in: defaults),
-                                               names: UsageClient.feedAccountNames(in: defaults)) else { return }
+            guard wants(.claudeDesktopCache, "claude") else { return }
             guard UsageClient.claudeOrganizationID(in: defaults) == organizationID else {
                 fetchClaude()
                 return
             }
             claudeReadings = UsageClient.claudeReadings(after: result, previous: claudeReadings)
             claudeTimer?.invalidate()
-            claudeTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.fetchClaude() }
-            }
+            claudeTimer = arm(.claudeDesktopCache)
             publish()
         }
-        if organizationChanged { publish() }
+    }
+
+    private func fetchT3() {
+        guard wants(.localT3Logs, "claude"), t3Task == nil else { return }
+        t3Task = Task { [t3Reader] in
+            let result = await UsageClient.fetchT3Logs(reader: t3Reader)
+            guard !Task.isCancelled else { return }
+            t3Task = nil
+            guard wants(.localT3Logs, "claude") else { return }
+            t3Readings = UsageClient.t3Readings(after: result, previous: t3Readings)
+            t3Timer?.invalidate()
+            t3Timer = arm(.localT3Logs)
+            publish()
+        }
     }
 
     private func fetchFeed() {
         guard feedTask == nil else { return }
         synchronizeSources()
         publish()
-        guard let url = lastFeedURL else { return }
+        guard let url = lastFeedURL, feedWanted else { return }
         feedTask = Task {
             let feed = await UsageClient.fetchFeed(from: url)
             guard !Task.isCancelled else { return }
@@ -360,6 +489,8 @@ final class UsagePoller {
                 fetchFeed()
                 return
             }
+            feedLastFetchSucceeded = feed != nil
+            if feed != nil { feedLastUpdatedAt = Date() }
             let names = UsageClient.feedAccountNames(in: defaults)
             feedReadings = UsageClient.feedReadings(after: feed?.accounts, previous: feedReadings, names: names)
             var spark = feed?.spark
@@ -373,57 +504,50 @@ final class UsagePoller {
             }
             if UsageClient.independentSparkURL(in: defaults) == nil { publishSpark(feedSpark) }
             feedTimer?.invalidate()
-            feedTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.fetchFeed() }
-            }
+            feedTimer = arm(.feed)
             publish()
         }
     }
 
     private func fetchCodex(at path: String? = nil) {
-        guard settings.accountEnabled("codex"), codexTask == nil, !UsageClient.feedCoversCodex(url: UsageClient.feedURL(in: defaults),
-                                                             names: UsageClient.feedAccountNames(in: defaults)) else { return }
+        guard wants(.localCodexCLI, "codex"), codexTask == nil else { return }
         codexTask = Task {
             let result = await UsageClient.fetchCodex(at: path ?? codexPath)
             guard !Task.isCancelled else { return }
             codexTask = nil
-            guard !UsageClient.feedCoversCodex(url: UsageClient.feedURL(in: defaults),
-                                              names: UsageClient.feedAccountNames(in: defaults)) else { return }
+            guard wants(.localCodexCLI, "codex") else { return }
             codexReadings = UsageClient.codexReadings(after: result, previous: codexReadings)
             codexTimer?.invalidate()
-            codexTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.fetchCodex() }
-            }
+            codexTimer = arm(.localCodexCLI)
             publish()
         }
     }
 
     private func fetchAntigravity(at path: String? = nil) {
-        guard settings.accountEnabled("gemini"), antigravityTask == nil, !UsageClient.feedCoversAntigravity(url: UsageClient.feedURL(in: defaults),
-                                                                         names: UsageClient.feedAccountNames(in: defaults)) else { return }
+        guard wants(.localAntigravityCLI, "gemini"), antigravityTask == nil else { return }
         antigravityTask = Task {
-            let result = await UsageClient.fetchAntigravity(at: path ?? antigravityPath, defaults: defaults)
+            let result = await UsageClient.fetchAntigravity(at: path ?? antigravityPath)
             guard !Task.isCancelled else { return }
             antigravityTask = nil
-            guard !UsageClient.feedCoversAntigravity(url: UsageClient.feedURL(in: defaults),
-                                                    names: UsageClient.feedAccountNames(in: defaults)) else { return }
+            guard wants(.localAntigravityCLI, "gemini") else { return }
             antigravityReadings = UsageClient.antigravityReadings(after: result, previous: antigravityReadings)
             antigravityTimer?.invalidate()
-            antigravityTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated { self?.fetchAntigravity() }
-            }
+            antigravityTimer = arm(.localAntigravityCLI)
             publish()
         }
     }
 
-    /// Applies feed URL and account-list changes to the held readings: a new URL restores its cached
-    /// snapshot, and local readings for accounts the feed now covers are dropped.
+    /// Applies feed URL, Claude organization and account-list changes to the held readings: a new URL restores
+    /// its cached snapshot, a new organization drops the old one's readings, and local readings for sources the
+    /// user turned off are dropped.
     private func synchronizeSources() {
         let feedURL = UsageClient.feedURL(in: defaults)
         let names = UsageClient.feedAccountNames(in: defaults)
         if lastFeedURL != feedURL {
             Self.cancel(timer: &feedTimer, task: &feedTask)
             lastFeedURL = feedURL
+            feedLastUpdatedAt = nil
+            feedLastFetchSucceeded = false
             lastFeedSnapshot = feedURL.flatMap { feedCache.load(for: $0) }
             feedReadings = UsageClient.feedReadings(from: lastFeedSnapshot?.accounts ?? [], names: names)
             var cached = lastFeedSnapshot?.spark
@@ -431,21 +555,44 @@ final class UsagePoller {
             feedSpark = SparkStatus.updated(after: cached, previous: nil)
             if lastSparkURL == nil && UsageClient.independentSparkURL(in: defaults) == nil { publishSpark(feedSpark) }
         }
+        let organizationID = UsageClient.claudeOrganizationID(in: defaults)
+        if claudeCache.organizationID != organizationID {
+            Self.cancel(timer: &claudeTimer, task: &claudeTask)
+            claudeCache = ClaudeDesktopUsageCache(directory: claudeCache.directory, organizationID: organizationID)
+            claudeReadings = UsageClient.emptyClaude
+        }
         feedReadings = UsageClient.configuredFeedReadings(feedReadings, names: names)
-        if UsageClient.feedCoversClaude(url: feedURL, names: names) { claudeReadings = Self.emptyClaude }
-        if UsageClient.feedCoversCodex(url: feedURL, names: names) { codexReadings = [] }
-        if UsageClient.feedCoversAntigravity(url: feedURL, names: names) { antigravityReadings = [] }
+        if !wants(.claudeDesktopCache, "claude") { claudeReadings = UsageClient.emptyClaude }
+        if !wants(.localT3Logs, "claude") { t3Readings = UsageClient.emptyClaude }
+        if !wants(.localCodexCLI, "codex") { codexReadings = [] }
+        if !wants(.localAntigravityCLI, "gemini") { antigravityReadings = [] }
     }
 
     private func publish() {
         let feedURL = UsageClient.feedURL(in: defaults)
-        let readings = UsageClient.mergedReadings(localClaude: claudeReadings, localCodex: codexReadings, feed: feedReadings,
-                                                  feedURL: feedURL,
-                                                  feedAccountNames: UsageClient.feedAccountNames(in: defaults))
-            + antigravityReadings
-        let displayed = settings.displayedReadings(readings)
-        guard lastPublished != displayed else { return }
+        let organizationID = UsageClient.claudeOrganizationID(in: defaults)
+        // Readings held for an earlier feed or organization never publish under the new one.
+        if lastFeedURL != feedURL || claudeCache.organizationID != organizationID { synchronizeSources() }
+        let names = UsageClient.feedAccountNames(in: defaults)
+        let settings = settings
+        let merged = UsageClient.merge(localClaude: claudeReadings, localT3: t3Readings, localCodex: codexReadings,
+                                       localGemini: antigravityReadings, feed: feedReadings, feedURL: feedURL,
+                                       feedAccountNames: names,
+                                       enabledSources: { settings.enabledSources(for: $0) })
+        let snapshot = UsageSourceSnapshot(accounts: merged.statuses,
+                                           feedConnected: feedURL != nil && feedLastFetchSucceeded,
+                                           feedLastUpdatedAt: feedURL == nil ? nil : feedLastUpdatedAt,
+                                           feedAccountCount: feedURL == nil ? 0 : names.count)
+        if lastPublishedSources != snapshot {
+            lastPublishedSources = snapshot
+            onSourceStatus(snapshot)
+        }
+        let displayed = settings.displayedReadings(merged.readings)
+        guard lastPublished != displayed || lastPublishedFeedURL != feedURL
+            || lastPublishedClaudeOrgID != organizationID else { return }
         lastPublished = displayed
+        lastPublishedFeedURL = feedURL
+        lastPublishedClaudeOrgID = organizationID
         onReadings(displayed)
     }
 
@@ -1388,64 +1535,330 @@ enum UsageClient {
 
     static func feedReadings(after accounts: [FeedAccount]?, previous: [UsageReading], names: [String],
                              now: Date = Date()) -> [UsageReading] {
-        let geminiListed = names.contains { $0.caseInsensitiveCompare("Gemini") == .orderedSame }
-        return names.flatMap { name -> [UsageReading] in
+        let sent = accounts ?? []
+        let accounts = mergingAliases(in: sent, at: now)
+        return uniqueFeedNames(names).flatMap { name -> [UsageReading] in
             let prior = configuredFeedReadings(previous, names: [name])
-            let alias = !geminiListed && name.lowercased() == "antigravity" ? "Gemini" : nil
-            let fresh = readings(from: accounts ?? [], name: name, alias: alias, now: now)
-            return preferCachedFeedReadings(prior, over: fresh, at: now) ? prior : fresh
+            let alias = geminiAlias(for: name)
+            let fresh = readings(from: accounts, name: name, alias: alias, now: now)
+            let account = feedAccount(in: accounts, name: name, alias: alias)
+            return freshestWindows(cached: prior.filter { !isGone($0, from: account, sent: sent, prior: prior, fresh: fresh, at: now) },
+                                   fresh: fresh, at: now)
         }
     }
 
-    static func lastGoodAccounts(after accounts: [FeedAccount], previous: [FeedAccount]) -> [FeedAccount] {
-        let now = Date()
+    /// The accounts to save for a cold start: each window keeps its freshest current observation.
+    static func lastGoodAccounts(after sent: [FeedAccount], previous: [FeedAccount],
+                                 now: Date = Date()) -> [FeedAccount] {
+        let accounts = mergingAliases(in: sent, at: now)
         var merged = accounts
+        var matches: [Int: [FeedAccount]] = [:]
         for cached in previous {
             guard let name = cached.name else { continue }
-            let prior = readings(from: [cached], name: name, now: now)
-            let fresh = readings(from: accounts, name: name, now: now)
-            guard preferCachedFeedReadings(prior, over: fresh, at: now) else { continue }
-            if let index = merged.firstIndex(where: { $0.name?.caseInsensitiveCompare(name) == .orderedSame }) {
-                merged[index] = cached
-            } else {
+            if let index = accountIndex(of: name, in: accounts) {
+                matches[index, default: []].append(cached)
+            } else if slottedWindows(of: cached, name: name, now: now).values.contains(where: { $0.reading.isCurrent(at: now) }) {
                 merged.append(cached)
             }
+        }
+        for (index, group) in matches {
+            let incoming = accounts[index]
+            guard let name = incoming.name, var cached = group.first else { continue }
+            // Gemini and Antigravity can both be cached for one incoming account; the freshest one leads.
+            var prior: [Int: (window: FeedWindow, reading: UsageReading)] = [:]
+            for account in group {
+                let windows = slottedWindows(of: account, name: name, now: now)
+                if cachedIsFresher(windows.values.map(\.reading), than: prior.values.map(\.reading), at: now) { cached = account }
+                for (slot, entry) in windows {
+                    if let held = prior[slot], !cachedIsFresher([entry.reading], than: [held.reading], at: now) { continue }
+                    prior[slot] = (entry.window.dated(orAt: account.at), entry.reading)
+                }
+            }
+            let priorRows = prior.values.map(\.reading)
+            let fresh = slottedWindows(of: incoming, name: name, now: now)
+            let freshRows = fresh.values.map(\.reading)
+            let kept = prior.filter { slot, entry in
+                cachedIsFresher([entry.reading], than: fresh[slot].map { [$0.reading] } ?? [], at: now)
+                    && !isGone(entry.reading, from: incoming, sent: sent, prior: priorRows, fresh: freshRows, at: now)
+            }
+            guard !kept.isEmpty else { continue }
+            let cachedLeads = cachedIsFresher(priorRows, than: freshRows, at: now)
+            let lead = cachedLeads ? prior : fresh
+            var account = cachedLeads ? cached : incoming
+            account.windows = windowSlots.compactMap { slot in
+                if let entry = kept[slot] { return entry.window }
+                if let entry = fresh[slot], entry.reading.isCurrent(at: now) { return entry.window.dated(orAt: incoming.at) }
+                return lead[slot]?.window
+            }
+            merged[index] = account
         }
         return merged
     }
 
-    private static func preferCachedFeedReadings(_ prior: [UsageReading], over fresh: [UsageReading], at now: Date) -> Bool {
-        guard prior.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return false }
-        guard fresh.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }) else { return true }
-        guard let priorAt = latestObservation(in: prior), let freshAt = latestObservation(in: fresh) else { return false }
-        return priorAt > freshAt
+    /// One reply's accounts with every Gemini and Antigravity entry merged into one. Each window keeps its freshest
+    /// current observation, the freshest account supplies the rest, and a tie goes to the account sent first.
+    private static func mergingAliases(in accounts: [FeedAccount], at now: Date) -> [FeedAccount] {
+        let aliases = accounts.indices.filter { isGemini(accounts[$0]) }
+        guard aliases.count > 1 else { return accounts }
+        var lead = accounts[aliases[0]]
+        var leadWindows: [Int: (window: FeedWindow, reading: UsageReading)] = [:]
+        var freshest: [Int: (window: FeedWindow, reading: UsageReading)] = [:]
+        for account in aliases.map({ accounts[$0] }) {
+            let windows = slottedWindows(of: account, name: account.name ?? "", now: now)
+                .mapValues { (window: $0.window.dated(orAt: account.at), reading: $0.reading) }
+            if leadWindows.isEmpty || cachedIsFresher(windows.values.map(\.reading), than: leadWindows.values.map(\.reading), at: now) {
+                (lead, leadWindows) = (account, windows)
+            }
+            for (slot, entry) in windows where cachedIsFresher([entry.reading], than: freshest[slot].map { [$0.reading] } ?? [], at: now) {
+                freshest[slot] = entry
+            }
+        }
+        lead.windows = windowSlots.compactMap { (freshest[$0] ?? leadWindows[$0])?.window }
+        var merged = accounts
+        merged[aliases[0]] = lead
+        for index in aliases.dropFirst().reversed() { merged.remove(at: index) }
+        return merged
+    }
+
+    private static func isGemini(_ account: FeedAccount) -> Bool {
+        account.name.map(DocksideSettings.accountKey) == "gemini"
+    }
+
+    /// The incoming account a cached one belongs to: its own name first, then its Gemini or Antigravity alias.
+    private static func accountIndex(of name: String, in accounts: [FeedAccount]) -> Int? {
+        accounts.firstIndex { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
+            ?? accounts.firstIndex { $0.name.map(DocksideSettings.accountKey) == DocksideSettings.accountKey(name) }
+    }
+
+    /// Five-hour, weekly and Fable, in display order.
+    private static let windowSlots = 0...2
+
+    private static func slot(_ reading: UsageReading) -> Int { reading.hoverOnly ? 2 : reading.isFiveHour ? 0 : 1 }
+
+    /// True when the account no longer reports a cached window. One date for the whole account covers the windows it
+    /// leaves out as well; an account that dates its windows one by one says nothing about a missing one, and a reply
+    /// older than the account's newest cached reading removes nothing. `sent` is the reply before its aliases merged,
+    /// which still shows whether the feed dated the windows itself.
+    private static func isGone(_ cached: UsageReading, from account: FeedAccount?, sent: [FeedAccount],
+                               prior: [UsageReading], fresh: [UsageReading], at now: Date) -> Bool {
+        guard let account, let snapshotAt = UsageDate.parse(account.at), let observedAt = cached.observedAt,
+              fresh.contains(where: { !$0.hoverOnly && $0.isCurrent(at: now) }),
+              !fresh.contains(where: { slot($0) == slot(cached) }),
+              !(isGemini(account) ? sent.filter(isGemini) : [account])
+                  .contains(where: { ($0.windows ?? []).contains { UsageDate.parse($0.measuredAt) != nil } }),
+              !cachedIsFresher(prior, than: fresh, at: now) else { return false }
+        return observedAt <= snapshotAt
+    }
+
+    /// True when the cached rows hold a current observation newer than any current incoming one; a tie goes to the
+    /// incoming rows.
+    private static func cachedIsFresher(_ cached: [UsageReading], than fresh: [UsageReading], at now: Date) -> Bool {
+        guard let cachedAt = freshest(cached, at: now)?.observedAt else { return false }
+        return freshest(fresh, at: now)?.observedAt.map { cachedAt > $0 } ?? true
+    }
+
+    private static func freshest(_ rows: [UsageReading], at now: Date) -> UsageReading? {
+        rows.filter { $0.isCurrent(at: now) }.max { $0.observedAt! < $1.observedAt! }
+    }
+
+    /// Each window keeps its freshest current reading. The side with the newest observation leads: it supplies the
+    /// account's identity, banked resets and telemetry, and any window neither side has a current reading for.
+    private static func freshestWindows(cached: [UsageReading], fresh: [UsageReading], at now: Date) -> [UsageReading] {
+        let lead = cachedIsFresher(cached, than: fresh, at: now) ? cached : fresh
+        guard let identity = lead.first else { return [] }
+        let rows = windowSlots.compactMap { index -> UsageReading? in
+            let prior = cached.filter { slot($0) == index }, next = fresh.filter { slot($0) == index }
+            if cachedIsFresher(prior, than: next, at: now) { return freshest(prior, at: now) }
+            return freshest(next, at: now) ?? lead.first { slot($0) == index }
+        }
+        // An account's empty meter gives way to any five-hour or weekly window.
+        let hasWindow = rows.contains { !$0.hoverOnly && $0.duration != nil }
+        let base = baseLabel(identity)
+        return rows.filter { !hasWindow || $0.duration != nil }.map { $0.adopting(identity, label: windowLabel($0, base: base)) }
+    }
+
+    /// The account's name without the window suffix.
+    private static func baseLabel(_ reading: UsageReading) -> String {
+        for (applies, suffix) in [(reading.hoverOnly, " Fable"), (reading.isFiveHour, " 5h")]
+        where applies && reading.label.hasSuffix(suffix) {
+            return String(reading.label.dropLast(suffix.count))
+        }
+        return reading.label
+    }
+
+    private static func windowLabel(_ reading: UsageReading, base: String) -> String {
+        reading.hoverOnly ? "\(base) Fable" : reading.isFiveHour ? "\(base) 5h" : base
     }
 
     static func configuredFeedReadings(_ readings: [UsageReading], names: some Collection<String>) -> [UsageReading] {
-        names.flatMap { name in
-            let accountID = feedAccountID(for: name)
-            return readings.filter { $0.account?.caseInsensitiveCompare(accountID) == .orderedSame }
+        uniqueFeedNames(names).flatMap { name in
+            let ids = [name, geminiAlias(for: name)].compactMap { $0.map { feedAccountID(for: $0).lowercased() } }
+            return readings.filter { ids.contains($0.account?.lowercased() ?? "") }
         }
     }
 
-    /// Local readings fill only the accounts the feed does not list; a listed account shows the feed alone.
-    static func mergedReadings(localClaude: [UsageReading], localCodex: [UsageReading] = [],
-                               feed: [UsageReading], feedURL: URL?,
-                               feedAccountNames: [String], now: Date = Date()) -> [UsageReading] {
-        let currentLocalCodex = localCodex.filter { !$0.hoverOnly && $0.isCurrent(at: now) }
-        guard feedURL != nil else { return localClaude + currentLocalCodex }
-        let accounts = feedAccountNames.map { $0.lowercased() }
-        let includesClaude = accounts.contains(claudeAccount)
-        let localAfterClaude = accounts.contains(codexAccount) ? [] : currentLocalCodex
-        let first = includesClaude ? [] : localClaude + localAfterClaude
-        return first + feedAccountNames.flatMap { name -> [UsageReading] in
-            let rows = configuredFeedReadings(feed, names: [name])
-            switch name.lowercased() {
-            case claudeAccount: return rows + localAfterClaude
-            case let key where dormantUntilCurrent.contains(key): return rows.filter { $0.isCurrent(at: now) }
-            default: return rows
-            }
+    /// Gemini and Antigravity name one account; the first one listed stands for both.
+    private static func uniqueFeedNames(_ names: some Collection<String>) -> [String] {
+        var seen: Set<String> = []
+        return names.filter { seen.insert(DocksideSettings.accountKey($0)).inserted }
+    }
+
+    private static func geminiAlias(for name: String) -> String? {
+        switch name.lowercased() {
+        case "gemini": "Antigravity"
+        case "antigravity": "Gemini"
+        default: nil
         }
+    }
+
+    /// Readings and per-account source status after the enabled sources are compared.
+    struct MergedUsage {
+        var readings: [UsageReading]
+        var statuses: [String: AccountSourceStatus]
+    }
+
+    /// Each window of an account is compared across its enabled sources and the freshest current reading wins.
+    static func mergedReadings(localClaude: [UsageReading], localT3: [UsageReading] = [],
+                               localCodex: [UsageReading] = [], localGemini: [UsageReading] = [],
+                               feed: [UsageReading], feedURL: URL?, feedAccountNames: [String],
+                               enabledSources: (String) -> Set<UsageSource> = { Set(DocksideSettings.candidateSources(for: $0)) },
+                               now: Date = Date()) -> [UsageReading] {
+        merge(localClaude: localClaude, localT3: localT3, localCodex: localCodex, localGemini: localGemini,
+              feed: feed, feedURL: feedURL, feedAccountNames: feedAccountNames,
+              enabledSources: enabledSources, now: now).readings
+    }
+
+    /// The order a tie between equally fresh sources resolves in.
+    private static let sourcePriority: [UsageSource] = [.feed, .claudeDesktopCache, .localT3Logs, .localCodexCLI,
+                                                         .localAntigravityCLI]
+
+    static let emptyClaude = [
+        UsageReading.empty("Claude", provider: .claude, duration: 7 * 86400, account: claudeAccount)
+    ]
+
+    static func merge(localClaude: [UsageReading], localT3: [UsageReading] = [],
+                      localCodex: [UsageReading] = [], localGemini: [UsageReading] = [],
+                      feed: [UsageReading], feedURL: URL?, feedAccountNames: [String],
+                      enabledSources: (String) -> Set<UsageSource> = { Set(DocksideSettings.candidateSources(for: $0)) },
+                      now: Date = Date()) -> MergedUsage {
+        let configured = feedURL == nil ? [] : feedAccountNames
+        let feedKeys = Set(configured.map(DocksideSettings.accountKey))
+        var entries: [(key: String, feedName: String?)] = []
+        if !feedKeys.contains(claudeAccount) {
+            entries.append((claudeAccount, nil))
+            if !feedKeys.contains(codexAccount) { entries.append((codexAccount, nil)) }
+        }
+        for name in configured {
+            let key = DocksideSettings.accountKey(name)
+            entries.append((key, name))
+            if key == claudeAccount, !feedKeys.contains(codexAccount) { entries.append((codexAccount, nil)) }
+        }
+        if !feedKeys.contains("gemini") { entries.append(("gemini", nil)) }
+        var seen: Set<String> = []
+        entries = entries.filter { seen.insert($0.key).inserted }
+
+        var readings: [UsageReading] = []
+        var statuses: [String: AccountSourceStatus] = [:]
+        for (key, feedName) in entries {
+            let chosen = enabledSources(key).intersection(DocksideSettings.candidateSources(for: key))
+                .filter { $0 != .feed || feedName != nil }
+            var status = AccountSourceStatus(enabledSources: enabledSources(key)
+                .intersection(DocksideSettings.candidateSources(for: key)))
+            var rows: [UsageSource: [UsageReading]] = [:]
+            for source in chosen {
+                switch source {
+                case .feed: rows[source] = feedName.map { configuredFeedReadings(feed, names: [$0]) } ?? []
+                case .claudeDesktopCache: rows[source] = localClaude
+                case .localT3Logs: rows[source] = localT3
+                case .localCodexCLI: rows[source] = localCodex.filter { !$0.hoverOnly && $0.isCurrent(at: now) }
+                case .localAntigravityCLI: rows[source] = localGemini
+                }
+                if let seenAt = latestObservation(in: rows[source] ?? []) { status.perSourceObservedAt[source] = seenAt }
+            }
+            let ordered = sourcePriority.filter { rows[$0] != nil }
+            var winners: [(source: UsageSource, reading: UsageReading)?] = [nil, nil, nil]
+            for source in ordered {
+                for row in rows[source] ?? [] where row.isCurrent(at: now) {
+                    let index = slot(row)
+                    if let best = winners[index], best.reading.observedAt! >= row.observedAt! { continue }
+                    winners[index] = (source, row)
+                }
+            }
+            let resolved = winners.map { winner -> UsageReading? in
+                guard let winner else { return nil }
+                guard winner.source != .feed,
+                      let fed = rows[.feed]?.first(where: { slot($0) == slot(winner.reading) }) else { return winner.reading }
+                return winner.reading.carryingMetadata(from: fed)
+            }
+            var shown: [UsageReading]
+            if let primary = winners[1] ?? winners[0] {
+                shown = resolved.compactMap { $0 }
+                status.activeSource = primary.source
+                status.activeObservedAt = primary.reading.observedAt
+            } else {
+                let stale = ordered.filter { status.perSourceObservedAt[$0] != nil }
+                    .max { status.perSourceObservedAt[$0]! < status.perSourceObservedAt[$1]! }
+                let fallback = stale.flatMap { rows[$0] } ?? ordered.lazy.compactMap { rows[$0] }.first { !$0.isEmpty } ?? []
+                shown = fallback.filter { !$0.hoverOnly }
+                shown += resolved[2].map { [$0] } ?? fallback.filter(\.hoverOnly)
+            }
+            if chosen.contains(.feed), let feedName {
+                shown = bound(shown, to: feedName, identity: rows[.feed]?.first)
+            }
+            if dormantUntilCurrent.contains(key) { shown = shown.filter { $0.isCurrent(at: now) } }
+            readings += shown
+            statuses[key] = status
+        }
+        return MergedUsage(readings: readings, statuses: statuses)
+    }
+
+    private static func bound(_ readings: [UsageReading], to name: String,
+                              identity: UsageReading?) -> [UsageReading] {
+        let id = feedAccountID(for: name)
+        // A cached feed row keeps its own casing, and local rows must group with it.
+        let known = identity.flatMap { $0.account?.caseInsensitiveCompare(id) == .orderedSame ? $0 : nil }
+        let account = known?.account ?? id
+        let base = known.map(baseLabel) ?? feedDisplayName(for: name)
+        return readings.map { reading in
+            if reading.isFromFeed, reading.account == account { return reading }
+            return reading.boundToFeed(label: windowLabel(reading, base: base), provider: identity?.provider ?? reading.provider, account: account,
+                                       isAnthropic: identity?.isAnthropicFeedAccount ?? reading.isAnthropicFeedAccount)
+        }
+    }
+
+    /// Reads Claude's weekly and five-hour numbers T3 Code logged on this Mac.
+    static func fetchT3Logs(reader: T3ProviderLogReader) async -> ReadResult {
+        let result = await Task.detached(priority: .utility) { reader.read() }.value
+        guard case .reading(let observation) = result else { return .unavailable }
+        return .readings(t3Readings(from: observation))
+    }
+
+    /// A log's tail can hold a newer event for one window alone, so the other windows keep their last current reading.
+    static func t3Readings(after result: ReadResult, previous: [UsageReading], now: Date = Date()) -> [UsageReading] {
+        guard case .readings(let readings) = result else { return previous }
+        return freshestWindows(cached: previous, fresh: readings, at: now)
+    }
+
+    static func t3Readings(from observation: T3ProviderLogReader.Observation) -> [UsageReading] {
+        var readings: [UsageReading] = []
+        if let window = observation.fiveHour {
+            readings.append(UsageReading(label: "Claude 5h", provider: .claude, duration: 5 * 3600, used: window.used,
+                                         resetsAt: window.resetsAt, observedAt: window.observedAt, stateIsOK: true,
+                                         account: claudeAccount))
+        }
+        if let window = observation.sevenDay {
+            readings.append(UsageReading(label: "Claude", provider: .claude, duration: 7 * 86400, used: window.used,
+                                         resetsAt: window.resetsAt, observedAt: window.observedAt, stateIsOK: true,
+                                         account: claudeAccount, isWeekly: true))
+        } else {
+            readings.append(.empty("Claude", provider: .claude, duration: 7 * 86400, account: claudeAccount))
+        }
+        if let window = observation.fable {
+            readings.append(UsageReading(label: "Claude Fable", provider: .claude, duration: 7 * 86400,
+                                         used: window.used, resetsAt: window.resetsAt, observedAt: window.observedAt,
+                                         stateIsOK: true, hoverOnly: true, account: claudeAccount))
+        }
+        return readings
     }
 
     /// Lean providers stay hidden until the feed carries a current reading for them.
@@ -1453,18 +1866,6 @@ enum UsageClient {
 
     private static func latestObservation(in readings: [UsageReading]) -> Date? {
         readings.compactMap { $0.stateIsOK ? $0.observedAt : nil }.max()
-    }
-
-    static func feedCoversAntigravity(url: URL?, names: [String]) -> Bool {
-        url != nil && names.contains { ["gemini", "antigravity"].contains($0.lowercased()) }
-    }
-
-    static func feedCoversClaude(url: URL?, names: [String]) -> Bool {
-        url != nil && names.contains { $0.lowercased() == claudeAccount }
-    }
-
-    static func feedCoversCodex(url: URL?, names: [String]) -> Bool {
-        url != nil && names.contains { $0.lowercased() == codexAccount }
     }
 
     static func codexReadings(after result: ReadResult, previous: [UsageReading],
@@ -1623,10 +2024,8 @@ enum UsageClient {
         return previous
     }
 
-    static func fetchAntigravity(at path: String? = nil, timeout: Duration = .seconds(15),
-                                 defaults: UserDefaults = .standard) async -> ReadResult {
-        guard !feedCoversAntigravity(url: feedURL(in: defaults), names: feedAccountNames(in: defaults)),
-              !Task.isCancelled else { return .unavailable }
+    static func fetchAntigravity(at path: String? = nil, timeout: Duration = .seconds(15)) async -> ReadResult {
+        guard !Task.isCancelled else { return .unavailable }
         let run = OSAllocatedUnfairLock(initialState: Subprocess.Run())
         return await withTaskCancellationHandler {
             await Task.detached(priority: .utility) { () -> ReadResult in
@@ -1784,47 +2183,70 @@ enum UsageClient {
         name.lowercased() == claudeAccount ? claudeAccount : "feed:\(name)"
     }
 
+    private static func feedDisplayName(for name: String) -> String {
+        switch name.lowercased() {
+        case claudeAccount: "Claude"
+        case codexAccount: "Codex"
+        case "grok": "Grok"
+        case "deepseek": "DeepSeek"
+        case "openrouter": "OpenRouter"
+        default: name
+        }
+    }
+
     private static func readings(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
         feedRows(from: accounts, name: name, alias: alias, now: now).map { $0.markedFromFeed() }
     }
 
-    private static func feedRows(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
-        let account = accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
+    private static func feedAccount(in accounts: [FeedAccount], name: String, alias: String?) -> FeedAccount? {
+        accounts.first { $0.name?.caseInsensitiveCompare(name) == .orderedSame }
             ?? alias.flatMap { alias in accounts.first { $0.name?.caseInsensitiveCompare(alias) == .orderedSame } }
-        let provider: UsageReading.Provider
-        let displayName: String
-        switch name.lowercased() {
-        case claudeAccount:
-            provider = account?.color.map { .feed(colorHex: $0) } ?? .claude
-            displayName = "Claude"
-        case codexAccount:
-            provider = .codex
-            displayName = "Codex"
-        case "gemini", "antigravity":
-            provider = .gemini
-            displayName = name
-        case "grok":
-            provider = .grok
-            displayName = "Grok"
-        case "deepseek":
-            provider = .deepseek
-            displayName = "DeepSeek"
-        case "openrouter":
-            provider = .openrouter
-            displayName = "OpenRouter"
-        default:
-            provider = .feed(colorHex: account?.color)
-            displayName = name
-        }
+    }
+
+    private static func feedRows(from accounts: [FeedAccount], name: String, alias: String? = nil, now: Date) -> [UsageReading] {
+        let account = feedAccount(in: accounts, name: name, alias: alias)
+        let provider = feedProvider(for: name, color: account?.color)
+        let displayName = feedDisplayName(for: name)
         let accountID = feedAccountID(for: name)
         guard let account else {
             return [UsageReading.empty(displayName, provider: provider, account: accountID,
                                        isAnthropicFeedAccount: provider == .claude)]
         }
-        let isAnthropic = name.lowercased() == claudeAccount
-            || account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
+        let rows = slottedWindows(of: account, name: name, now: now).sorted { $0.key < $1.key }.map(\.value.reading)
+        // A Fable window never takes the place of a reading the account would show
+        // without it: with no five-hour and no weekly window the account keeps its
+        // one empty meter, and the Fable row follows it in the hover card only.
+        guard rows.contains(where: { !$0.hoverOnly }) else {
+            return [UsageReading.empty(displayName, provider: provider, account: accountID, bankedResets: account.resets,
+                                       isAnthropicFeedAccount: isAnthropic(account, name: name),
+                                       telemetry: account.telemetry)] + rows
+        }
+        return rows
+    }
+
+    private static func isAnthropic(_ account: FeedAccount, name: String) -> Bool {
+        name.lowercased() == claudeAccount || account.maker?.caseInsensitiveCompare("Anthropic") == .orderedSame
+    }
+
+    private static func feedProvider(for name: String, color: String?) -> UsageReading.Provider {
+        switch name.lowercased() {
+        case claudeAccount: color.map { .feed(colorHex: $0) } ?? .claude
+        case codexAccount: .codex
+        case "gemini", "antigravity": .gemini
+        case "grok": .grok
+        case "deepseek": .deepseek
+        case "openrouter": .openrouter
+        default: .feed(colorHex: color)
+        }
+    }
+
+    /// The feed window that fills each slot of the account, with its reading; the first current one wins a slot.
+    private static func slottedWindows(of account: FeedAccount, name: String,
+                                       now: Date) -> [Int: (window: FeedWindow, reading: UsageReading)] {
+        let provider = feedProvider(for: name, color: account.color)
+        let displayName = feedDisplayName(for: name)
         let observedAt = UsageDate.parse(account.at)
-        var rowsByOrder: [Int: UsageReading] = [:]
+        var slots: [Int: (window: FeedWindow, reading: UsageReading)] = [:]
         for window in account.windows ?? [] {
             let order: Int
             switch window.label?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -1850,21 +2272,13 @@ enum UsageClient {
                                    resetsAt: UsageDate.parse(window.resetsAt),
                                    observedAt: UsageDate.parse(window.measuredAt) ?? observedAt,
                                    stateIsOK: account.state == "ok", hoverOnly: order == 2,
-                                   account: accountID, isWeekly: order == 1, bankedResets: account.resets,
-                                   isAnthropicFeedAccount: isAnthropic, series: UsageSamplePoint.points(window.series),
-                                   telemetry: account.telemetry)
-            if let prior = rowsByOrder[order], prior.isCurrent(at: now) || !row.isCurrent(at: now) { continue }
-            rowsByOrder[order] = row
+                                   account: feedAccountID(for: name), isWeekly: order == 1, bankedResets: account.resets,
+                                   isAnthropicFeedAccount: isAnthropic(account, name: name),
+                                   series: UsageSamplePoint.points(window.series), telemetry: account.telemetry)
+            if let prior = slots[order], prior.reading.isCurrent(at: now) || !row.isCurrent(at: now) { continue }
+            slots[order] = (window, row)
         }
-        let rows = rowsByOrder.sorted { $0.key < $1.key }.map(\.value)
-        // A Fable window never takes the place of a reading the account would show
-        // without it: with no five-hour and no weekly window the account keeps its
-        // one empty meter, and the Fable row follows it in the hover card only.
-        guard rows.contains(where: { !$0.hoverOnly }) else {
-            return [UsageReading.empty(displayName, provider: provider, account: accountID, bankedResets: account.resets,
-                                       isAnthropicFeedAccount: isAnthropic, telemetry: account.telemetry)] + rows
-        }
-        return rows
+        return slots
     }
 
     private static func claudeReading(
@@ -2213,7 +2627,7 @@ struct FeedAccount: Codable {
     /// A color that is not a string decodes as absent so one odd account
     /// never keeps the rest of the feed from decoding.
     let color: String?
-    let windows: [FeedWindow]?
+    fileprivate(set) var windows: [FeedWindow]?
     let resets: [BankedReset]?
     /// Optional verdict, machine split and draw guard; kept with the cached feed.
     let telemetry: AccountTelemetry?
@@ -2254,11 +2668,18 @@ struct FeedWindow: Codable {
     let used: Double?
     let resetsAt: String?
     let durationMins: Double?
-    let measuredAt: String?
+    private(set) var measuredAt: String?
     /// Optional measured points, each `[unixSeconds, usedPercent]`; absent in feeds that send none.
     let series: [[Double]]?
 
     private enum CodingKeys: String, CodingKey { case label, used, resetsAt, durationMins, measuredAt, series }
+
+    /// This window with its own valid measurement time, else its account's, so it can move to a newer account entry.
+    fileprivate func dated(orAt at: String?) -> FeedWindow {
+        var copy = self
+        if UsageDate.parse(measuredAt) == nil { copy.measuredAt = at }
+        return copy
+    }
 
     fileprivate init(label: String, used: Double, resetsAt: String, durationMins: Double, measuredAt: String?,
                      series: [[Double]]? = nil) {
