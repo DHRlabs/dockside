@@ -242,6 +242,7 @@ final class BubblePanel: NSPanel {
     var onOpenSparkSettings: (() -> Void)?
     let usageHistory: UsageHistory
     private var historyFeed: String?
+    private var historyClaudeOrganizationID: String?
     private var lastSparkSampleTime: Date?
     private var closeTimer: Timer?
     private var location: DockLocation?
@@ -285,11 +286,13 @@ final class BubblePanel: NSPanel {
     }
 
     /// `feed` names where the readings came from (the usage feed URL, or nil for this Mac's own pollers);
-    /// the saved history is bound to a hash of it.
-    func update(_ readings: [UsageReading], feed: String? = nil) {
+    /// `claudeOrganizationID` is the organization the Claude account follows. The saved history is bound to a
+    /// hash of both.
+    func update(_ readings: [UsageReading], feed: String? = nil, claudeOrganizationID: String? = nil) {
         self.readings = readings
         bubbleReadings = readings.filter { !$0.hoverOnly }
         historyFeed = feed
+        historyClaudeOrganizationID = claudeOrganizationID
         recordHistory(readings)
         updateContents()
     }
@@ -299,13 +302,13 @@ final class BubblePanel: NSPanel {
             for (fable, reading) in [(false, group.weekly), (true, group.fable)] {
                 guard let reading, reading.isCurrent(at: now), let used = reading.used, let reset = reading.resetsAt,
                       let duration = reading.duration else { continue }
+                let source = UsageHistory.sourceID(historyFeed, fromFeed: reading.usesFeedHistory, account: group.key,
+                                                   claudeOrganizationID: historyClaudeOrganizationID)
                 usageHistory.record(account: group.key, fable: fable, used: used, resetsAt: reset, duration: duration,
-                                    source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed), at: now)
+                                    source: source, at: now)
                 if let series = reading.series, !series.isEmpty {
                     usageHistory.mergeSeries(account: group.key, fable: fable, points: series, resetsAt: reset,
-                                             duration: duration,
-                                             source: UsageHistory.sourceID(historyFeed, fromFeed: reading.isFromFeed),
-                                             at: now)
+                                             duration: duration, source: source, at: now)
                 }
             }
         }
@@ -389,7 +392,7 @@ final class BubblePanel: NSPanel {
     private func updateContents() {
         bubbleView.update(bubbleReadings, spark: liveSpark)
         hoverCard.update(readings, spark: liveSpark, sparkSamples: sparkSamples(), history: usageHistory,
-                         feed: historyFeed)
+                         feed: historyFeed, claudeOrganizationID: historyClaudeOrganizationID)
         if let location {
             let previousFrame = frame
             place(leftOf: location)
@@ -489,7 +492,7 @@ final class BubblePanel: NSPanel {
         bubbleView.refreshUsageDisplay()
         if hoverCard.isVisible, let location {
             hoverCard.update(readings, spark: liveSpark, sparkSamples: sparkSamples(), history: usageHistory,
-                             feed: historyFeed)
+                             feed: historyFeed, claudeOrganizationID: historyClaudeOrganizationID)
             placeHoverCard(at: location)
         }
         scheduleUsageDisplayRefresh()
@@ -552,7 +555,7 @@ final class BubblePanel: NSPanel {
     private func showHoverCard() {
         guard isVisible, let location else { return }
         hoverCard.update(readings, spark: liveSpark, sparkSamples: sparkSamples(), history: usageHistory,
-                         feed: historyFeed)
+                         feed: historyFeed, claudeOrganizationID: historyClaudeOrganizationID)
         placeHoverCard(at: location)
         hoverCard.show()
     }

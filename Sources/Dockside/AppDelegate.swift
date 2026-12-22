@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var screensAsleep = false
     private var dockState: DockState = .unavailable
+    private var sourceStatus: UsageSourceSnapshot?
 
     private static let loginRegistrationAttemptedKey = "DocksideLoginRegistrationAttempted"
     private static let launchAtLoginKey = "DocksideLaunchAtLogin"
@@ -45,9 +46,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usagePoller = UsagePoller(onSpark: { [weak self] status in
             self?.panel.updateSpark(status)
             self?.settingsWindow?.syncSparkRows()
+        }, onSourceStatus: { [weak self] snapshot in
+            self?.sourceStatus = snapshot
+            self?.settingsWindow?.sourceStatusChanged()
         }) { [weak self] readings in
             guard let self else { return }
-            self.panel.update(readings, feed: UsageClient.feedURL(in: self.settings.defaults)?.absoluteString)
+            self.panel.update(readings, feed: UsageClient.feedURL(in: self.settings.defaults)?.absoluteString,
+                              claudeOrganizationID: UsageClient.claudeOrganizationID(in: self.settings.defaults))
         }
         systemStatsPoller = SystemStatsPoller { [weak self] reading in
             self?.stripPanel.updateStats(reading)
@@ -171,6 +176,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.setOpenAtLogin(enabled) ?? false
             }, reportedLanes: { [weak self] in
                 self?.panel.sparkReportedLanes
+            }, sourceStatus: { [weak self] in
+                self?.sourceStatus
             })
         }
         settingsWindow?.open(section: section)
