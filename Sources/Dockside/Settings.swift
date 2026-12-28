@@ -634,7 +634,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         let controls = NSStackView(views: [slider, value])
         controls.spacing = 8
         controls.alignment = .centerY
-        let note = caption("Length of the Spark tok/s chart (30 min default, up to 2 hr).")
+        let note = caption("Length of the Spark tok/s chart (\(DocksideSettings.historyShort(DocksideSettings.sparkHistoryDefault)) default, up to \(DocksideSettings.historyShort(DocksideSettings.sparkHistoryRange.upperBound))).")
         let group = NSStackView(views: [row("Spark History", controls), note])
         group.orientation = .vertical
         group.alignment = .leading

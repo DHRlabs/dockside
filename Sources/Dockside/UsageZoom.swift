@@ -1263,7 +1263,8 @@ extension UsageOverlayView {
         drawSparkStackChart(sparkSamples, now: now, top: top,
                             in: NSRect(x: plot.x0, y: plot.y0, width: plot.x1 - plot.x0, height: plot.y1 - plot.y0),
                             decodeFill: status.hasActiveDecodeFields ? 0.22 : 0.15, palette: palette, window: window,
-                            levels: [], gapAfter: status.hasActiveDecodeFields ? 90 : nil, live: live)
+                            levels: [], gapAfter: status.hasActiveDecodeFields ? 90 : nil,
+                            live: status.chartPoint(at: now) != nil)
         let active = sparkSamples.compactMap { sample -> (at: Date, point: SparkPoint)? in
             guard let point = sample.value, (0...window).contains(now.timeIntervalSince(sample.at)) else { return nil }
             return (sample.at, point)
@@ -1326,13 +1327,13 @@ extension UsageOverlayView {
             (current ? (decoding ? palette.spark : palette.amber) : palette.secondary).setFill()
             dot.fill()
             stroke(dot, color: palette.primary, width: 1)
-            // Keep a small prefill impact visible when the 8pt latest decode dot would otherwise cover it.
+            // Keep a small prefill impact visible when the 8pt latest decode dot or baseline would otherwise hide it.
             if decoding, last.point.prefillImpact > 0 {
                 let amberY = plot.y(last.point.prefillImpact / top)
                 if plot.y1 - max(amberY, center.y + 4.5) < 2 {
-                    let capCenter = NSPoint(x: center.x - 6.5, y: min(plot.y1 - 2.2, center.y + 3.8))
-                    let cap = NSBezierPath(ovalIn: NSRect(x: capCenter.x - 2.2, y: capCenter.y - 2.2,
-                                                          width: 4.4, height: 4.4))
+                    let capY = min(plot.y1 - 2.2, amberY)
+                    let capX = abs(capY - center.y) < 7 ? center.x - 6.5 : center.x
+                    let cap = NSBezierPath(ovalIn: NSRect(x: capX - 2.2, y: capY - 2.2, width: 4.4, height: 4.4))
                     palette.amber.setFill()
                     cap.fill()
                 }

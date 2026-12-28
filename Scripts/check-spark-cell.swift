@@ -1306,25 +1306,29 @@ private func checkStackedChart(
             check(isoMixedAmber > 0,
                   "3-col 2h overview at 2x preserves isolated middle mixed reading (\(scheme)): amber=\(isoMixedAmber)")
 
-            let isolatedDecode = [
-                SparkSample(at: at(-630), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                SparkSample(at: at(-615), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                SparkSample(at: at(-600), value: SparkPoint(decode: 90)),
-                SparkSample(at: at(-585), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                SparkSample(at: at(-570), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8))
-            ]
-            let isoDecHover = sampleHover(isolatedDecode, status: now, minutes: 120, threeColumn: true)
-            let isoDecPlot = overviewPlot(isoDecHover)
-            let isoDecImg = render(isoDecHover.card, dark: dark, scale: 2)
-            let isoDecX = isoDecPlot.maxX - isoDecPlot.width * 600 / 7200
-            let isoDecGreen = stride(from: isoDecX - 1, through: isoDecX + 1, by: 0.5).reduce(0) { total, x in
-                total + layerRows(isoDecImg, column: x, in: (isoDecPlot.minY - 2)...(isoDecPlot.maxY + 2)).green.count
+            // Isolated middle 40 tok/s decode surrounded by 78.8 prefill at 15s spacing on 3-col 2h overview at 2x Retina
+            // stays clearly visible across 7 timestamp offsets (amber never paints over green).
+            for shift in [0.0, -2.0, -4.0, -6.0, -8.0, -10.0, -12.0] {
+                let isolatedDecode = [
+                    SparkSample(at: at(-630 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-615 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-600 + shift), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-585 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-570 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8))
+                ]
+                let isoDecHover = sampleHover(isolatedDecode, status: now, minutes: 120, threeColumn: true)
+                let isoDecPlot = overviewPlot(isoDecHover)
+                let isoDecImg = render(isoDecHover.card, dark: dark, scale: 2)
+                let isoDecX = isoDecPlot.maxX - isoDecPlot.width * (600 - shift) / 7200
+                let isoDecGreen = stride(from: isoDecX - 1, through: isoDecX + 1, by: 0.5).reduce(0) { total, x in
+                    total + layerRows(isoDecImg, column: x, in: (isoDecPlot.minY - 2)...(isoDecPlot.maxY + 2)).green.count
+                }
+                check(isoDecGreen > 0,
+                      "3-col 2h overview at 2x (shift \(shift)s) preserves isolated 40 tok/s decode over prefill (\(scheme)): green=\(isoDecGreen)")
             }
-            check(isoDecGreen > 0,
-                  "3-col 2h overview at 2x preserves isolated middle decode reading (\(scheme)): green=\(isoDecGreen)")
         }
 
-        // Small-impact single mixed point (both historical and latest) preserves visible amber above green.
+        // Small-impact single mixed point (both historical and latest) preserves visible amber below green.
         do {
             let smallImpact = SparkPoint(decode: 60, prefill: 30, prefillImpact: 3.5)
             let isolated = [
@@ -1385,6 +1389,20 @@ private func checkStackedChart(
             let tinyRows = latest(render(tinyHover.card, dark: dark, scale: 2), around: ly1)
             check(tinyRows.amber > 4,
                   "A tiny latest mixed reading keeps an amber mark beside its dot (\(scheme)): \(tinyRows.amber)")
+
+            // A high decode with tiny impact anchors its amber mark on the bottom boundary, not floating up by the decode dot.
+            let highDecodeTinyImpact = [latestSmall[0], latestSmall[1],
+                                        SparkSample(at: at(0), value: SparkPoint(decode: 60, prefill: 12, prefillImpact: 1.5))]
+            let highTinyHover = sampleHover(highDecodeTinyImpact, status: now, minutes: 30)
+            highTinyHover.card.zoomTo(.spark)
+            highTinyHover.card.frame.size = highTinyHover.card.fit(maxWidth: 644)
+            let highTinyImg = render(highTinyHover.card, dark: dark, scale: 2)
+            let highDotY = ly1 - (ly1 - ly0) * CGFloat(61.5 / 360.0)
+            let highBaseRows = latest(highTinyImg, around: ly1)
+            let highNearDotRows = latest(highTinyImg, around: highDotY + 3)
+            check(highBaseRows.amber > 4 && highNearDotRows.amber == 0,
+                  "Tiny impact under a high latest decode anchors amber at the bottom, not beside the decode dot (\(scheme)): "
+                  + "baseAmber=\(highBaseRows.amber) nearDotAmber=\(highNearDotRows.amber)")
         }
 
         // Sharp zero ramps: only against a break, never at an open end, and never in the figures or tooltip.
@@ -1408,6 +1426,117 @@ private func checkStackedChart(
             check(open.isEmpty && !ended.isEmpty && !offline.isEmpty,
                   "A live run does not drop to zero; an ended or offline one does (\(scheme)): "
                   + "\(open.count) \(ended.count) \(offline.count)")
+
+            // Fresh live prefill-only samples (aged 30s and 15s) do NOT falsely ramp down to zero on overview or zoom.
+            let livePrefillStatus = reading(0, decode: 0, prefill: 675.6, phase: "prefilling", split: measured)
+            let prefillRun = [
+                SparkSample(at: at(-30), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                SparkSample(at: at(-15), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8))
+            ]
+            let livePrefillHover = sampleHover(prefillRun, status: livePrefillStatus, minutes: 15)
+            let lpPlot = overviewPlot(livePrefillHover)
+            let lpX = lpPlot.maxX - lpPlot.width * 11 / 900
+            let lpOverviewAmber = layerRows(render(livePrefillHover.card, dark: dark, scale: 2),
+                                            column: lpX, in: (lpPlot.minY - 2)...(lpPlot.maxY + 2)).amber
+            let (lpZoomImg, lpZoomChart) = zoom(livePrefillHover)
+            let lpzx0 = lpZoomChart.minX + 34, lpzx1 = lpZoomChart.maxX - 10
+            let lpzy0 = lpZoomChart.minY + 16, lpzy1 = lpZoomChart.maxY - 20
+            // Scan below the 8pt latest amber dot (at 78.8/100 height) down to baseline so the dot itself is excluded.
+            let lpDotY = lpzy1 - (lpzy1 - lpzy0) * CGFloat(78.8 / 100.0)
+            let lpZoomAmber = layerRows(lpZoomImg, column: lpzx1 - (lpzx1 - lpzx0) * 11 / 900,
+                                        in: (lpDotY + 10)...(lpzy1 - 1)).amber
+            let idlePrefillHover = sampleHover(prefillRun + [SparkSample(at: at(-5), value: nil)],
+                                               status: livePrefillStatus, minutes: 15)
+            let ipPlot = overviewPlot(idlePrefillHover)
+            let ipX = ipPlot.maxX - ipPlot.width * 11 / 900
+            let ipOverviewAmber = layerRows(render(idlePrefillHover.card, dark: dark, scale: 2),
+                                            column: ipX, in: (ipPlot.minY - 2)...(ipPlot.maxY + 2)).amber
+            let (ipZoomImg, ipZoomChart) = zoom(idlePrefillHover)
+            let ipzx0 = ipZoomChart.minX + 34, ipzx1 = ipZoomChart.maxX - 10
+            let ipzy0 = ipZoomChart.minY + 16, ipzy1 = ipZoomChart.maxY - 20
+            let ipDotY = ipzy1 - (ipzy1 - ipzy0) * CGFloat(78.8 / 100.0)
+            let ipZoomAmber = layerRows(ipZoomImg, column: ipzx1 - (ipzx1 - ipzx0) * 11 / 900,
+                                        in: (ipDotY + 10)...(ipzy1 - 1)).amber
+            check(lpOverviewAmber.isEmpty && lpZoomAmber.isEmpty && !ipOverviewAmber.isEmpty && !ipZoomAmber.isEmpty,
+                  "Live prefill-only run (30s, 15s) does not ramp to zero; an ended prefill run does (\(scheme)): "
+                  + "overview=\(lpOverviewAmber.count) zoom=\(lpZoomAmber.count) "
+                  + "endedOverview=\(ipOverviewAmber.count) endedZoom=\(ipZoomAmber.count)")
+
+            // Two-hour 2x Retina chart with 80 tok/s readings aged 650, 591, 500, 420s (91s gap):
+            // zero green/amber pixels at the gap midpoint AND zero pixels painted below baseline.
+            let twoHourBreaks = [
+                SparkSample(at: at(-650), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-591), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-500), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-420), value: SparkPoint(decode: 80))
+            ]
+            for threeColumn in [true, false] {
+                let thHover = sampleHover(twoHourBreaks, status: now, minutes: 120, threeColumn: threeColumn)
+                let thPlot = overviewPlot(thHover)
+                let thImg = render(thHover.card, dark: dark, scale: 2)
+                let thMidX = thPlot.maxX - thPlot.width * 545.5 / 7200
+                let thMid = layerRows(thImg, column: thMidX, in: (thPlot.minY - 2)...(thPlot.maxY + 4))
+                let belowBase = stride(from: thPlot.minX, through: thPlot.maxX, by: 0.5).reduce(0) { total, x in
+                    let rows = layerRows(thImg, column: x, in: thPlot.maxY...(thPlot.maxY + 4))
+                    return total + rows.green.count + rows.amber.count
+                }
+                check(thMid.green.isEmpty && thMid.amber.isEmpty && belowBase == 0,
+                      "2h overview (3col=\(threeColumn)) at 2x keeps 91s gap midpoint empty and nothing below base (\(scheme)): "
+                      + "midGreen=\(thMid.green.count) midAmber=\(thMid.amber.count) belowBase=\(belowBase)")
+            }
+            let thZoomHover = sampleHover(twoHourBreaks, status: now, minutes: 120)
+            thZoomHover.card.zoomTo(.spark)
+            thZoomHover.card.frame.size = thZoomHover.card.fit(maxWidth: 644)
+            let thZoomChart = thZoomHover.card.zoomChart(.spark)
+            let thZoomImg = render(thZoomHover.card, dark: dark, scale: 2)
+            let thzx0 = thZoomChart.minX + 34, thzx1 = thZoomChart.maxX - 10
+            let thzy0 = thZoomChart.minY + 16, thzy1 = thZoomChart.maxY - 20
+            let thzMid = layerRows(thZoomImg, column: thzx1 - (thzx1 - thzx0) * 545.5 / 7200, in: (thzy0 - 2)...(thzy1 + 4))
+            let thzBelowBase = stride(from: thzx0, through: thzx1, by: 0.5).reduce(0) { total, x in
+                let rows = layerRows(thZoomImg, column: x, in: thzy1...(thzy1 + 4))
+                return total + rows.green.count + rows.amber.count
+            }
+            check(thzMid.green.isEmpty && thzMid.amber.isEmpty && thzBelowBase == 0,
+                  "2h zoom at 2x keeps 91s gap midpoint empty and nothing below base (\(scheme)): "
+                  + "midGreen=\(thzMid.green.count) midAmber=\(thzMid.amber.count) belowBase=\(thzBelowBase)")
+
+            // Explicit idle/nil timestamps 3s away from decode are never crossed by rising or falling ramps.
+            let risingExplicit = sampleHover([
+                SparkSample(at: at(-890), value: nil),
+                SparkSample(at: at(-887), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-872), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-700), value: nil)
+            ], status: now, minutes: 15)
+            let rePlot = overviewPlot(risingExplicit)
+            let reImg = render(risingExplicit.card, dark: dark, scale: 2)
+            let reAtGap = layerRows(reImg, column: rePlot.maxX - rePlot.width * 890 / 900,
+                                    in: (rePlot.minY - 2)...(rePlot.maxY + 2)).green
+            let rePastGap = layerRows(reImg, column: rePlot.maxX - rePlot.width * 893 / 900,
+                                      in: (rePlot.minY - 2)...(rePlot.maxY + 2)).green
+            let reEdge = layerRows(reImg, column: rePlot.minX + 0.75,
+                                   in: (rePlot.minY - 2)...(rePlot.maxY + 2)).green
+            let reDecode = layerRows(reImg, column: rePlot.maxX - rePlot.width * 887 / 900,
+                                     in: (rePlot.minY - 2)...(rePlot.maxY + 2)).green
+            check(reAtGap.isEmpty && rePastGap.isEmpty && reEdge.isEmpty && !reDecode.isEmpty,
+                  "Rising ramp never crosses explicit nil gap at 890s or holds flat to left edge (\(scheme)): "
+                  + "atGap=\(reAtGap.count) pastGap=\(rePastGap.count) edge=\(reEdge.count) decode=\(reDecode.count)")
+
+            let fallingExplicit = sampleHover([
+                SparkSample(at: at(-315), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-300), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-297), value: nil)
+            ], status: now, minutes: 15)
+            let fePlot = overviewPlot(fallingExplicit)
+            let feImg = render(fallingExplicit.card, dark: dark, scale: 2)
+            let feDecode = layerRows(feImg, column: fePlot.maxX - fePlot.width * 300 / 900,
+                                     in: (fePlot.minY - 2)...(fePlot.maxY + 2)).green
+            let feAtGap = layerRows(feImg, column: fePlot.maxX - fePlot.width * 297 / 900,
+                                    in: (fePlot.minY - 2)...(fePlot.maxY + 2)).green
+            let fePastGap = layerRows(feImg, column: fePlot.maxX - fePlot.width * 294 / 900,
+                                      in: (fePlot.minY - 2)...(fePlot.maxY + 2)).green
+            check(!feDecode.isEmpty && feAtGap.isEmpty && fePastGap.isEmpty,
+                  "Falling ramp never crosses explicit nil gap at 297s (\(scheme)): "
+                  + "decode=\(feDecode.count) atGap=\(feAtGap.count) pastGap=\(fePastGap.count)")
 
             let edgeHover = run([890, 875, 860, 845], then: [700], status: now)
             let edgePlot = overviewPlot(edgeHover)
@@ -1555,6 +1684,41 @@ private func checkStackedChart(
                     check(!frame.intersects(dotRect),
                           "Oversized tooltip \(frame) clears scrub dot \(dotRect) (\(scheme))")
                 }
+            }
+            // Extreme 1M rates on a 15m chart scrubbed at age 482s with a 9-row tooltip still clear both scrub dots.
+            let extremeStatus = reading(0, decode: 1_000_000, prefill: 1_000_000, phase: "mixed",
+                                        split: split(1_000_000, 1_000_000, 1_000_000, 35, 1_000_000, -10, 182_400))
+            let extremePoint = SparkPoint(decode: 1_000_000, prefill: 1_000_000, prefillImpact: 350_000)
+            let extremeHover = sampleHover([SparkSample(at: at(-482), value: extremePoint)],
+                                           status: extremeStatus, minutes: 15)
+            extremeHover.card.zoomTo(.spark)
+            extremeHover.card.frame.size = extremeHover.card.fit(maxWidth: 644)
+            let extremeChart = extremeHover.card.zoomChart(.spark)
+            let ex0 = extremeChart.minX + 34, ex1 = extremeChart.maxX - 10
+            let extremePt = NSPoint(x: ex1 - (ex1 - ex0) * CGFloat(482.0 / 900), y: extremeChart.midY)
+            let extremeTip = extremeHover.card.sparkScrub(extremeStatus,
+                                                          figures: extremeHover.card.sparkFigures(now: at(0)),
+                                                          in: extremeChart, at: extremePt, now: at(0), palette: palette)
+            check(extremeTip != nil && extremeTip!.dots.count == 2 && extremeTip!.lines.count >= 9,
+                  "1M-rate 15m scrub produces 9+ row tooltip with both dots (\(scheme)): "
+                  + "lines=\(extremeTip?.lines.count ?? 0) dots=\(extremeTip?.dots.count ?? 0)")
+            if let extremeTip {
+                let frame = chartTooltipFrame(extremeTip.lines, at: extremeTip.x,
+                                              avoiding: extremeHover.card.scrubAvoidRange(extremeTip),
+                                              avoidingY: extremeHover.card.scrubAvoidYRange(extremeTip), in: extremeChart)
+                for dot in extremeTip.dots {
+                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
+                    check(!frame.intersects(dotRect),
+                          "1M-rate 9-row tooltip \(frame) clears scrub dot \(dotRect) at age 482s (\(scheme))")
+                }
+                extremeHover.card.scrub = extremePt
+                let extremeRendered = render(extremeHover.card, dark: dark)
+                let exGreen = pixel(extremeRendered, extremeTip.dots[0].point.x, extremeTip.dots[0].point.y)
+                let exAmber = pixel(extremeRendered, extremeTip.dots[1].point.x, extremeTip.dots[1].point.y)
+                check(exGreen.greenComponent > exGreen.redComponent + 0.1
+                      && exAmber.redComponent > exAmber.greenComponent + 0.1,
+                      "Rendered 1M-rate tooltip at 482s leaves both dots visible (\(scheme)): "
+                      + "green=\(exGreen) amber=\(exAmber)")
             }
         }
     }

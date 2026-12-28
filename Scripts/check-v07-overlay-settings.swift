@@ -1228,7 +1228,7 @@ private enum OverlaySettingsCheck {
         panel.place(leftOf: dock)
         panel.setSparkDisplay(lanes: 0, historyMinutes: 30)
 
-        // Spark History: -30 min by default, up to -2 hr, with every sample kept in a 600-sample buffer.
+        // Spark History: -15 min by default, up to -2 hr, with every sample kept in a 600-sample buffer.
         precondition(UsageOverlayView.axisLabel(30) == "−30 min" && UsageOverlayView.axisLabel(120) == "−2 hr"
                      && UsageOverlayView.axisLabel(75) == "−1h 15m" && UsageOverlayView.axisLabel(15) == "−15 min")
         let thirty = panel.windowedSpeedSamples(at: now).count
@@ -2738,6 +2738,9 @@ private enum OverlaySettingsCheck {
         precondition(settings.sparkLanes == 0 && settings.sparkHistoryMinutes == 15 && historySlider.integerValue == 15
                      && lanesPicker.titleOfSelectedItem == "Auto" && defaults.object(forKey: DocksideSettings.sparkLanesKey) == nil,
                      "Spark defaults are Auto lanes and 15 minutes")
+        precondition(descendants(content).compactMap { $0 as? NSTextField }
+                        .contains { $0.stringValue.contains("15 min default") },
+                     "The Spark History Settings caption displays 15 min default")
         precondition(!lanesPicker.isEnabled && !lanesStepper.isEnabled && !historySlider.isEnabled,
                      "The Spark rows are disabled while Show Spark is off")
         change(.spark, to: true)
