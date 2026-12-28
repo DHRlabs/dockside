@@ -454,7 +454,7 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
         let image = render(hover.card, dark: dark)
         try write(image, name: "hover-\(scheme)", to: directory)
         let info = hover.card.accessibilityValue() as? String ?? ""
-        check(info.contains(model) && info.contains("8") && info.contains("last 30 minutes"),
+        check(info.contains(model) && info.contains("8") && info.contains("last 15 minutes") && DocksideSettings.sparkHistoryDefault == 15,
               "Spark overlay exposes model, occupancy and its minute history (\(scheme))")
         hover.card.sparkMinutes = 120
         hover.update([readings[3]], spark: eight, sparkSamples: samples)
@@ -993,6 +993,7 @@ private func checkResetsNullsAndCounts(url: URL, session: URLSession?, in direct
         check(samples(panel) == [40, nil, 60], "A zero speed with a lane running is a gap: \(samples(panel))")
         let card = panel.checkCard
         card.now = base
+        card.sparkMinutes = 30
         card.zoomTo(.spark)
         card.frame.size = card.fit(maxWidth: 644)
         let chart = card.zoomChart(.spark)
@@ -1022,7 +1023,7 @@ private func layerRows(_ image: NSBitmapImageRep, column: CGFloat, in rows: Clos
     return (amber, green)
 }
 
-/// Columns of an image where a tall amber run sits directly on a green one, with green's share of the two.
+/// Columns of an image where a green run sits directly on a tall amber one, with green's share of the two.
 private func stackedColumns(_ image: NSBitmapImageRep) -> [Double] {
     stride(from: 2, to: image.size.width - 2, by: 3).compactMap { x in
         let layers = layerRows(image, column: x, in: 0...(image.size.height - 1))
@@ -1030,11 +1031,11 @@ private func stackedColumns(_ image: NSBitmapImageRep) -> [Double] {
         func runEnd(_ rows: [CGFloat], from start: CGFloat) -> CGFloat {
             rows.reduce(start) { end, row in row > end && row - end <= 1.5 ? row : end }
         }
-        guard let ceiling = layers.amber.first, runEnd(layers.amber, from: ceiling) - ceiling > 12,
-              let join = layers.green.first(where: { $0 > ceiling }) else { return nil }
-        let floor = runEnd(layers.green, from: join)
-        guard floor - join > 6, join - runEnd(layers.amber.filter({ $0 < join }), from: ceiling) <= 2.5 else { return nil }
-        return Double((floor - join) / (floor - ceiling))
+        guard let ceiling = layers.green.first, let join = layers.amber.first(where: { $0 > ceiling }) else { return nil }
+        let floor = runEnd(layers.amber, from: join)
+        guard floor - join > 12, join - ceiling > 6,
+              join - runEnd(layers.green.filter({ $0 < join }), from: ceiling) <= 2.5 else { return nil }
+        return Double((join - ceiling) / (floor - ceiling))
     }
 }
 
@@ -1112,7 +1113,7 @@ private func checkStackedChart(
 
         let tile = stackedColumns(render(steady.card, dark: dark))
         check(tile.count > 20 && tile.allSatisfy { near($0, 29.9 / 108.7, 0.06) },
-              "The tile stacks amber on green, unclipped (\(scheme)): \(tile.count) columns, \(tile.first ?? -1)")
+              "The tile stacks green on amber, unclipped (\(scheme)): \(tile.count) columns, \(tile.first ?? -1)")
 
         let (image, chart) = zoom(steady)
         try write(image, name: "stack-mixed-\(scheme)", to: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -1122,10 +1123,12 @@ private func checkStackedChart(
         check(near(steady.card.sparkStackPeak(now: at(0)), 108.7), "The ceiling covers the stacked total")
         let column = layerRows(image, column: x1 - 100, in: y0...(y1 - 1))
         check(column.amber.count > 100 && column.green.count > 40
-              && abs((column.amber.min() ?? 0) - y(108.7)) < 2 && abs((column.green.max() ?? 0) - y1) < 2
-              && column.amber.max()! < column.green.dropFirst(8).first!,
-              "The zoom puts green on zero and amber on top up to 108.7 (\(scheme)): \(column.amber.min() ?? 0) \(y(108.7))")
-        check(abs((column.green.min() ?? 0) - y(29.9)) < 2, "Green ends at the decode speed on the axis (\(scheme))")
+              && abs((column.green.min() ?? 0) - y(108.7)) < 2 && abs((column.amber.max() ?? 0) - y1) < 2
+              && column.green.max()! < column.amber.dropFirst(8).first!,
+              "The zoom puts amber on zero and green on top up to 108.7 (\(scheme)): \(column.green.min() ?? 0) \(y(108.7))")
+        check(abs((column.amber.min() ?? 0) - y(78.8)) < 2, "Amber ends at the prefill impact on the axis (\(scheme))")
+        let share = ((column.amber.min() ?? 0) - (column.green.min() ?? 0)) / (y1 - (column.green.min() ?? 0))
+        check(near(Double(share), 29.9 / 108.7, 0.03), "Green's share of the zoom stack is decode's (\(scheme)): \(share)")
 
         let figures = steady.card.sparkFigures(now: at(0))
         check(figures?.peak == 29.9 && figures?.low == 29.9 && figures?.last == 29.9,
@@ -1134,8 +1137,8 @@ private func checkStackedChart(
             let scale = CGFloat(image.pixelsWide) / image.size.width
             return image.colorAt(x: Int(x * scale), y: Int(y * scale))!.usingColorSpace(.sRGB)!
         }
-        let dot = pixel(image, x1, y(29.9))
-        check(dot.greenComponent > dot.redComponent + 0.1, "The latest dot sits on the decode curve (\(scheme)): \(dot)")
+        let dot = pixel(image, x1, y(108.7))
+        check(dot.greenComponent > dot.redComponent + 0.1, "The latest dot sits on the green top edge (\(scheme)): \(dot)")
 
         // Prefill alone still draws its chart, with no empty-window message behind it.
         let lone = reading(0, decode: 0, prefill: 30, phase: "prefilling", split: measured)
@@ -1293,7 +1296,7 @@ private func checkStackedChart(
                 SparkSample(at: at(-585), value: SparkPoint(decode: 90)),
                 SparkSample(at: at(-570), value: SparkPoint(decode: 90))
             ]
-            let isoMixedHover = sampleHover(isolatedMixed, status: now, minutes: 120)
+            let isoMixedHover = sampleHover(isolatedMixed, status: now, minutes: 120, threeColumn: true)
             let isoMixedPlot = overviewPlot(isoMixedHover)
             let isoMixedImg = render(isoMixedHover.card, dark: dark, scale: 2)
             let isoMixedX = isoMixedPlot.maxX - isoMixedPlot.width * 600 / 7200
@@ -1310,7 +1313,7 @@ private func checkStackedChart(
                 SparkSample(at: at(-585), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
                 SparkSample(at: at(-570), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8))
             ]
-            let isoDecHover = sampleHover(isolatedDecode, status: now, minutes: 120)
+            let isoDecHover = sampleHover(isolatedDecode, status: now, minutes: 120, threeColumn: true)
             let isoDecPlot = overviewPlot(isoDecHover)
             let isoDecImg = render(isoDecHover.card, dark: dark, scale: 2)
             let isoDecX = isoDecPlot.maxX - isoDecPlot.width * 600 / 7200
@@ -1335,8 +1338,8 @@ private func checkStackedChart(
             let tileX = tilePlot.maxX - tilePlot.width * 600 / 1800
             let tileCol = layerRows(tileImage, column: tileX, in: (tilePlot.minY - 2)...(tilePlot.maxY + 2))
             check(!tileCol.green.isEmpty && !tileCol.amber.isEmpty
-                  && (tileCol.amber.min() ?? .greatestFiniteMagnitude) < (tileCol.green.max() ?? 0),
-                  "Small-impact single mixed point shows amber above green on overview (\(scheme)): "
+                  && (tileCol.amber.max() ?? 0) > (tileCol.green.max() ?? .greatestFiniteMagnitude),
+                  "Small-impact single mixed point shows amber below green on overview (\(scheme)): "
                   + "amber=\(tileCol.amber.count) green=\(tileCol.green.count)")
 
             let (singleZoom, singleChart) = zoom(singleHover)
@@ -1345,8 +1348,8 @@ private func checkStackedChart(
             let zoomX = sx1 - (sx1 - sx0) * 600 / 1800
             let zoomCol = layerRows(singleZoom, column: zoomX, in: (sy0 - 2)...(sy1 + 2))
             check(!zoomCol.green.isEmpty && !zoomCol.amber.isEmpty
-                  && (zoomCol.amber.min() ?? .greatestFiniteMagnitude) < (zoomCol.green.min() ?? 0),
-                  "Small-impact single mixed point shows amber above green on zoom (\(scheme)): "
+                  && (zoomCol.amber.max() ?? 0) > (zoomCol.green.max() ?? .greatestFiniteMagnitude),
+                  "Small-impact single mixed point shows amber below green on zoom (\(scheme)): "
                   + "amber=\(zoomCol.amber.count) green=\(zoomCol.green.count)")
 
             let latestSmall = [
@@ -1361,16 +1364,95 @@ private func checkStackedChart(
             let latestZoom = render(latestHover.card, dark: dark, scale: 2)
             let lx1 = latestChart.maxX - 10
             let ly0 = latestChart.minY + 16, ly1 = latestChart.maxY - 20
-            let latestY = ly1 - (ly1 - ly0) * CGFloat(smallImpact.decode / 360.0)
-            let latestAmber = stride(from: lx1 - 5, through: lx1 + 5, by: 0.5).reduce(0) { total, x in
-                total + layerRows(latestZoom, column: x, in: (latestY - 5)...(latestY + 5)).amber.count
+            let latestY = ly1 - (ly1 - ly0) * CGFloat(smallImpact.total / 360.0)
+            func latest(_ image: NSBitmapImageRep, around y: CGFloat) -> (amber: Int, green: Int) {
+                stride(from: lx1 - 10, through: lx1 + 2, by: 0.5).reduce((0, 0)) { total, x in
+                    let rows = layerRows(image, column: x, in: (y - 6)...(y + 1))
+                    return (total.0 + rows.amber.count, total.1 + rows.green.count)
+                }
             }
-            let latestGreen = stride(from: lx1 - 5, through: lx1 + 5, by: 0.5).reduce(0) { total, x in
-                total + layerRows(latestZoom, column: x, in: (latestY - 5)...(latestY + 5)).green.count
+            let dotRows = latest(latestZoom, around: latestY + 3), baseRows = latest(latestZoom, around: ly1)
+            check(baseRows.amber > 0 && dotRows.green > 0,
+                  "Latest mixed marker keeps amber visible on the bottom under its green dot (\(scheme)): "
+                  + "amber=\(baseRows.amber) green=\(dotRows.green)")
+
+            // A decode and impact both too small to clear the dot still show amber beside it.
+            let tiny = [latestSmall[0], latestSmall[1],
+                        SparkSample(at: at(0), value: SparkPoint(decode: 2, prefill: 30, prefillImpact: 1.5))]
+            let tinyHover = sampleHover(tiny, status: now, minutes: 30)
+            tinyHover.card.zoomTo(.spark)
+            tinyHover.card.frame.size = tinyHover.card.fit(maxWidth: 644)
+            let tinyRows = latest(render(tinyHover.card, dark: dark, scale: 2), around: ly1)
+            check(tinyRows.amber > 4,
+                  "A tiny latest mixed reading keeps an amber mark beside its dot (\(scheme)): \(tinyRows.amber)")
+        }
+
+        // Sharp zero ramps: only against a break, never at an open end, and never in the figures or tooltip.
+        do {
+            let palette = DocksidePalette(dark: dark)
+            func plotColumn(_ hover: HoverCardPanel, age: Double, minutes: Double) -> [CGFloat] {
+                let plot = overviewPlot(hover)
+                let x = plot.maxX - plot.width * age / (minutes * 60)
+                return layerRows(render(hover.card, dark: dark), column: x, in: (plot.minY - 2)...(plot.maxY + 2)).green
             }
-            check(latestAmber > 0 && latestGreen > 0,
-                  "Latest mixed marker with small prefill impact keeps amber visible within 5pt at 2x (\(scheme)): "
-                  + "amber=\(latestAmber) green=\(latestGreen)")
+            func run(_ ages: [Double], then tail: [Double] = [], status: SparkStatus) -> HoverCardPanel {
+                let samples = ages.map { SparkSample(at: at(-$0), value: SparkPoint(decode: 80)) }
+                    + tail.map { SparkSample(at: at(-$0), value: nil) }
+                return sampleHover(samples, status: status, minutes: 15)
+            }
+            let ending = [80.0, 65, 50, 35, 20]
+            let open = plotColumn(run(ending, status: now), age: 16, minutes: 15)
+            let ended = plotColumn(run(ending, then: [5], status: now), age: 16, minutes: 15)
+            let lost = sparkStatus(reachable: false, tps: 15.8, running: 2, lanesTotal: 4, lanesOurs: 2)
+            let offline = plotColumn(run(ending, status: lost), age: 16, minutes: 15)
+            check(open.isEmpty && !ended.isEmpty && !offline.isEmpty,
+                  "A live run does not drop to zero; an ended or offline one does (\(scheme)): "
+                  + "\(open.count) \(ended.count) \(offline.count)")
+
+            let edgeHover = run([890, 875, 860, 845], then: [700], status: now)
+            let edgePlot = overviewPlot(edgeHover)
+            let edge = layerRows(render(edgeHover.card, dark: dark), column: edgePlot.minX + 0.75,
+                                 in: (edgePlot.minY - 2)...(edgePlot.maxY + 2)).green
+            let plateau = edgePlot.maxY - edgePlot.height * 80 / 92
+            check(abs((edge.min() ?? 0) - plateau) < 2,
+                  "A run already going at the left edge does not ramp there (\(scheme)): \(edge.min() ?? 0) \(plateau)")
+
+            let breaks = sampleHover([
+                SparkSample(at: at(-700), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-591), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-650), value: SparkPoint(decode: 80))
+            ].sorted { $0.at < $1.at } + [
+                SparkSample(at: at(-500), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-420), value: SparkPoint(decode: 80))
+            ], status: now, minutes: 30)
+            let (breakImage, breakChart) = zoom(breaks)
+            try write(breakImage, name: "ramps-\(scheme)", to: URL(fileURLWithPath: CommandLine.arguments[1]))
+            let bx0 = breakChart.minX + 34, bx1 = breakChart.maxX - 10
+            let by0 = breakChart.minY + 16, by1 = breakChart.maxY - 20
+            func green(_ age: Double) -> [CGFloat] {
+                layerRows(breakImage, column: bx1 - (bx1 - bx0) * age / 1800, in: by0...(by1 + 1)).green
+            }
+            let flatTop = by1 - (by1 - by0) * 0.8
+            let fall = green(582), rise = green(509), middle = green(545.5)
+            for (side, rows) in [("falls", fall), ("rises", rise)] {
+                check((rows.min() ?? 0) > flatTop + 8 && (rows.max() ?? 0) > by1 - 3,
+                      "The line \(side) sharply to zero at a break (\(scheme)): \(rows.min() ?? 0) \(flatTop) \(by1)")
+            }
+            check(middle.isEmpty, "The ramps leave a clean break at its middle (\(scheme)): \(middle.count)")
+            check(breaks.card.sparkFigures(now: at(0))?.low == 80, "Zero ramps never reach the low (\(scheme))")
+
+            let idle = sampleHover([
+                SparkSample(at: at(-700), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-600), value: nil),
+                SparkSample(at: at(-500), value: SparkPoint(decode: 80))
+            ], status: now, minutes: 30)
+            let (_, idleChart) = zoom(idle)
+            let ix0 = idleChart.minX + 34, ix1 = idleChart.maxX - 10
+            let tip = idle.card.sparkScrub(now, figures: idle.card.sparkFigures(now: at(0)), in: idleChart,
+                                           at: NSPoint(x: ix1 - (ix1 - ix0) * 600 / 1800, y: idleChart.midY),
+                                           now: at(0), palette: palette)
+            check(tip?.lines.contains { $0.text == "No speed reading" } == true && tip?.dots.isEmpty == true,
+                  "Hovering an idle break reports no speed (\(scheme))")
         }
 
         // 90-second segment boundary (gapAfter = 90): 90s stays connected, 91s breaks cleanly.
@@ -1489,6 +1571,7 @@ private func checkStackedChart(
     }
     // Inject an expired sample directly in the card buffer to verify sparkScrub's own visible-window filter.
     card.sparkSamples.insert(SparkSample(at: at(-1810), value: SparkPoint(decode: 95)), at: 0)
+    card.sparkMinutes = 30
     card.zoomTo(.spark)
     card.frame.size = card.fit(maxWidth: 644)
     let chart = card.zoomChart(.spark)
@@ -1781,7 +1864,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     let throttledSpoken = card.accessibilityValue() as? String ?? ""
     check(["Prefill-throttled", "10.4 tokens per second live decode", "prefill 812.0 tokens per second live",
            "71.0 tokens per second, avg decoding over the last 1 hour", "average 17.8 per lane", "prefill share 35%",
-           "chart of the last 30 minutes"].allSatisfy { throttledSpoken.contains($0) }
+           "chart of the last 15 minutes"].allSatisfy { throttledSpoken.contains($0) }
           && !throttledSpoken.contains("71.0 tokens per second live"),
           "VoiceOver says the live rates apart from the average, its interval and its lane figure: \(throttledSpoken)")
     card.exitZoom()
@@ -1880,6 +1963,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     }
     let broken: [Double?] = gapCard.sparkSamples.map { $0.value?.decode }
     check(broken == [66, 0, nil, 70], "A prefill poll is a point and an idle one a gap: \(broken)")
+    gapCard.sparkMinutes = 30
     gapCard.zoomTo(.spark)
     gapCard.frame.size = gapCard.fit(maxWidth: 644)
     let gapChart = gapCard.zoomChart(.spark)
@@ -1943,6 +2027,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     firstCard.now = at(0)
     firstPanel.updateSpark(native(at: -20, decode: 0, prefill: 0, phase: "idle", average: 68, last: 68), at: at(-20))
     firstPanel.updateSpark(native(at: 0, decode: 70, prefill: 0, phase: "decoding", average: 68, last: 68), at: at(0))
+    firstCard.sparkMinutes = 30
     firstCard.zoomTo(.spark)
     firstCard.frame.size = firstCard.fit(maxWidth: 644)
     let firstChart = firstCard.zoomChart(.spark)

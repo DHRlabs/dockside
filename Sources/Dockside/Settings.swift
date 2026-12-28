@@ -102,7 +102,7 @@ struct DocksideSettings {
     static let sparkLaneRange = 1...12
     static let sparkHistoryRange = 15...120
     static let sparkHistoryStep = 15
-    static let sparkHistoryDefault = 30
+    static let sparkHistoryDefault = 15
     private static let orderKey = "DocksideAccountOrder"
     private static let disabledKey = "DocksideDisabledAccounts"
     static let accountSourcesKey = "DocksideAccountSources"

@@ -113,11 +113,11 @@ func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, rang
     ctx.restoreGState()
 }
 
-/// The Spark chart: decode resting on zero, so the axis reads decode speed exactly, with the estimated prefill
-/// impact stacked on top of it.
+/// The Spark chart: the estimated prefill impact rests on zero in amber, with decode speed stacked on top of it.
+/// `live` is whether the Spark reading is current, so the newest run is still open at `now`.
 func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in rect: NSRect, decodeFill: CGFloat,
                          palette: DocksidePalette, window: TimeInterval, levels: [Double],
-                         gapAfter: TimeInterval?) {
+                         gapAfter: TimeInterval?, live: Bool) {
     guard let ctx = NSGraphicsContext.current?.cgContext else { return }
     // Flipped coordinates: zero is the bottom edge.
     let base = rect.maxY
@@ -125,15 +125,38 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
     strokeGridLines(ctx, levels: levels, in: rect, base: base, palette: palette)
     let segments = minuteSegments(samples, now: now, window: window, gapAfter: gapAfter,
                                   isValid: { $0.total.isFinite })
-    for segment in segments {
+    let shown = samples.filter { (0...window).contains(now.timeIntervalSince($0.at)) }
+    // A run within this many seconds of either edge, with no break beyond it, carries on past what is plotted.
+    let openSlack: TimeInterval = 25
+    let baseRamp = min(window * 0.008, 12)
+    for (number, readings) in segments.enumerated() {
+        var segment = readings
+        let first = readings[0], newest = readings[readings.count - 1]
+        // Sharp edges to zero against a break. Drawing only: figures and scrub never see these points.
+        if first.age < window - 1 {
+            // Readings older than the window are not kept, so its oldest run was already going: hold it to the edge.
+            if number == 0, shown.first?.value != nil, first.age >= window - openSlack {
+                segment.insert((window, first.value), at: 0)
+            } else {
+                let gap = number > 0 ? segments[number - 1][segments[number - 1].count - 1].age - first.age : .infinity
+                let ramp = min(baseRamp, window - first.age, gap * 0.35)
+                segment.insert((first.age + ramp, SparkPoint(decode: 0)), at: 0)
+            }
+        }
+        let next = number + 1 < segments.count ? segments[number + 1] : nil
+        if next != nil || shown.last?.value == nil || !live || newest.age > openSlack {
+            let gap = next.map { newest.age - $0[0].age } ?? .infinity
+            let ramp = min(baseRamp, newest.age, gap * 0.35)
+            if ramp > 0 { segment.append((newest.age - ramp, SparkPoint(decode: 0))) }
+        }
         func point(_ age: TimeInterval, _ value: Double) -> CGPoint {
             CGPoint(x: rect.maxX - rect.width * age / window, y: base - min(1, max(0, value / top)) * rect.height)
         }
-        let lower = segment.map { point($0.age, $0.value.decode) }
+        let lower = segment.map { point($0.age, $0.value.prefillImpact) }
         let upper = segment.map { point($0.age, $0.value.total) }
         if segment.count == 1 {
-            if segment[0].value.decode > 0 { fillChartDot(ctx, at: lower[0], color: palette.spark) }
-            if segment[0].value.prefillImpact > 0 { fillChartDot(ctx, at: upper[0], color: palette.amber) }
+            if segment[0].value.decode > 0 { fillChartDot(ctx, at: upper[0], color: palette.spark) }
+            if segment[0].value.prefillImpact > 0 { fillChartDot(ctx, at: lower[0], color: palette.amber) }
             continue
         }
         let last = segment.count - 1
@@ -178,39 +201,39 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             ctx.restoreGState()
         }
 
-        let greenRuns = activeRuns { $0.decode > 0 }
-        for run in greenRuns {
-            let green = CGMutablePath()
-            green.move(to: CGPoint(x: lower[run.lowerBound].x, y: base))
-            green.addLine(to: lower[run.lowerBound])
+        let amberRuns = activeRuns { $0.prefillImpact > 0 }
+        for run in amberRuns {
+            let amber = CGMutablePath()
+            amber.move(to: CGPoint(x: lower[run.lowerBound].x, y: base))
+            amber.addLine(to: lower[run.lowerBound])
             for index in (run.lowerBound + 1)...run.upperBound {
-                addSmoothCurve(green, from: lower[index - 1], to: lower[index])
+                addSmoothCurve(amber, from: lower[index - 1], to: lower[index])
             }
-            green.addLine(to: CGPoint(x: lower[run.upperBound].x, y: base))
-            green.closeSubpath()
+            amber.addLine(to: CGPoint(x: lower[run.upperBound].x, y: base))
+            amber.closeSubpath()
             clipInternal(run, points: lower) {
-                ctx.addPath(green)
-                ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
+                ctx.addPath(amber)
+                ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
                 ctx.fillPath()
             }
         }
 
         // Bounded by both curves, so the two fills never overlap.
-        let amberRuns = activeRuns { $0.prefillImpact > 0 }
-        for run in amberRuns {
-            let amber = CGMutablePath()
-            amber.move(to: upper[run.lowerBound])
+        let greenRuns = activeRuns { $0.decode > 0 }
+        for run in greenRuns {
+            let green = CGMutablePath()
+            green.move(to: upper[run.lowerBound])
             for index in (run.lowerBound + 1)...run.upperBound {
-                addSmoothCurve(amber, from: upper[index - 1], to: upper[index])
+                addSmoothCurve(green, from: upper[index - 1], to: upper[index])
             }
-            amber.addLine(to: lower[run.upperBound])
+            green.addLine(to: lower[run.upperBound])
             for index in (run.lowerBound..<run.upperBound).reversed() {
-                addSmoothCurve(amber, from: lower[index + 1], to: lower[index])
+                addSmoothCurve(green, from: lower[index + 1], to: lower[index])
             }
-            amber.closeSubpath()
+            green.closeSubpath()
             clipInternal(run, points: upper) {
-                ctx.addPath(amber)
-                ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
+                ctx.addPath(green)
+                ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
                 ctx.fillPath()
             }
         }
@@ -229,8 +252,9 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 }
             }
         }
-        strokeRuns(greenRuns, points: lower, color: palette.spark)
-        strokeRuns(amberRuns, points: upper, color: palette.amber)
+        strokeRuns(greenRuns, points: upper, color: palette.spark)
+        // Amber last, so a small impact stays visible under the decode line.
+        strokeRuns(amberRuns, points: lower, color: palette.amber)
     }
     ctx.restoreGState()
 }
