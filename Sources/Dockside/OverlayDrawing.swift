@@ -9,14 +9,53 @@ func drawOverlayTile(_ rect: NSRect, palette: DocksidePalette) {
     path.stroke()
 }
 
-func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, range: ClosedRange<Double>,
-                     in rect: NSRect, color: NSColor, palette: DocksidePalette, flipped: Bool = false,
-                     window: TimeInterval = 60, levels: [Double] = [0.0, 0.5, 1.0],
-                     gapAfter: TimeInterval? = nil) {
-    guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-    let base = flipped ? rect.maxY : rect.minY
-    let direction: CGFloat = flipped ? -1 : 1
-    ctx.saveGState()
+/// One plotted Spark reading. `decode` is 0 while only prefill runs.
+struct SparkPoint: Equatable {
+    var decode: Double
+    var prefill: Double = 0
+    /// Estimated decode tok/s the prefill displaced.
+    var prefillImpact: Double = 0
+    var total: Double { decode + prefillImpact }
+}
+
+typealias SparkSample = MinuteSamples<SparkPoint?>.Sample
+
+/// The runs of a minute chart inside its window, as ages and values. A nil or rejected value, or a silence longer
+/// than `gapAfter`, ends a run.
+private func minuteSegments<Value>(_ samples: [MinuteSamples<Value?>.Sample], now: Date, window: TimeInterval,
+                                   gapAfter: TimeInterval?,
+                                   isValid: (Value) -> Bool) -> [[(age: TimeInterval, value: Value)]] {
+    var segments: [[(age: TimeInterval, value: Value)]] = []
+    var run: [(age: TimeInterval, value: Value)] = []
+    var lastAt: Date?
+    func finish() {
+        if !run.isEmpty { segments.append(run) }
+        run = []
+        lastAt = nil
+    }
+    for sample in samples {
+        guard let value = sample.value, isValid(value) else {
+            finish()
+            continue
+        }
+        let age = now.timeIntervalSince(sample.at)
+        guard (0...window).contains(age) else { continue }
+        if let gapAfter, let previous = lastAt, sample.at.timeIntervalSince(previous) > gapAfter { finish() }
+        run.append((age, value))
+        lastAt = sample.at
+    }
+    finish()
+    return segments
+}
+
+/// The chart's smoothing: a cubic from the path's current point `left` to `right`, level at both ends.
+private func addSmoothCurve(_ path: CGMutablePath, from left: CGPoint, to right: CGPoint) {
+    let midX = (left.x + right.x) / 2
+    path.addCurve(to: right, control1: CGPoint(x: midX, y: left.y), control2: CGPoint(x: midX, y: right.y))
+}
+
+private func strokeGridLines(_ ctx: CGContext, levels: [Double], in rect: NSRect, base: CGFloat, direction: CGFloat,
+                             palette: DocksidePalette) {
     ctx.setLineWidth(0.65)
     ctx.setStrokeColor(palette.border.cgColor)
     for level in levels {
@@ -25,77 +64,119 @@ func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, rang
         ctx.addLine(to: CGPoint(x: rect.maxX, y: y))
     }
     ctx.strokePath()
+}
 
-    var points: [CGPoint] = []
-    var lastAt: Date?
-    func drawSegment() {
-        guard let first = points.first, let last = points.last else { return }
+private func strokeChartLine(_ ctx: CGContext, _ path: CGPath, color: NSColor) {
+    ctx.addPath(path)
+    ctx.setStrokeColor(color.cgColor)
+    ctx.setLineWidth(1.65)
+    ctx.setLineCap(.round)
+    ctx.strokePath()
+}
+
+private func fillChartDot(_ ctx: CGContext, at point: CGPoint, color: NSColor) {
+    ctx.setFillColor(color.cgColor)
+    ctx.fillEllipse(in: CGRect(x: point.x - 1.6, y: point.y - 1.6, width: 3.2, height: 3.2))
+}
+
+func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, range: ClosedRange<Double>,
+                     in rect: NSRect, color: NSColor, palette: DocksidePalette, flipped: Bool = false,
+                     window: TimeInterval = 60, levels: [Double] = [0.0, 0.5, 1.0],
+                     gapAfter: TimeInterval? = nil) {
+    guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    let base = flipped ? rect.maxY : rect.minY
+    let direction: CGFloat = flipped ? -1 : 1
+    ctx.saveGState()
+    strokeGridLines(ctx, levels: levels, in: rect, base: base, direction: direction, palette: palette)
+    for segment in minuteSegments(samples, now: now, window: window, gapAfter: gapAfter, isValid: { $0.isFinite }) {
+        let points = segment.map { sample in
+            let share = min(1, max(0, (sample.value - range.lowerBound) / (range.upperBound - range.lowerBound)))
+            return CGPoint(x: rect.maxX - rect.width * sample.age / window, y: base + direction * share * rect.height)
+        }
         if points.count == 1 {
-            ctx.setFillColor(color.cgColor)
-            ctx.fillEllipse(in: CGRect(x: first.x - 1.6, y: first.y - 1.6, width: 3.2, height: 3.2))
-            return
+            fillChartDot(ctx, at: points[0], color: color)
+            continue
         }
         let stroke = CGMutablePath()
-        stroke.move(to: first)
-        for (left, right) in zip(points, points.dropFirst()) {
-            let midX = (left.x + right.x) / 2
-            stroke.addCurve(to: right, control1: CGPoint(x: midX, y: left.y), control2: CGPoint(x: midX, y: right.y))
-        }
+        stroke.move(to: points[0])
+        for (left, right) in zip(points, points.dropFirst()) { addSmoothCurve(stroke, from: left, to: right) }
         if let fill = stroke.mutableCopy() {
-            fill.addLine(to: CGPoint(x: last.x, y: base))
-            fill.addLine(to: CGPoint(x: first.x, y: base))
+            fill.addLine(to: CGPoint(x: points[points.count - 1].x, y: base))
+            fill.addLine(to: CGPoint(x: points[0].x, y: base))
             fill.closeSubpath()
             ctx.addPath(fill)
             ctx.setFillColor(color.withAlphaComponent(0.15).cgColor)
             ctx.fillPath()
         }
-        ctx.addPath(stroke)
-        ctx.setStrokeColor(color.cgColor)
-        ctx.setLineWidth(1.65)
-        ctx.setLineCap(.round)
-        ctx.strokePath()
+        strokeChartLine(ctx, stroke, color: color)
     }
-
-    for sample in samples {
-        guard let value = sample.value, value.isFinite else {
-            drawSegment()
-            points.removeAll(keepingCapacity: true)
-            lastAt = nil
-            continue
-        }
-        let age = now.timeIntervalSince(sample.at)
-        guard (0...window).contains(age) else { continue }
-        if let gapAfter, let previous = lastAt, sample.at.timeIntervalSince(previous) > gapAfter {
-            drawSegment()
-            points.removeAll(keepingCapacity: true)
-        }
-        let share = min(1, max(0, (value - range.lowerBound) / (range.upperBound - range.lowerBound)))
-        points.append(CGPoint(x: rect.maxX - rect.width * age / window, y: base + direction * share * rect.height))
-        lastAt = sample.at
-    }
-    drawSegment()
     ctx.restoreGState()
 }
 
-/// Rings the samples of a minute chart taken at the `marked` times, at the points its line passes through.
-func drawMinuteMarks(_ samples: [MinuteSamples<Double?>.Sample], at marked: Set<Date>, now: Date,
-                     range: ClosedRange<Double>, in rect: NSRect, color: NSColor, fill: NSColor, radius: CGFloat,
-                     flipped: Bool = false, window: TimeInterval = 60) {
-    let base = flipped ? rect.maxY : rect.minY
-    let direction: CGFloat = flipped ? -1 : 1
-    for sample in samples where marked.contains(sample.at) {
-        let age = now.timeIntervalSince(sample.at)
-        guard let value = sample.value, value.isFinite, (0...window).contains(age) else { continue }
-        let share = min(1, max(0, (value - range.lowerBound) / (range.upperBound - range.lowerBound)))
-        let center = NSPoint(x: rect.maxX - rect.width * age / window, y: base + direction * share * rect.height)
-        let ring = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius,
-                                               width: 2 * radius, height: 2 * radius))
-        fill.setFill()
-        ring.fill()
-        color.setStroke()
-        ring.lineWidth = 1
-        ring.stroke()
+/// The Spark chart: decode resting on zero, so the axis reads decode speed exactly, with the estimated prefill
+/// impact stacked on top of it.
+func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in rect: NSRect, decodeFill: CGFloat,
+                         palette: DocksidePalette, window: TimeInterval, levels: [Double],
+                         gapAfter: TimeInterval?) {
+    guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+    // Flipped coordinates: zero is the bottom edge.
+    let base = rect.maxY
+    ctx.saveGState()
+    strokeGridLines(ctx, levels: levels, in: rect, base: base, direction: -1, palette: palette)
+    let segments = minuteSegments(samples, now: now, window: window, gapAfter: gapAfter,
+                                  isValid: { $0.total.isFinite })
+    for segment in segments {
+        func point(_ age: TimeInterval, _ value: Double) -> CGPoint {
+            CGPoint(x: rect.maxX - rect.width * age / window, y: base - min(1, max(0, value / top)) * rect.height)
+        }
+        let lower = segment.map { point($0.age, $0.value.decode) }
+        let upper = segment.map { point($0.age, $0.value.total) }
+        if segment.count == 1 {
+            if segment[0].value.decode > 0 { fillChartDot(ctx, at: lower[0], color: palette.spark) }
+            if segment[0].value.prefillImpact > 0 { fillChartDot(ctx, at: upper[0], color: palette.amber) }
+            continue
+        }
+        let last = segment.count - 1
+        let green = CGMutablePath()
+        green.move(to: CGPoint(x: lower[0].x, y: base))
+        green.addLine(to: lower[0])
+        for index in 1...last { addSmoothCurve(green, from: lower[index - 1], to: lower[index]) }
+        green.addLine(to: CGPoint(x: lower[last].x, y: base))
+        green.closeSubpath()
+        ctx.addPath(green)
+        ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
+        ctx.fillPath()
+
+        // Bounded by both curves, so the two fills never overlap.
+        let amber = CGMutablePath()
+        amber.move(to: upper[0])
+        for index in 1...last { addSmoothCurve(amber, from: upper[index - 1], to: upper[index]) }
+        amber.addLine(to: lower[last])
+        for index in (0..<last).reversed() { addSmoothCurve(amber, from: lower[index + 1], to: lower[index]) }
+        amber.closeSubpath()
+        ctx.addPath(amber)
+        ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
+        ctx.fillPath()
+
+        // Each line runs only over the stretches where its own layer has height.
+        func line(_ points: [CGPoint], color: NSColor, shows: (SparkPoint) -> Bool) {
+            let path = CGMutablePath()
+            var drawing = false
+            for index in 1...last {
+                guard shows(segment[index - 1].value) || shows(segment[index].value) else {
+                    drawing = false
+                    continue
+                }
+                if !drawing { path.move(to: points[index - 1]) }
+                addSmoothCurve(path, from: points[index - 1], to: points[index])
+                drawing = true
+            }
+            strokeChartLine(ctx, path, color: color)
+        }
+        line(lower, color: palette.spark) { $0.decode > 0 }
+        line(upper, color: palette.amber) { $0.prefillImpact > 0 }
     }
+    ctx.restoreGState()
 }
 
 /// One line of a chart tooltip: an optional color swatch, a label, and a bold value.

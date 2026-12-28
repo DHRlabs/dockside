@@ -70,7 +70,7 @@ final class HoverCardPanel: NSPanel {
     /// The scroll view that holds the card, for the owner and the checks that scroll it.
     var scrollView: NSScrollView { scroll }
 
-    func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample],
+    func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [SparkSample],
                 history: UsageHistory? = nil, feed: String? = nil, claudeOrganizationID: String? = nil) {
         card.history = history
         card.historyFeed = feed
@@ -155,9 +155,7 @@ final class UsageOverlayView: NSView {
 
     var groups: [Group] = []
     var spark: SparkStatus?
-    var sparkSamples: [MinuteSamples<Double?>.Sample] = []
-    /// Sample times taken while prefill ran beside decoding.
-    var sparkMixedTimes: Set<Date> = [] { didSet { if sparkMixedTimes != oldValue { needsDisplay = true } } }
+    var sparkSamples: [SparkSample] = []
     /// The queue boxes and "+N more" count the Spark zoom last drew, nil when nothing was queued.
     var drawnQueue: (shown: Int, remaining: Int)?
     var history: UsageHistory?
@@ -190,7 +188,7 @@ final class UsageOverlayView: NSView {
     private(set) lazy var transition = ZoomTransition(view: self, cornerRadius: 14)
     override var isFlipped: Bool { true }
 
-    func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [MinuteSamples<Double?>.Sample]) {
+    func update(_ readings: [UsageReading], spark: SparkStatus?, sparkSamples: [SparkSample]) {
         groups = BubblePanel.groups(readings)
         self.spark = spark
         self.sparkSamples = sparkSamples
@@ -785,13 +783,11 @@ final class UsageOverlayView: NSView {
 
         let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
         let plot = NSRect(x: chart.minX, y: chart.minY + 5, width: width, height: 60)
-        let plotted = sparkSamples.filter { $0.value == nil || ($0.value ?? 0) > 0 }
-        let peak = max(10, (plotted.compactMap(\.value).max() ?? 0) * 1.15)
-        drawMinuteChart(plotted, now: now, range: 0...peak, in: plot, color: palette.spark, palette: palette,
-                        flipped: true, window: TimeInterval(sparkMinutes * 60), levels: [0, 1],
-                        gapAfter: status.hasActiveDecodeFields ? 90 : nil)
-        drawMinuteMarks(plotted, at: sparkMixedTimes, now: now, range: 0...peak, in: plot, color: palette.amber,
-                        fill: palette.plate, radius: 1.6, flipped: true, window: TimeInterval(sparkMinutes * 60))
+        let peak = max(10, sparkStackPeak(now: now) * 1.15)
+        drawSparkStackChart(sparkSamples, now: now, top: peak, in: plot,
+                            decodeFill: status.hasActiveDecodeFields ? 0.22 : 0.15, palette: palette,
+                            window: TimeInterval(sparkMinutes * 60), levels: [0, 1],
+                            gapAfter: status.hasActiveDecodeFields ? 90 : nil)
         let label = NSFont.systemFont(ofSize: 8, weight: .medium)
         line(Self.axisLabel(sparkMinutes), x: chart.minX, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary)
         line("tok/s", x: chart.midX - 25, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary,

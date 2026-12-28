@@ -232,7 +232,7 @@ final class BubblePanel: NSPanel {
     private let hoverCard = HoverCardPanel()
     private var alignment = DockAlignment.beside
     /// Holds the longest Spark History window (2 hours) at one reading per 15 seconds, with headroom.
-    private var sparkHistory = MinuteSamples<Double?>(capacity: 600)
+    private var sparkHistory = MinuteSamples<SparkPoint?>(capacity: 600)
     private var sparkLanes = 0
     private var sparkHistoryMinutes = DocksideSettings.sparkHistoryDefault
     /// Where the pointer is; replaced in checks that cannot move the real one.
@@ -247,8 +247,6 @@ final class BubblePanel: NSPanel {
     /// The endpoint and measurement the plotted samples came from; a change in either starts the chart over.
     private var sparkSource: String?
     private var sparkMeasurement: SparkStatus.Measurement?
-    /// Plotted samples taken while prefill ran beside decoding, so the charts can mark them.
-    private var sparkMixedTimes: Set<Date> = []
     /// Gaps timed by when this Mac noticed (a failed or old poll), not by a reading of Spark.
     private var sparkSyntheticGaps: Set<Date> = []
     private var closeTimer: Timer?
@@ -331,12 +329,11 @@ final class BubblePanel: NSPanel {
             }
             sparkSource = status.source
             sparkMeasurement = measurement ?? sparkMeasurement
-            // Only live decoding readings are plotted, each once; any other reading is a break in the line.
-            if let speed = status.liveDecodeSpeed(at: now) {
+            // Only live decoding and prefill readings are plotted, each once; any other is a break in the line.
+            if let point = status.chartPoint(at: now) {
                 let read = status.readAt ?? now
-                if lastSparkSampleTime.map({ read > $0 }) ?? true, plotSparkSample(speed, at: min(now, read)) {
+                if lastSparkSampleTime.map({ read > $0 }) ?? true, plotSparkSample(point, at: min(now, read)) {
                     lastSparkSampleTime = read
-                    if status.phase == .mixed { sparkMixedTimes.insert(min(now, read)) }
                 }
             } else {
                 markSparkGap(status, at: now)
@@ -346,9 +343,7 @@ final class BubblePanel: NSPanel {
             sparkSource = nil
         }
         let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
-        sparkMixedTimes = sparkMixedTimes.filter { now.timeIntervalSince($0) <= longest }
         sparkSyntheticGaps = sparkSyntheticGaps.filter { now.timeIntervalSince($0) <= longest }
-        hoverCard.card.sparkMixedTimes = sparkMixedTimes
         spark = status
         scheduleSparkRefresh()
         updateContents(at: now)
@@ -358,12 +353,11 @@ final class BubblePanel: NSPanel {
         sparkHistory.removeAll()
         lastSparkSampleTime = nil
         sparkMeasurement = nil
-        sparkMixedTimes = []
         sparkSyntheticGaps = []
     }
 
-    /// Every reading that is not decoding marks a gap, the first one included, so neither the line nor the tooltip
-    /// reaches across it. It is timed by its own reading when that is recent, so the next decoding one still lands after it.
+    /// Every reading with neither decoding nor prefill marks a gap, the first one included, so neither the line nor the tooltip
+    /// reaches across it. It is timed by its own reading when that is recent, so the next plotted one still lands after it.
     private func markSparkGap(_ status: SparkStatus, at now: Date) {
         let readAt = status.hasActiveDecodeFields ? status.readAt : status.checkedAt
         let own = status.reachable && !status.isStale(at: now)
@@ -372,9 +366,9 @@ final class BubblePanel: NSPanel {
         if sparkHistory.append(nil, at: at, replacingLast: false), own == nil { sparkSyntheticGaps.insert(at) }
     }
 
-    /// Adds a decoding sample. A reading taken just before a failed poll was noticed belongs after that break, not
+    /// Adds a plotted sample. A reading taken just before a failed poll was noticed belongs after that break, not
     /// lost behind it, so this Mac's own gap moves to between the two samples.
-    private func plotSparkSample(_ speed: Double, at: Date) -> Bool {
+    private func plotSparkSample(_ point: SparkPoint, at: Date) -> Bool {
         var displaced: [Date] = []
         while let last = sparkHistory.last, last.value == nil, last.at >= at, sparkSyntheticGaps.contains(last.at) {
             sparkSyntheticGaps.remove(last.at)
@@ -393,7 +387,7 @@ final class BubblePanel: NSPanel {
             let gap = previous.map { $0.addingTimeInterval(at.timeIntervalSince($0) / 2) } ?? at.addingTimeInterval(-1)
             if sparkHistory.append(nil, at: gap, replacingLast: false) { sparkSyntheticGaps.insert(gap) }
         }
-        return sparkHistory.append(speed, at: at, replacingLast: false)
+        return sparkHistory.append(point, at: at, replacingLast: false)
     }
 
     /// The Spark as it is on screen now: a reading past its freshness window shows no busy lanes and no queue on
@@ -460,12 +454,12 @@ final class BubblePanel: NSPanel {
     /// The lanes the Spark reports, for Settings' Auto label.
     var sparkReportedLanes: Int? { spark.map(\.lanesTotal) }
 
-    private func sparkSamples(at now: Date = Date()) -> [MinuteSamples<Double?>.Sample] {
+    private func sparkSamples(at now: Date = Date()) -> [SparkSample] {
         sparkHistory.samples(at: now, window: TimeInterval(sparkHistoryMinutes * 60))
     }
 
     private func plottedSparkAverage(at now: Date = Date()) -> Double? {
-        let values = sparkSamples(at: now).compactMap(\.value).filter { $0.isFinite && $0 > 0 }
+        let values = sparkSamples(at: now).compactMap { $0.value?.decode }.filter { $0.isFinite && $0 > 0 }
         guard !values.isEmpty else { return nil }
         return values.reduce(0, +) / Double(values.count)
     }

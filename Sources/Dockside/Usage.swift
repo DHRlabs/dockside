@@ -919,6 +919,33 @@ struct SparkStatus: Codable, Equatable {
         return Self.speedSampleAge.contains(now.timeIntervalSince(readAt))
     }
 
+    /// Estimated decode tok/s displaced by each prefill tok/s: the dip the window measured beside prefill, else
+    /// the ratio of the clean decode rate to the prefill rate. Clamped so an odd window never breaks the scale.
+    var prefillDecodeCostFactor: Double {
+        var factor = 1.0 / 8
+        if let clean = cleanAvgTps, let mixed = mixedAvgTps, let prefill = mixedAvgPrefillTps, prefill > 0,
+           clean > mixed {
+            factor = (clean - mixed) / prefill
+        } else if let clean = cleanAvgTps, let prefill = prefillAvgTps, clean > 0, prefill > 0 {
+            factor = clean / prefill
+        }
+        return min(0.35, max(0.05, factor))
+    }
+
+    func estimatedDecodeCost(forPrefill prefill: Double) -> Double {
+        prefill.isFinite && prefill > 0 ? prefill * prefillDecodeCostFactor : 0
+    }
+
+    /// What the chart records for this reading: live decoding, live prefill, or both. Nil is a break in the line.
+    /// The estimate is fixed here, so a later window never rescales what is already plotted.
+    func chartPoint(at now: Date) -> SparkPoint? {
+        let decode = liveDecodeSpeed(at: now)
+        let prefill = effectivePhase(at: now) == .idle ? nil : livePrefill(at: now)
+        guard decode != nil || prefill != nil else { return nil }
+        return SparkPoint(decode: decode ?? 0, prefill: prefill ?? 0,
+                          prefillImpact: estimatedDecodeCost(forPrefill: prefill ?? 0))
+    }
+
     /// The prefill rate while prefill is running now.
     func livePrefill(at now: Date) -> Double? {
         guard isFresh(at: now), let prefill = prefillTps, prefill > 0 else { return nil }
