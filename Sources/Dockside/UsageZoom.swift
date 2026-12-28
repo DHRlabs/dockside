@@ -883,6 +883,11 @@ extension UsageOverlayView {
         return Scrub(lines: lines, x: plot.x(t), dots: dots)
     }
 
+    func scrubAvoidRange(_ scrub: Scrub) -> ClosedRange<CGFloat>? {
+        guard let minX = scrub.dots.map(\.point.x).min(), let maxX = scrub.dots.map(\.point.x).max() else { return nil }
+        return minX...maxX
+    }
+
     func drawScrub(_ scrub: Scrub, in rect: NSRect, palette: DocksidePalette) {
         stroke(segment(NSPoint(x: scrub.x, y: rect.minY + 6), NSPoint(x: scrub.x, y: rect.maxY - 20)),
                color: palette.primary.withAlphaComponent(0.4), width: 0.8)
@@ -892,7 +897,7 @@ extension UsageOverlayView {
             circle.fill()
             stroke(circle, color: palette.plate, width: 1)
         }
-        drawChartTooltip(scrub.lines, at: scrub.x, in: rect, palette: palette)
+        drawChartTooltip(scrub.lines, at: scrub.x, avoiding: scrubAvoidRange(scrub), in: rect, palette: palette)
     }
 
     // MARK: Spark zoom
@@ -905,7 +910,7 @@ extension UsageOverlayView {
         var low: Double
     }
 
-    func sparkFigures(_ status: SparkStatus, now: Date) -> SparkFigures? {
+    func sparkFigures(now: Date) -> SparkFigures? {
         let window = TimeInterval(sparkMinutes * 60)
         // Decode speeds only: prefill never counts toward the peak, low or average.
         let valid = sparkSamples.compactMap { sample -> (at: Date, value: Double)? in
@@ -977,7 +982,7 @@ extension UsageOverlayView {
         let live = isLive(status, at: now)
         let lanes = SparkLanes(status, setting: sparkLanes, at: now)
         let queued = lanes.extraWaiting
-        let figures = sparkFigures(status, now: now)
+        let figures = sparkFigures(now: now)
         let window = DocksideSettings.historyShort(sparkMinutes)
         func tokens(_ value: Double?) -> String { value.map(SparkStatus.speedString) ?? "--" }
         func rate(_ value: Double) -> String { "\(SparkStatus.speedString(value)) tok/s" }
@@ -1081,7 +1086,7 @@ extension UsageOverlayView {
         line("Spark", x: cursor, centerY: 25, width: nameWidth + 2, font: nameFont, color: palette.primary)
         cursor += nameWidth + 8
         let rightEdge = bounds.width - pad
-        let figures = sparkFigures(status, now: now)
+        let figures = sparkFigures(now: now)
         let headline = status.headline(plottedAverage: figures?.average)
         let bigLeft: CGFloat
         if let headline {
@@ -1314,15 +1319,22 @@ extension UsageOverlayView {
             (current ? (decoding ? palette.spark : palette.amber) : palette.secondary).setFill()
             dot.fill()
             stroke(dot, color: palette.primary, width: 1)
-            if !live, let value = figures?.last {
-                let offline = !status.reachable || status.isStale(at: now)
-                let state = status.hasActiveDecodeFields
-                    ? (offline ? status.downWord(at: now).capitalized : status.effectivePhase(at: now)?.label)
-                    : Optional(status.stateText(at: now))
+            if let label = sparkLastLegend(status, last: last.point, figures: figures, live: live, now: now) {
                 // In the legend strip, where it can never print over the peak label.
-                legend(["last \(SparkStatus.speedString(value))", state].compactMap { $0 }.joined(separator: " · "))
+                legend(label)
             }
         }
+    }
+
+    func sparkLastLegend(_ status: SparkStatus, last: SparkPoint, figures: SparkFigures?, live: Bool,
+                         now: Date) -> String? {
+        guard !live, let value = figures?.last else { return nil }
+        let offline = !status.reachable || status.isStale(at: now)
+        let state = status.hasActiveDecodeFields
+            ? (offline ? status.downWord(at: now).capitalized : status.effectivePhase(at: now)?.label)
+            : Optional(status.stateText(at: now))
+        let prefix = last.decode > 0 ? "last" : "last decode"
+        return ["\(prefix) \(SparkStatus.speedString(value))", state].compactMap { $0 }.joined(separator: " · ")
     }
 
     /// The tooltip for a pointer over the Spark chart: the time under it and the rates recorded there.
@@ -1339,7 +1351,7 @@ extension UsageOverlayView {
         var lines = [TipLine(color: nil, label: label, value: nil)]
         var dots: [(point: NSPoint, color: NSColor)] = []
         let top = sparkTop(now: now)
-        let plotted = sparkSamples.filter { $0.value != nil }
+        let plotted = sparkSamples.filter { $0.value != nil && (0...window).contains(now.timeIntervalSince($0.at)) }
         let gaps = sparkSamples.filter { $0.value == nil }.map(\.at)
         let pointed = now.addingTimeInterval(-age)
         // A gap between the pointer and a sample, or under either, keeps that sample's rates out of the tooltip.
@@ -1356,8 +1368,11 @@ extension UsageOverlayView {
             }
             if sample.prefill > 0 {
                 lines.append(TipLine(color: palette.amber, label: "Prefill",
-                                     value: "\(SparkStatus.speedString(sample.prefill)) tok/s "
-                                        + "(~\(SparkStatus.speedString(sample.prefillImpact)) est.)"))
+                                     value: "\(SparkStatus.speedString(sample.prefill)) tok/s"))
+                if sample.prefillImpact > 0 {
+                    lines.append(TipLine(color: palette.amber.withAlphaComponent(0.55), label: "Impact (est.)",
+                                         value: "~\(SparkStatus.speedString(sample.prefillImpact)) tok/s"))
+                }
                 dots.append((NSPoint(x: x, y: plot.y(sample.total / top)), palette.amber))
             }
         } else {
@@ -1391,7 +1406,7 @@ extension UsageOverlayView {
             return accountScrub(group, in: zoomChart(zoom), at: point, now: now, palette: palette)?.lines.map(\.text) ?? []
         case .spark:
             guard let spark else { return [] }
-            return sparkScrub(spark, figures: sparkFigures(spark, now: now), in: zoomChart(zoom), at: point, now: now,
+            return sparkScrub(spark, figures: sparkFigures(now: now), in: zoomChart(zoom), at: point, now: now,
                               palette: palette)?.lines.map(\.text) ?? []
         }
     }

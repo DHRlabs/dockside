@@ -54,23 +54,24 @@ private func addSmoothCurve(_ path: CGMutablePath, from left: CGPoint, to right:
     path.addCurve(to: right, control1: CGPoint(x: midX, y: left.y), control2: CGPoint(x: midX, y: right.y))
 }
 
-private func strokeGridLines(_ ctx: CGContext, levels: [Double], in rect: NSRect, base: CGFloat, direction: CGFloat,
+private func strokeGridLines(_ ctx: CGContext, levels: [Double], in rect: NSRect, base: CGFloat,
                              palette: DocksidePalette) {
     ctx.setLineWidth(0.65)
     ctx.setStrokeColor(palette.border.cgColor)
     for level in levels {
-        let y = base + direction * rect.height * level
+        let y = base - rect.height * level
         ctx.move(to: CGPoint(x: rect.minX, y: y))
         ctx.addLine(to: CGPoint(x: rect.maxX, y: y))
     }
     ctx.strokePath()
 }
 
-private func strokeChartLine(_ ctx: CGContext, _ path: CGPath, color: NSColor) {
+private func strokeChartLine(_ ctx: CGContext, _ path: CGPath, color: NSColor, cap: CGLineCap = .round) {
     ctx.addPath(path)
     ctx.setStrokeColor(color.cgColor)
     ctx.setLineWidth(1.65)
-    ctx.setLineCap(.round)
+    ctx.setLineCap(cap)
+    ctx.setLineJoin(.round)
     ctx.strokePath()
 }
 
@@ -79,19 +80,18 @@ private func fillChartDot(_ ctx: CGContext, at point: CGPoint, color: NSColor) {
     ctx.fillEllipse(in: CGRect(x: point.x - 1.6, y: point.y - 1.6, width: 3.2, height: 3.2))
 }
 
+/// Draws a 60-second line chart in flipped coordinates.
 func drawMinuteChart(_ samples: [MinuteSamples<Double?>.Sample], now: Date, range: ClosedRange<Double>,
-                     in rect: NSRect, color: NSColor, palette: DocksidePalette, flipped: Bool = false,
-                     window: TimeInterval = 60, levels: [Double] = [0.0, 0.5, 1.0],
-                     gapAfter: TimeInterval? = nil) {
+                     in rect: NSRect, color: NSColor, palette: DocksidePalette,
+                     levels: [Double] = [0.0, 0.5, 1.0]) {
     guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-    let base = flipped ? rect.maxY : rect.minY
-    let direction: CGFloat = flipped ? -1 : 1
+    let base = rect.maxY
     ctx.saveGState()
-    strokeGridLines(ctx, levels: levels, in: rect, base: base, direction: direction, palette: palette)
-    for segment in minuteSegments(samples, now: now, window: window, gapAfter: gapAfter, isValid: { $0.isFinite }) {
+    strokeGridLines(ctx, levels: levels, in: rect, base: base, palette: palette)
+    for segment in minuteSegments(samples, now: now, window: 60, gapAfter: nil, isValid: { $0.isFinite }) {
         let points = segment.map { sample in
             let share = min(1, max(0, (sample.value - range.lowerBound) / (range.upperBound - range.lowerBound)))
-            return CGPoint(x: rect.maxX - rect.width * sample.age / window, y: base + direction * share * rect.height)
+            return CGPoint(x: rect.maxX - rect.width * sample.age / 60, y: base - share * rect.height)
         }
         if points.count == 1 {
             fillChartDot(ctx, at: points[0], color: color)
@@ -122,7 +122,7 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
     // Flipped coordinates: zero is the bottom edge.
     let base = rect.maxY
     ctx.saveGState()
-    strokeGridLines(ctx, levels: levels, in: rect, base: base, direction: -1, palette: palette)
+    strokeGridLines(ctx, levels: levels, in: rect, base: base, palette: palette)
     let segments = minuteSegments(samples, now: now, window: window, gapAfter: gapAfter,
                                   isValid: { $0.total.isFinite })
     for segment in segments {
@@ -137,44 +137,76 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             continue
         }
         let last = segment.count - 1
+        func activeRuns(where shows: (SparkPoint) -> Bool) -> [ClosedRange<Int>] {
+            var runs: [ClosedRange<Int>] = []
+            var start: Int?
+            for index in 1...last {
+                if shows(segment[index - 1].value) || shows(segment[index].value) {
+                    if start == nil { start = index - 1 }
+                } else if let open = start {
+                    runs.append(open...(index - 1))
+                    start = nil
+                }
+            }
+            if let open = start { runs.append(open...last) }
+            return runs
+        }
+
+        let greenRuns = activeRuns { $0.decode > 0 }
         let green = CGMutablePath()
-        green.move(to: CGPoint(x: lower[0].x, y: base))
-        green.addLine(to: lower[0])
-        for index in 1...last { addSmoothCurve(green, from: lower[index - 1], to: lower[index]) }
-        green.addLine(to: CGPoint(x: lower[last].x, y: base))
-        green.closeSubpath()
+        for run in greenRuns {
+            green.move(to: CGPoint(x: lower[run.lowerBound].x, y: base))
+            green.addLine(to: lower[run.lowerBound])
+            for index in (run.lowerBound + 1)...run.upperBound {
+                addSmoothCurve(green, from: lower[index - 1], to: lower[index])
+            }
+            green.addLine(to: CGPoint(x: lower[run.upperBound].x, y: base))
+            green.closeSubpath()
+        }
         ctx.addPath(green)
         ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
         ctx.fillPath()
 
         // Bounded by both curves, so the two fills never overlap.
+        let amberRuns = activeRuns { $0.prefillImpact > 0 }
         let amber = CGMutablePath()
-        amber.move(to: upper[0])
-        for index in 1...last { addSmoothCurve(amber, from: upper[index - 1], to: upper[index]) }
-        amber.addLine(to: lower[last])
-        for index in (0..<last).reversed() { addSmoothCurve(amber, from: lower[index + 1], to: lower[index]) }
-        amber.closeSubpath()
+        for run in amberRuns {
+            amber.move(to: upper[run.lowerBound])
+            for index in (run.lowerBound + 1)...run.upperBound {
+                addSmoothCurve(amber, from: upper[index - 1], to: upper[index])
+            }
+            amber.addLine(to: lower[run.upperBound])
+            for index in (run.lowerBound..<run.upperBound).reversed() {
+                addSmoothCurve(amber, from: lower[index + 1], to: lower[index])
+            }
+            amber.closeSubpath()
+        }
         ctx.addPath(amber)
         ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
         ctx.fillPath()
 
-        // Each line runs only over the stretches where its own layer has height.
-        func line(_ points: [CGPoint], color: NSColor, shows: (SparkPoint) -> Bool) {
-            let path = CGMutablePath()
-            var drawing = false
-            for index in 1...last {
-                guard shows(segment[index - 1].value) || shows(segment[index].value) else {
-                    drawing = false
-                    continue
+        // Each line runs only over stretches where its own layer has height. Butt caps and clipping at internal
+        // transition boundaries keep steep strokes from bleeding into adjacent clean or prefill-only intervals.
+        func strokeRuns(_ runs: [ClosedRange<Int>], points: [CGPoint], color: NSColor) {
+            for run in runs {
+                let path = CGMutablePath()
+                path.move(to: points[run.lowerBound])
+                for index in (run.lowerBound + 1)...run.upperBound {
+                    addSmoothCurve(path, from: points[index - 1], to: points[index])
                 }
-                if !drawing { path.move(to: points[index - 1]) }
-                addSmoothCurve(path, from: points[index - 1], to: points[index])
-                drawing = true
+                ctx.saveGState()
+                if run.lowerBound > 0 || run.upperBound < last {
+                    let leftX = run.lowerBound > 0 ? points[run.lowerBound].x : rect.minX - 4
+                    let rightX = run.upperBound < last ? points[run.upperBound].x : rect.maxX + 4
+                    ctx.clip(to: CGRect(x: leftX, y: rect.minY - 4,
+                                        width: max(0, rightX - leftX), height: rect.height + 8))
+                }
+                strokeChartLine(ctx, path, color: color, cap: .butt)
+                ctx.restoreGState()
             }
-            strokeChartLine(ctx, path, color: color)
         }
-        line(lower, color: palette.spark) { $0.decode > 0 }
-        line(upper, color: palette.amber) { $0.prefillImpact > 0 }
+        strokeRuns(greenRuns, points: lower, color: palette.spark)
+        strokeRuns(amberRuns, points: upper, color: palette.amber)
     }
     ctx.restoreGState()
 }
@@ -188,9 +220,10 @@ struct TooltipLine {
     var text: String { value.map { label.isEmpty ? $0 : "\(label) \($0)" } ?? label }
 }
 
-/// Draws a scrub tooltip beside the pointer line at `x`, flipping to the left near the chart's right edge.
-/// The first line is the bold heading. Flipped coordinates.
-func drawChartTooltip(_ lines: [TooltipLine], at x: CGFloat, in rect: NSRect, palette: DocksidePalette) {
+/// The frame a chart tooltip occupies beside the pointer line at `x`, staying clear of `avoid` (such as scrub dots
+/// offset slightly from `x`) and flipping to the left near the chart's right edge. Flipped coordinates.
+func chartTooltipFrame(_ lines: [TooltipLine], at x: CGFloat, avoiding avoid: ClosedRange<CGFloat>? = nil,
+                       in rect: NSRect) -> NSRect {
     let font = NSFont.systemFont(ofSize: 10.5)
     let boldFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
     func width(_ index: Int, _ tip: TooltipLine) -> CGFloat {
@@ -201,9 +234,29 @@ func drawChartTooltip(_ lines: [TooltipLine], at x: CGFloat, in rect: NSRect, pa
     let contentWidth = lines.enumerated().map { width($0.offset, $0.element) }.max() ?? 60
     let tipWidth = contentWidth + 16
     let height = CGFloat(lines.count) * 15 + 12
-    var left = x + 12
-    if left + tipWidth > rect.maxX { left = x - 12 - tipWidth }
-    let tip = NSRect(x: max(rect.minX, left), y: rect.minY + 26, width: tipWidth, height: height)
+    let rightStart = max(x + 12, (avoid?.upperBound ?? x) + 8)
+    let leftEnd = min(x - 12, (avoid?.lowerBound ?? x) - 8)
+    let originX: CGFloat
+    if rightStart + tipWidth <= rect.maxX {
+        originX = rightStart
+    } else if leftEnd - tipWidth >= rect.minX {
+        originX = leftEnd - tipWidth
+    } else {
+        let rightSpace = rect.maxX - rightStart
+        let leftSpace = leftEnd - rect.minX
+        originX = rightSpace >= leftSpace ? min(rightStart, rect.maxX - tipWidth) : max(rect.minX, leftEnd - tipWidth)
+    }
+    let originY = min(rect.minY + 26, max(rect.minY + 4, rect.maxY - height - 4))
+    return NSRect(x: originX, y: originY, width: tipWidth, height: height)
+}
+
+/// Draws a scrub tooltip beside the pointer line at `x`, flipping to the left near the chart's right edge.
+/// The first line is the bold heading. Flipped coordinates.
+func drawChartTooltip(_ lines: [TooltipLine], at x: CGFloat, avoiding avoid: ClosedRange<CGFloat>? = nil,
+                      in rect: NSRect, palette: DocksidePalette) {
+    let font = NSFont.systemFont(ofSize: 10.5)
+    let boldFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+    let tip = chartTooltipFrame(lines, at: x, avoiding: avoid, in: rect)
     let path = NSBezierPath(roundedRect: tip, xRadius: 8, yRadius: 8)
     palette.plate.setFill()
     path.fill()

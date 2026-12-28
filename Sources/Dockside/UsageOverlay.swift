@@ -210,7 +210,7 @@ final class UsageOverlayView: NSView {
             } + (group.lead?.availableResets(at: now).map(\.expiryLine) ?? [])).joined(separator: ", ")
         }
         let sparkText = spark.map { $0.normalized(at: now) }.map { status in
-            let figures = sparkFigures(status, now: now)
+            let figures = sparkFigures(now: now)
             let model = SparkDrawing.accessibilityText(status, lanes: sparkLanes, at: now, includesSpeed: false)
             let speeds = SparkDrawing.spokenSpeeds(status, averageSpeed: figures?.average,
                                                    historyMinutes: sparkMinutes, at: now)
@@ -762,7 +762,7 @@ final class UsageOverlayView: NSView {
         let live = isLive(status, at: now)
         let lanes = SparkLanes(status, setting: sparkLanes, at: now)
         let queued = lanes.extraWaiting
-        let figures = sparkFigures(status, now: now)
+        let figures = sparkFigures(now: now)
         let headline = status.headline(plottedAverage: figures?.average)
         let avgText = headline.map { SparkStatus.speedString($0.value) }
         drawTileHeader(icon: (nil, BubblePanel.AccountIcon.images[.spark]), name: "Spark", banked: 0,

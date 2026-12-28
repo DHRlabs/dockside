@@ -1123,7 +1123,7 @@ private func checkStackedChart(
               "The zoom puts green on zero and amber on top up to 108.7 (\(scheme)): \(column.amber.min() ?? 0) \(y(108.7))")
         check(abs((column.green.min() ?? 0) - y(29.9)) < 2, "Green ends at the decode speed on the axis (\(scheme))")
 
-        let figures = steady.card.sparkFigures(now, now: at(0))
+        let figures = steady.card.sparkFigures(now: at(0))
         check(figures?.peak == 29.9 && figures?.low == 29.9 && figures?.last == 29.9,
               "Peak, low and last report decode speed, not the stacked total")
         func pixel(_ image: NSBitmapImageRep, _ x: CGFloat, _ y: CGFloat) -> NSColor {
@@ -1161,10 +1161,11 @@ private func checkStackedChart(
         check(amberDot.redComponent > amberDot.greenComponent + 0.1,
               "A prefill-only latest sample has an amber dot (\(scheme)): \(amberDot)")
 
-        // The legend starts well clear of the axis unit, with the longest "last" label beside it.
+        // The legend starts well clear of the axis unit, with the longest "last decode" label beside it.
         let idleAfter = reading(0, decode: 0, prefill: 675.6, phase: "prefilling", split: measured)
-        let crowded = zoom(card([SparkPoint(decode: 108.7), point, SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)],
-                                status: idleAfter))
+        let crowdedCard = card([SparkPoint(decode: 108.7), point, SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)],
+                               status: idleAfter)
+        let crowded = zoom(crowdedCard)
         try write(crowded.image, name: "stack-legend-\(scheme)", to: URL(fileURLWithPath: CommandLine.arguments[1]))
         let paper = pixel(crowded.image, x0 + 60, y0 - 7)
         let firstLegend = stride(from: x0 + 40, to: x1, by: 0.25).first { x in
@@ -1173,15 +1174,218 @@ private func checkStackedChart(
             }
         }
         check((firstLegend ?? 0) > x0 + 60, "The legend clears the tok/s label (\(scheme)): \(firstLegend ?? 0) \(x0)")
+        let prefillLegend = crowdedCard.card.sparkLastLegend(idleAfter,
+                                                             last: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8),
+                                                             figures: crowdedCard.card.sparkFigures(now: at(0)),
+                                                             live: false, now: at(0))
+        let decodeIdle = reading(0, decode: 0, prefill: 0, phase: "idle", split: measured)
+        let decodeLegend = crowdedCard.card.sparkLastLegend(decodeIdle, last: SparkPoint(decode: 29.9),
+                                                            figures: crowdedCard.card.sparkFigures(now: at(0)),
+                                                            live: false, now: at(0))
+        check(prefillLegend?.hasPrefix("last decode 29.9") == true && decodeLegend?.hasPrefix("last 29.9") == true,
+              "A prefill-only latest dot labels the legend last decode, while a decode dot keeps last (\(scheme)): "
+              + "\(prefillLegend ?? "nil") / \(decodeLegend ?? "nil")")
+
+        // Transition boundaries: butt caps keep narrow clean and pure-prefill runs unbridged on both 3-column
+        // 30-minute overview and 2-hour zoom.
+        func sampleHover(_ samples: [SparkSample], status: SparkStatus, minutes: Int = 30,
+                         threeColumn: Bool = false) -> HoverCardPanel {
+            let hover = HoverCardPanel()
+            hover.card.now = at(0)
+            hover.card.sparkMinutes = minutes
+            let readings: [UsageReading] = threeColumn ? [
+                UsageReading(label: "Codex", provider: .codex, duration: 7 * 86400, used: 38,
+                             resetsAt: at(5 * 86400), observedAt: at(0), stateIsOK: true, account: "Codex", isWeekly: true),
+                UsageReading(label: "Claude", provider: .claude, duration: 7 * 86400, used: 52,
+                             resetsAt: at(5 * 86400), observedAt: at(0), stateIsOK: true, account: "Claude", isWeekly: true)
+            ] : []
+            hover.update(readings, spark: status, sparkSamples: samples)
+            _ = hover.size(maxWidth: 800, maxHeight: 700)
+            return hover
+        }
+        func overviewPlot(_ hover: HoverCardPanel) -> NSRect {
+            let tile = hover.card.layout(width: hover.card.bounds.width, at: at(0)).tiles.last!
+            return NSRect(x: tile.minX + 10, y: tile.minY + 50, width: tile.width - 20, height: 60)
+        }
+        // Anchor the peak ring and latest dot away from -622.5s so neither overlaps the 2-hour transition column.
+        let mixedCleanSamples = [
+            SparkSample(at: at(-1200), value: SparkPoint(decode: 120)),
+            SparkSample(at: at(-1000), value: nil),
+            SparkSample(at: at(-645), value: point),
+            SparkSample(at: at(-630), value: SparkPoint(decode: 100)),
+            SparkSample(at: at(-615), value: SparkPoint(decode: 100)),
+            SparkSample(at: at(-600), value: point),
+            SparkSample(at: at(-300), value: nil),
+            SparkSample(at: at(0), value: SparkPoint(decode: 100))
+        ]
+        let decodePrefillSamples = [
+            SparkSample(at: at(-1200), value: SparkPoint(decode: 120)),
+            SparkSample(at: at(-1000), value: nil),
+            SparkSample(at: at(-645), value: SparkPoint(decode: 100)),
+            SparkSample(at: at(-630), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+            SparkSample(at: at(-615), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+            SparkSample(at: at(-600), value: SparkPoint(decode: 100)),
+            SparkSample(at: at(-300), value: nil),
+            SparkSample(at: at(0), value: SparkPoint(decode: 100))
+        ]
+        // 3-column 30-minute overview
+        do {
+            let cleanHover = sampleHover(mixedCleanSamples, status: now, minutes: 30, threeColumn: true)
+            let cleanPlot = overviewPlot(cleanHover)
+            let cleanImage = render(cleanHover.card, dark: dark)
+            let midX = cleanPlot.maxX - cleanPlot.width * 622.5 / 1800
+            let cleanMid = layerRows(cleanImage, column: midX, in: (cleanPlot.minY - 2)...(cleanPlot.maxY + 2))
+            check(cleanMid.amber.isEmpty && !cleanMid.green.isEmpty,
+                  "3-col 30m overview has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
+                  + "amber=\(cleanMid.amber.count) green=\(cleanMid.green.count)")
+
+            let prefillHover = sampleHover(decodePrefillSamples, status: now, minutes: 30, threeColumn: true)
+            let prefillPlot = overviewPlot(prefillHover)
+            let prefillImage = render(prefillHover.card, dark: dark)
+            let pMidX = prefillPlot.maxX - prefillPlot.width * 622.5 / 1800
+            let prefillMid = layerRows(prefillImage, column: pMidX, in: (prefillPlot.minY - 2)...(prefillPlot.maxY + 2))
+            check(prefillMid.green.isEmpty && !prefillMid.amber.isEmpty,
+                  "3-col 30m overview has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
+                  + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
+        }
+        // 2-hour zoom
+        do {
+            let cleanHover = sampleHover(mixedCleanSamples, status: now, minutes: 120)
+            let (cleanImage, cleanChart) = zoom(cleanHover)
+            let cx0 = cleanChart.minX + 34, cx1 = cleanChart.maxX - 10
+            let cy0 = cleanChart.minY + 16, cy1 = cleanChart.maxY - 20
+            let midX = cx1 - (cx1 - cx0) * 622.5 / 7200
+            let cleanMid = layerRows(cleanImage, column: midX, in: (cy0 - 2)...(cy1 + 2))
+            check(cleanMid.amber.isEmpty && !cleanMid.green.isEmpty,
+                  "2h zoom has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
+                  + "amber=\(cleanMid.amber.count) green=\(cleanMid.green.count)")
+
+            let prefillHover = sampleHover(decodePrefillSamples, status: now, minutes: 120)
+            let (prefillImage, prefillChart) = zoom(prefillHover)
+            let px0 = prefillChart.minX + 34, px1 = prefillChart.maxX - 10
+            let py0 = prefillChart.minY + 16, py1 = prefillChart.maxY - 20
+            let pMidX = px1 - (px1 - px0) * 622.5 / 7200
+            let prefillMid = layerRows(prefillImage, column: pMidX, in: (py0 - 2)...(py1 + 2))
+            check(prefillMid.green.isEmpty && !prefillMid.amber.isEmpty,
+                  "2h zoom has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
+                  + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
+        }
+
+        // Small-impact single mixed point renders both dots cleanly with amber above green.
+        do {
+            let smallImpact = SparkPoint(decode: 60, prefill: 30, prefillImpact: 3.5)
+            let isolated = [
+                SparkSample(at: at(-600), value: smallImpact),
+                SparkSample(at: at(-500), value: nil),
+                SparkSample(at: at(0), value: SparkPoint(decode: 60))
+            ]
+            let singleHover = sampleHover(isolated, status: now, minutes: 30)
+            let tilePlot = overviewPlot(singleHover)
+            let tileImage = render(singleHover.card, dark: dark)
+            let tileX = tilePlot.maxX - tilePlot.width * 600 / 1800
+            let tileCol = layerRows(tileImage, column: tileX, in: (tilePlot.minY - 2)...(tilePlot.maxY + 2))
+            check(!tileCol.green.isEmpty && !tileCol.amber.isEmpty
+                  && (tileCol.amber.min() ?? .greatestFiniteMagnitude) < (tileCol.green.max() ?? 0),
+                  "Small-impact single mixed point shows amber above green on overview (\(scheme)): "
+                  + "amber=\(tileCol.amber.count) green=\(tileCol.green.count)")
+
+            let (singleZoom, singleChart) = zoom(singleHover)
+            let sx0 = singleChart.minX + 34, sx1 = singleChart.maxX - 10
+            let sy0 = singleChart.minY + 16, sy1 = singleChart.maxY - 20
+            let zoomX = sx1 - (sx1 - sx0) * 600 / 1800
+            let zoomCol = layerRows(singleZoom, column: zoomX, in: (sy0 - 2)...(sy1 + 2))
+            check(!zoomCol.green.isEmpty && !zoomCol.amber.isEmpty
+                  && (zoomCol.amber.min() ?? .greatestFiniteMagnitude) < (zoomCol.green.min() ?? 0),
+                  "Small-impact single mixed point shows amber above green on zoom (\(scheme)): "
+                  + "amber=\(zoomCol.amber.count) green=\(zoomCol.green.count)")
+        }
+
+        // 90-second segment boundary (gapAfter = 90): 90s stays connected, 91s breaks cleanly.
+        do {
+            let boundary = [
+                SparkSample(at: at(-990), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-900), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-700), value: nil),
+                SparkSample(at: at(-591), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-500), value: SparkPoint(decode: 80))
+            ]
+            let gapHover = sampleHover(boundary, status: now, minutes: 30)
+            let (gapImage, gapChart) = zoom(gapHover)
+            let gx0 = gapChart.minX + 34, gx1 = gapChart.maxX - 10
+            let gy0 = gapChart.minY + 16, gy1 = gapChart.maxY - 20
+            let connectedX = gx1 - (gx1 - gx0) * 945 / 1800
+            let brokenX = gx1 - (gx1 - gx0) * 545.5 / 1800
+            let connectedCol = layerRows(gapImage, column: connectedX, in: gy0...(gy1 - 1))
+            let brokenCol = layerRows(gapImage, column: brokenX, in: gy0...(gy1 - 1))
+            check(!connectedCol.green.isEmpty && brokenCol.green.isEmpty,
+                  "gapAfter=90 keeps 90s connected and breaks 91s (\(scheme)): "
+                  + "90s=\(connectedCol.green.count) 91s=\(brokenCol.green.count)")
+        }
+
+        // Rendered scrub at 16m30s ago keeps both the amber and green dots uncovered by the tooltip.
+        do {
+            let scrubSamples = [
+                SparkSample(at: at(-1740), value: point),
+                SparkSample(at: at(-990), value: point),
+                SparkSample(at: at(-900), value: point),
+                SparkSample(at: at(-60), value: point),
+                SparkSample(at: at(0), value: point)
+            ]
+            let scrubHover = sampleHover(scrubSamples, status: now, minutes: 30)
+            scrubHover.card.zoomTo(.spark)
+            scrubHover.card.frame.size = scrubHover.card.fit(maxWidth: 644)
+            let scrubChart = scrubHover.card.zoomChart(.spark)
+            let sx0 = scrubChart.minX + 34, sx1 = scrubChart.maxX - 10
+            let palette = DocksidePalette(dark: dark)
+            let figures = scrubHover.card.sparkFigures(now: at(0))
+            for age in [1740.0, 990.0, 900.0, 60.0, 0.0] {
+                let hoverPt = NSPoint(x: sx1 - (sx1 - sx0) * CGFloat(age / 1800), y: scrubChart.midY)
+                let tip = scrubHover.card.sparkScrub(now, figures: figures, in: scrubChart, at: hoverPt,
+                                                     now: at(0), palette: palette)
+                check(tip != nil && tip!.dots.count == 2, "Mixed scrub at age \(age) produces both dots")
+                if let tip {
+                    let frame = chartTooltipFrame(tip.lines, at: tip.x,
+                                                  avoiding: scrubHover.card.scrubAvoidRange(tip), in: scrubChart)
+                    for dot in tip.dots {
+                        let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
+                        check(!frame.intersects(dotRect),
+                              "Tooltip frame \(frame) clears scrub dot \(dotRect) at age \(age) (\(scheme))")
+                    }
+                    if age == 990 {
+                        scrubHover.card.scrub = hoverPt
+                        let rendered = render(scrubHover.card, dark: dark)
+                        let greenDot = pixel(rendered, tip.dots[0].point.x, tip.dots[0].point.y)
+                        let amberDot = pixel(rendered, tip.dots[1].point.x, tip.dots[1].point.y)
+                        check(greenDot.greenComponent > greenDot.redComponent + 0.1
+                              && amberDot.redComponent > amberDot.greenComponent + 0.1,
+                              "Rendered tooltip at 16m30s leaves green and amber dots visible (\(scheme)): "
+                              + "green=\(greenDot) amber=\(amberDot)")
+                    }
+                }
+            }
+            // Offset pointer on the narrowest (15m) window still clears offset scrub dots.
+            scrubHover.card.sparkMinutes = 15
+            let narrowHover = NSPoint(x: sx1 - (sx1 - sx0) * CGFloat(40.0 / 900), y: scrubChart.midY)
+            if let narrowTip = scrubHover.card.sparkScrub(now, figures: scrubHover.card.sparkFigures(now: at(0)),
+                                                          in: scrubChart, at: narrowHover, now: at(0), palette: palette) {
+                let frame = chartTooltipFrame(narrowTip.lines, at: narrowTip.x,
+                                              avoiding: scrubHover.card.scrubAvoidRange(narrowTip), in: scrubChart)
+                for dot in narrowTip.dots {
+                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
+                    check(!frame.intersects(dotRect),
+                          "15m offset scrub tooltip \(frame) clears dot \(dotRect) (\(scheme))")
+                }
+            }
+        }
     }
 
-    // Tooltips: clean, mixed, prefill alone and a gap.
+    // Tooltips: clean, mixed, prefill alone, a gap, and expired samples outside the visible window.
     let tips = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { tips.stop() }
     let card = tips.checkCard
-    for (offset, decode, prefill, phase) in [(-900.0, 108.7, 0.0, "decoding"), (-600, 29.9, 675.6, "mixed"),
-                                             (-300, 0, 675.6, "prefilling"), (-120, 0, 0, "idle"),
-                                             (0, 100, 0, "decoding")] {
+    for (offset, decode, prefill, phase) in [(-1810.0, 95.0, 0.0, "decoding"), (-900.0, 108.7, 0.0, "decoding"),
+                                             (-600, 29.9, 675.6, "mixed"), (-300, 0, 675.6, "prefilling"),
+                                             (-120, 0, 0, "idle"), (0, 100, 0, "decoding")] {
         card.now = at(offset)
         tips.updateSpark(reading(offset, decode: decode, prefill: prefill, phase: phase, split: measured), at: at(offset))
     }
@@ -1191,15 +1395,19 @@ private func checkStackedChart(
     func hover(_ age: Double) -> [String] {
         card.scrubLines(at: NSPoint(x: chart.maxX - 10 - (chart.width - 44) * age / 1800, y: chart.midY))
     }
-    let clean = hover(900), mixed = hover(600), alone = hover(300), gap = hover(120)
+    let clean = hover(900), mixed = hover(600), alone = hover(300), gap = hover(120), expired = hover(1800)
     check(clean.contains("Decode 108.7 tok/s") && !clean.contains { $0.hasPrefix("Prefill 6") },
           "A clean sample's tooltip has decode only: \(clean)")
-    check(mixed.contains("Decode 29.9 tok/s") && mixed.contains("Prefill 675.6 tok/s (~78.8 est.)"),
-          "A mixed sample's tooltip has both, the cost marked estimated: \(mixed)")
-    check(!alone.contains { $0.hasPrefix("Decode") } && alone.contains("Prefill 675.6 tok/s (~78.8 est.)"),
+    check(mixed.contains("Decode 29.9 tok/s") && mixed.contains("Prefill 675.6 tok/s")
+          && mixed.contains("Impact (est.) ~78.8 tok/s"),
+          "A mixed sample's tooltip splits prefill and estimated impact into two short rows: \(mixed)")
+    check(!alone.contains { $0.hasPrefix("Decode") } && alone.contains("Prefill 675.6 tok/s")
+          && alone.contains("Impact (est.) ~78.8 tok/s"),
           "A prefill-only tooltip has no decode line: \(alone)")
     check(gap.contains("No speed reading") && gap.contains { $0.hasPrefix("Avg decoding") }
           && gap.contains { $0.hasPrefix("Prefill share") }, "A gap keeps the window lines below: \(gap)")
+    check(expired.contains("No speed reading"),
+          "An expired sample outside the visible drawing window cannot be scrubbed: \(expired)")
 }
 
 /// Lays renders out in one image, so every Spark state can be compared side by side.
@@ -1434,7 +1642,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
               "Offline \(name) bubble draws the last average where one exists")
     }
 
-    // 6. The chart plots only decoding samples.
+    // 6. The chart plots decoding and prefill polls, and breaks on idle or unknown phases.
     let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { panel.stop() }
     let card = panel.checkCard
@@ -1447,7 +1655,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           "Decoding and prefill polls are plotted; idle and unknown-phase polls mark gaps and repeats add nothing: \(plotted)")
     check(card.sparkSamples.map { $0.value?.prefill } == [0, 742.9, 742.9, nil, nil],
           "Each plotted sample carries its own prefill rate")
-    let figures = card.sparkFigures(idle, now: at(45))
+    let figures = card.sparkFigures(now: at(45))
     check(figures?.peak == 66 && figures?.average == 60 && figures?.low == 54,
           "Peak, average and low cover only decoding samples, never prefill-only ones")
 
@@ -1465,7 +1673,8 @@ private func checkActiveDecodeContract(in directory: URL) throws {
            "Waiting prompt"].allSatisfy { word in scrub.contains { $0.contains(word) } },
           "Spark zoom tooltip reports the clean average and the prefill details: \(scrub)")
     check(scrub.contains("Decode 10.4 tok/s") && !scrub.contains { $0.contains("54.0 tok/s") }
-          && scrub.contains { $0.hasPrefix("Prefill 812.0 tok/s (~") && $0.hasSuffix(" est.)") },
+          && scrub.contains("Prefill 812.0 tok/s")
+          && scrub.contains { $0.hasPrefix("Impact (est.) ~") && $0.hasSuffix(" tok/s") },
           "The tooltip gives the hovered reading's own rates: \(scrub)")
     check(!scrub.contains { $0.contains("30 min avg") || $0.contains("chart avg") },
           "A native Ladder's tooltip carries no second, chart-only average")
@@ -1498,7 +1707,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     legacyPanel.updateSpark(legacy(-30, tps: 40, running: 2), at: at(-30))
     legacyPanel.updateSpark(legacy(-15, tps: 60, running: 2), at: at(-15))
     legacyPanel.updateSpark(legacyIdle, at: at(0))
-    let legacyFigures = legacyPanel.checkCard.sparkFigures(legacyIdle, now: at(0))
+    let legacyFigures = legacyPanel.checkCard.sparkFigures(now: at(0))
     let legacySpoken = legacyPanel.checkCard.accessibilityValue() as? String ?? ""
     check(!legacyIdle.hasActiveDecodeFields && legacyFigures?.average == 50
           && legacySpoken.contains("50.0 tokens per second last"),
@@ -1559,7 +1768,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     check(settled.idleSince == at(45) && settled.stateText(at: at(45)) == "idle",
           "The idle clock starts with the first idle phase")
 
-    // 13. Prefill-only and idle polls break the line, and the tooltip does not reach across them.
+    // 13. Prefill-only polls plot at decode 0, idle polls break the line, and the tooltip does not reach across gaps.
     let gapPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { gapPanel.stop() }
     let gapCard = gapPanel.checkCard
@@ -1578,7 +1787,8 @@ private func checkActiveDecodeContract(in directory: URL) throws {
         let left = gapChart.minX + 34, right = gapChart.maxX - 10
         return gapCard.scrubLines(at: NSPoint(x: right - (right - left) * age / 1800, y: gapChart.midY))
     }
-    check(hover(age: 15).contains { $0.hasPrefix("Prefill 500.0 tok/s (~") }
+    check(hover(age: 15).contains("Prefill 500.0 tok/s")
+          && hover(age: 15).contains { $0.hasPrefix("Impact (est.) ~") && $0.hasSuffix(" tok/s") }
           && !hover(age: 15).contains { $0.hasPrefix("Decode") },
           "Hovering a prefill-only moment shows its prefill and no decode speed: \(hover(age: 15))")
     check(hover(age: 30).contains("Decode 66.0 tok/s") && hover(age: 0).contains("Decode 70.0 tok/s"),
