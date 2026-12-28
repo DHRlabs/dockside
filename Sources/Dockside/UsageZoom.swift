@@ -1386,15 +1386,15 @@ extension UsageOverlayView {
             let greenX: CGFloat
             let amberX: CGFloat
             if separateDots {
-                if x - 3.5 >= plot.x0 + 3 && x + 3.5 <= plot.x1 - 3 {
+                if x - 3.5 >= plot.x0 + 3.5 && x + 3.5 <= plot.x1 - 3.5 {
                     greenX = x - 3.5
                     amberX = x + 3.5
-                } else if x - 3.5 < plot.x0 + 3 {
-                    greenX = plot.x0 + 3
-                    amberX = plot.x0 + 10
+                } else if x - 3.5 < plot.x0 + 3.5 {
+                    greenX = plot.x0 + 3.5
+                    amberX = plot.x0 + 10.5
                 } else {
-                    greenX = plot.x1 - 10
-                    amberX = plot.x1 - 3
+                    greenX = plot.x1 - 10.5
+                    amberX = plot.x1 - 3.5
                 }
             } else {
                 greenX = x

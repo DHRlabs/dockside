@@ -1609,6 +1609,40 @@ private func checkStackedChart(
                       + "green=\(gCount) amber=\(aCount)")
             }
 
+            // Blocker 1 R3: adjacent collapsed segments separated by a synthetic gap (failed poll + recovery)
+            // allocate distinct device-pixel columns with a visible break in both color orders.
+            for (label, firstPt, secondPt) in [
+                ("decode-then-prefill", SparkPoint(decode: 40), SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                ("prefill-then-decode", SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8), SparkPoint(decode: 40))
+            ] {
+                let adj = sampleHover([
+                    SparkSample(at: at(-615), value: nil),
+                    SparkSample(at: at(-600), value: firstPt),
+                    SparkSample(at: at(-592.5), value: nil),
+                    SparkSample(at: at(-585), value: secondPt),
+                    SparkSample(at: at(-570), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let adjPlot = overviewPlot(adj)
+                let adjImg = render(adj.card, dark: dark, scale: 2)
+                let baseX = adjPlot.maxX - adjPlot.width * 600 / 7200
+                var gCols: [CGFloat] = [], aCols: [CGFloat] = []
+                for x in stride(from: baseX - 1.0, through: baseX + 3.0, by: 0.5) {
+                    let cols = layerRows(adjImg, column: x, in: (adjPlot.minY - 2)...(adjPlot.maxY + 1))
+                    if !cols.green.isEmpty { gCols.append(x) }
+                    if !cols.amber.isEmpty { aCols.append(x) }
+                }
+                let gapExists: Bool
+                if let gFirst = gCols.first, let aFirst = aCols.first {
+                    let lo = min(gFirst, aFirst), hi = max(gFirst, aFirst)
+                    gapExists = hi - lo >= 1.0
+                } else {
+                    gapExists = false
+                }
+                check(!gCols.isEmpty && !aCols.isEmpty && gapExists,
+                      "3-col 2h overview at 2x keeps adjacent collapsed \(label) separated (\(scheme)): "
+                      + "greenCols=\(gCols) amberCols=\(aCols)")
+            }
+
             // Blocker 2 R2: a cached live reading at age 30s stays live through SparkStatus.speedSampleAge (60s)
             // and does not falsely close with a ramp down to zero.
             let fresh30 = reading(-30, decode: 80, prefill: 0, phase: "decoding", split: measured)
