@@ -152,9 +152,25 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             return runs
         }
 
+        let deviceScale = max(1, abs(ctx.convertToDeviceSpace(CGSize(width: 1, height: 0)).width))
+        func clipInternal(_ run: ClosedRange<Int>, points: [CGPoint], _ draw: () -> Void) {
+            guard run.lowerBound > 0 || run.upperBound < last else {
+                draw()
+                return
+            }
+            // Snap internal layer boundaries inward to integer device pixels so 2x antialiasing cannot bridge a gap.
+            let leftX = run.lowerBound > 0 ? ceil(points[run.lowerBound].x * deviceScale) / deviceScale : rect.minX - 4
+            let rightX = run.upperBound < last ? floor(points[run.upperBound].x * deviceScale) / deviceScale : rect.maxX + 4
+            guard rightX > leftX else { return }
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: leftX, y: rect.minY - 4, width: rightX - leftX, height: rect.height + 8))
+            draw()
+            ctx.restoreGState()
+        }
+
         let greenRuns = activeRuns { $0.decode > 0 }
-        let green = CGMutablePath()
         for run in greenRuns {
+            let green = CGMutablePath()
             green.move(to: CGPoint(x: lower[run.lowerBound].x, y: base))
             green.addLine(to: lower[run.lowerBound])
             for index in (run.lowerBound + 1)...run.upperBound {
@@ -162,15 +178,17 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             }
             green.addLine(to: CGPoint(x: lower[run.upperBound].x, y: base))
             green.closeSubpath()
+            clipInternal(run, points: lower) {
+                ctx.addPath(green)
+                ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
+                ctx.fillPath()
+            }
         }
-        ctx.addPath(green)
-        ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
-        ctx.fillPath()
 
         // Bounded by both curves, so the two fills never overlap.
         let amberRuns = activeRuns { $0.prefillImpact > 0 }
-        let amber = CGMutablePath()
         for run in amberRuns {
+            let amber = CGMutablePath()
             amber.move(to: upper[run.lowerBound])
             for index in (run.lowerBound + 1)...run.upperBound {
                 addSmoothCurve(amber, from: upper[index - 1], to: upper[index])
@@ -180,13 +198,15 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 addSmoothCurve(amber, from: lower[index + 1], to: lower[index])
             }
             amber.closeSubpath()
+            clipInternal(run, points: upper) {
+                ctx.addPath(amber)
+                ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
+                ctx.fillPath()
+            }
         }
-        ctx.addPath(amber)
-        ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
-        ctx.fillPath()
 
-        // Each line runs only over stretches where its own layer has height. Butt caps and clipping at internal
-        // transition boundaries keep steep strokes from bleeding into adjacent clean or prefill-only intervals.
+        // Each line runs only over stretches where its own layer has height. Butt caps and pixel-snapped clipping at
+        // internal transition boundaries keep steep strokes from bleeding into adjacent clean or prefill-only intervals.
         func strokeRuns(_ runs: [ClosedRange<Int>], points: [CGPoint], color: NSColor) {
             for run in runs {
                 let path = CGMutablePath()
@@ -194,15 +214,9 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 for index in (run.lowerBound + 1)...run.upperBound {
                     addSmoothCurve(path, from: points[index - 1], to: points[index])
                 }
-                ctx.saveGState()
-                if run.lowerBound > 0 || run.upperBound < last {
-                    let leftX = run.lowerBound > 0 ? points[run.lowerBound].x : rect.minX - 4
-                    let rightX = run.upperBound < last ? points[run.upperBound].x : rect.maxX + 4
-                    ctx.clip(to: CGRect(x: leftX, y: rect.minY - 4,
-                                        width: max(0, rightX - leftX), height: rect.height + 8))
+                clipInternal(run, points: points) {
+                    strokeChartLine(ctx, path, color: color, cap: .butt)
                 }
-                strokeChartLine(ctx, path, color: color, cap: .butt)
-                ctx.restoreGState()
             }
         }
         strokeRuns(greenRuns, points: lower, color: palette.spark)
@@ -223,7 +237,7 @@ struct TooltipLine {
 /// The frame a chart tooltip occupies beside the pointer line at `x`, staying clear of `avoid` (such as scrub dots
 /// offset slightly from `x`) and flipping to the left near the chart's right edge. Flipped coordinates.
 func chartTooltipFrame(_ lines: [TooltipLine], at x: CGFloat, avoiding avoid: ClosedRange<CGFloat>? = nil,
-                       in rect: NSRect) -> NSRect {
+                       avoidingY avoidY: ClosedRange<CGFloat>? = nil, in rect: NSRect) -> NSRect {
     let font = NSFont.systemFont(ofSize: 10.5)
     let boldFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
     func width(_ index: Int, _ tip: TooltipLine) -> CGFloat {
@@ -237,26 +251,44 @@ func chartTooltipFrame(_ lines: [TooltipLine], at x: CGFloat, avoiding avoid: Cl
     let rightStart = max(x + 12, (avoid?.upperBound ?? x) + 8)
     let leftEnd = min(x - 12, (avoid?.lowerBound ?? x) - 8)
     let originX: CGFloat
+    var squeezed = false
     if rightStart + tipWidth <= rect.maxX {
         originX = rightStart
     } else if leftEnd - tipWidth >= rect.minX {
         originX = leftEnd - tipWidth
     } else {
+        squeezed = true
         let rightSpace = rect.maxX - rightStart
         let leftSpace = leftEnd - rect.minX
         originX = rightSpace >= leftSpace ? min(rightStart, rect.maxX - tipWidth) : max(rect.minX, leftEnd - tipWidth)
     }
-    let originY = min(rect.minY + 26, max(rect.minY + 4, rect.maxY - height - 4))
+    let defaultY = min(rect.minY + 26, max(rect.minY + 4, rect.maxY - height - 4))
+    let originY: CGFloat
+    if squeezed, let avoidY, let avoid, originX <= avoid.upperBound + 4, originX + tipWidth >= avoid.lowerBound - 4 {
+        let below = avoidY.upperBound + 8
+        let above = avoidY.lowerBound - 8 - height
+        if below + height <= rect.maxY - 2 {
+            originY = below
+        } else if above >= rect.minY + 2 {
+            originY = above
+        } else {
+            let bottomY = max(rect.minY + 2, rect.maxY - height - 2)
+            let topY = rect.minY + 2
+            originY = (bottomY - avoidY.upperBound) >= (avoidY.lowerBound - (topY + height)) ? bottomY : topY
+        }
+    } else {
+        originY = defaultY
+    }
     return NSRect(x: originX, y: originY, width: tipWidth, height: height)
 }
 
 /// Draws a scrub tooltip beside the pointer line at `x`, flipping to the left near the chart's right edge.
 /// The first line is the bold heading. Flipped coordinates.
 func drawChartTooltip(_ lines: [TooltipLine], at x: CGFloat, avoiding avoid: ClosedRange<CGFloat>? = nil,
-                      in rect: NSRect, palette: DocksidePalette) {
+                      avoidingY avoidY: ClosedRange<CGFloat>? = nil, in rect: NSRect, palette: DocksidePalette) {
     let font = NSFont.systemFont(ofSize: 10.5)
     let boldFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
-    let tip = chartTooltipFrame(lines, at: x, avoiding: avoid, in: rect)
+    let tip = chartTooltipFrame(lines, at: x, avoiding: avoid, avoidingY: avoidY, in: rect)
     let path = NSBezierPath(roundedRect: tip, xRadius: 8, yRadius: 8)
     palette.plate.setFill()
     path.fill()

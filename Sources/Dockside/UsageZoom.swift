@@ -888,6 +888,11 @@ extension UsageOverlayView {
         return minX...maxX
     }
 
+    func scrubAvoidYRange(_ scrub: Scrub) -> ClosedRange<CGFloat>? {
+        guard let minY = scrub.dots.map(\.point.y).min(), let maxY = scrub.dots.map(\.point.y).max() else { return nil }
+        return minY...maxY
+    }
+
     func drawScrub(_ scrub: Scrub, in rect: NSRect, palette: DocksidePalette) {
         stroke(segment(NSPoint(x: scrub.x, y: rect.minY + 6), NSPoint(x: scrub.x, y: rect.maxY - 20)),
                color: palette.primary.withAlphaComponent(0.4), width: 0.8)
@@ -897,7 +902,8 @@ extension UsageOverlayView {
             circle.fill()
             stroke(circle, color: palette.plate, width: 1)
         }
-        drawChartTooltip(scrub.lines, at: scrub.x, avoiding: scrubAvoidRange(scrub), in: rect, palette: palette)
+        drawChartTooltip(scrub.lines, at: scrub.x, avoiding: scrubAvoidRange(scrub),
+                         avoidingY: scrubAvoidYRange(scrub), in: rect, palette: palette)
     }
 
     // MARK: Spark zoom
@@ -1319,6 +1325,17 @@ extension UsageOverlayView {
             (current ? (decoding ? palette.spark : palette.amber) : palette.secondary).setFill()
             dot.fill()
             stroke(dot, color: palette.primary, width: 1)
+            // Keep a small prefill impact visible when the 8pt latest decode dot would otherwise cover it.
+            if decoding, last.point.prefillImpact > 0 {
+                let amberY = plot.y(last.point.total / top)
+                if center.y - amberY < 5.5 {
+                    let capCenter = NSPoint(x: center.x, y: max(plot.y0 + 2.2, min(amberY, center.y - 3.8)))
+                    let cap = NSBezierPath(ovalIn: NSRect(x: capCenter.x - 2.2, y: capCenter.y - 2.2,
+                                                          width: 4.4, height: 4.4))
+                    palette.amber.setFill()
+                    cap.fill()
+                }
+            }
             if let label = sparkLastLegend(status, last: last.point, figures: figures, live: live, now: now) {
                 // In the legend strip, where it can never print over the peak label.
                 legend(label)

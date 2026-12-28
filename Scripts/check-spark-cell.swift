@@ -1248,30 +1248,34 @@ private func checkStackedChart(
                   "3-col 30m overview has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
                   + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
         }
-        // 2-hour zoom
+        // 2-hour zoom across multiple fractional Retina pixel offsets
         do {
-            let cleanHover = sampleHover(mixedCleanSamples, status: now, minutes: 120)
-            let (cleanImage, cleanChart) = zoom(cleanHover)
-            let cx0 = cleanChart.minX + 34, cx1 = cleanChart.maxX - 10
-            let cy0 = cleanChart.minY + 16, cy1 = cleanChart.maxY - 20
-            let midX = cx1 - (cx1 - cx0) * 622.5 / 7200
-            let cleanMid = layerRows(cleanImage, column: midX, in: (cy0 - 2)...(cy1 + 2))
-            check(cleanMid.amber.isEmpty && !cleanMid.green.isEmpty,
-                  "2h zoom has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
-                  + "amber=\(cleanMid.amber.count) green=\(cleanMid.green.count)")
+            for shift in [0.0, -3.0, -6.0, -9.0, -12.0] {
+                let shiftedClean = mixedCleanSamples.map { SparkSample(at: $0.at.addingTimeInterval(shift), value: $0.value) }
+                let cleanHover = sampleHover(shiftedClean, status: now, minutes: 120)
+                let (cleanImage, cleanChart) = zoom(cleanHover)
+                let cx0 = cleanChart.minX + 34, cx1 = cleanChart.maxX - 10
+                let cy0 = cleanChart.minY + 16, cy1 = cleanChart.maxY - 20
+                let midX = cx1 - (cx1 - cx0) * (622.5 - shift) / 7200
+                let cleanMid = layerRows(cleanImage, column: midX, in: (cy0 - 2)...(cy1 + 2))
+                check(cleanMid.amber.isEmpty && !cleanMid.green.isEmpty,
+                      "2h zoom (shift \(shift)s) has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
+                      + "amber=\(cleanMid.amber.count) green=\(cleanMid.green.count)")
 
-            let prefillHover = sampleHover(decodePrefillSamples, status: now, minutes: 120)
-            let (prefillImage, prefillChart) = zoom(prefillHover)
-            let px0 = prefillChart.minX + 34, px1 = prefillChart.maxX - 10
-            let py0 = prefillChart.minY + 16, py1 = prefillChart.maxY - 20
-            let pMidX = px1 - (px1 - px0) * 622.5 / 7200
-            let prefillMid = layerRows(prefillImage, column: pMidX, in: (py0 - 2)...(py1 + 2))
-            check(prefillMid.green.isEmpty && !prefillMid.amber.isEmpty,
-                  "2h zoom has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
-                  + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
+                let shiftedPrefill = decodePrefillSamples.map { SparkSample(at: $0.at.addingTimeInterval(shift), value: $0.value) }
+                let prefillHover = sampleHover(shiftedPrefill, status: now, minutes: 120)
+                let (prefillImage, prefillChart) = zoom(prefillHover)
+                let px0 = prefillChart.minX + 34, px1 = prefillChart.maxX - 10
+                let py0 = prefillChart.minY + 16, py1 = prefillChart.maxY - 20
+                let pMidX = px1 - (px1 - px0) * (622.5 - shift) / 7200
+                let prefillMid = layerRows(prefillImage, column: pMidX, in: (py0 - 2)...(py1 + 2))
+                check(prefillMid.green.isEmpty && !prefillMid.amber.isEmpty,
+                      "2h zoom (shift \(shift)s) has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
+                      + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
+            }
         }
 
-        // Small-impact single mixed point renders both dots cleanly with amber above green.
+        // Small-impact single mixed point (both historical and latest) preserves visible amber above green.
         do {
             let smallImpact = SparkPoint(decode: 60, prefill: 30, prefillImpact: 3.5)
             let isolated = [
@@ -1298,6 +1302,20 @@ private func checkStackedChart(
                   && (zoomCol.amber.min() ?? .greatestFiniteMagnitude) < (zoomCol.green.min() ?? 0),
                   "Small-impact single mixed point shows amber above green on zoom (\(scheme)): "
                   + "amber=\(zoomCol.amber.count) green=\(zoomCol.green.count)")
+
+            let latestSmall = [
+                SparkSample(at: at(-600), value: SparkPoint(decode: 300)),
+                SparkSample(at: at(-500), value: nil),
+                SparkSample(at: at(0), value: smallImpact)
+            ]
+            let latestHover = sampleHover(latestSmall, status: now, minutes: 30)
+            let (latestZoom, latestChart) = zoom(latestHover)
+            let lx1 = latestChart.maxX - 10
+            let ly0 = latestChart.minY + 16, ly1 = latestChart.maxY - 20
+            let latestCol = layerRows(latestZoom, column: lx1, in: (ly0 - 2)...(ly1 + 2))
+            check(!latestCol.amber.isEmpty && !latestCol.green.isEmpty,
+                  "Latest mixed marker with small prefill impact keeps amber visible (\(scheme)): "
+                  + "amber=\(latestCol.amber.count) green=\(latestCol.green.count)")
         }
 
         // 90-second segment boundary (gapAfter = 90): 90s stays connected, 91s breaks cleanly.
@@ -1366,14 +1384,39 @@ private func checkStackedChart(
             // Offset pointer on the narrowest (15m) window still clears offset scrub dots.
             scrubHover.card.sparkMinutes = 15
             let narrowHover = NSPoint(x: sx1 - (sx1 - sx0) * CGFloat(40.0 / 900), y: scrubChart.midY)
-            if let narrowTip = scrubHover.card.sparkScrub(now, figures: scrubHover.card.sparkFigures(now: at(0)),
-                                                          in: scrubChart, at: narrowHover, now: at(0), palette: palette) {
+            let narrowTip = scrubHover.card.sparkScrub(now, figures: scrubHover.card.sparkFigures(now: at(0)),
+                                                       in: scrubChart, at: narrowHover, now: at(0), palette: palette)
+            check(narrowTip != nil && narrowTip!.dots.count == 2,
+                  "15m offset scrub returns a nonempty tooltip with both dots (\(scheme))")
+            if let narrowTip {
                 let frame = chartTooltipFrame(narrowTip.lines, at: narrowTip.x,
-                                              avoiding: scrubHover.card.scrubAvoidRange(narrowTip), in: scrubChart)
+                                              avoiding: scrubHover.card.scrubAvoidRange(narrowTip),
+                                              avoidingY: scrubHover.card.scrubAvoidYRange(narrowTip), in: scrubChart)
                 for dot in narrowTip.dots {
                     let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
                     check(!frame.intersects(dotRect),
                           "15m offset scrub tooltip \(frame) clears dot \(dotRect) (\(scheme))")
+                }
+            }
+            // Oversized 7-digit prefill/impact numbers with a 23s pointer offset still clear both dots.
+            let huge = SparkPoint(decode: 120_000, prefill: 762_000, prefillImpact: 266_700)
+            let hugeHover = sampleHover([SparkSample(at: at(-900), value: huge)], status: now, minutes: 30)
+            hugeHover.card.zoomTo(.spark)
+            hugeHover.card.frame.size = hugeHover.card.fit(maxWidth: 644)
+            let hugeChart = hugeHover.card.zoomChart(.spark)
+            let hx0 = hugeChart.minX + 34, hx1 = hugeChart.maxX - 10
+            let hugePt = NSPoint(x: hx1 - (hx1 - hx0) * CGFloat(877.0 / 1800), y: hugeChart.midY)
+            let hugeTip = hugeHover.card.sparkScrub(now, figures: hugeHover.card.sparkFigures(now: at(0)),
+                                                    in: hugeChart, at: hugePt, now: at(0), palette: palette)
+            check(hugeTip != nil && hugeTip!.dots.count == 2, "Huge-rate offset scrub produces both dots (\(scheme))")
+            if let hugeTip {
+                let frame = chartTooltipFrame(hugeTip.lines, at: hugeTip.x,
+                                              avoiding: hugeHover.card.scrubAvoidRange(hugeTip),
+                                              avoidingY: hugeHover.card.scrubAvoidYRange(hugeTip), in: hugeChart)
+                for dot in hugeTip.dots {
+                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
+                    check(!frame.intersects(dotRect),
+                          "Oversized tooltip \(frame) clears scrub dot \(dotRect) (\(scheme))")
                 }
             }
         }
@@ -1383,12 +1426,14 @@ private func checkStackedChart(
     let tips = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { tips.stop() }
     let card = tips.checkCard
-    for (offset, decode, prefill, phase) in [(-1810.0, 95.0, 0.0, "decoding"), (-900.0, 108.7, 0.0, "decoding"),
+    for (offset, decode, prefill, phase) in [(-900.0, 108.7, 0.0, "decoding"),
                                              (-600, 29.9, 675.6, "mixed"), (-300, 0, 675.6, "prefilling"),
                                              (-120, 0, 0, "idle"), (0, 100, 0, "decoding")] {
         card.now = at(offset)
         tips.updateSpark(reading(offset, decode: decode, prefill: prefill, phase: phase, split: measured), at: at(offset))
     }
+    // Inject an expired sample directly in the card buffer to verify sparkScrub's own visible-window filter.
+    card.sparkSamples.insert(SparkSample(at: at(-1810), value: SparkPoint(decode: 95)), at: 0)
     card.zoomTo(.spark)
     card.frame.size = card.fit(maxWidth: 644)
     let chart = card.zoomChart(.spark)
