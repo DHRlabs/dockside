@@ -1643,65 +1643,91 @@ private func checkStackedChart(
                       + "greenCols=\(gCols) amberCols=\(aCols)")
             }
 
-            // Blocker 1 R4: seven alternating isolated readings near the right edge shift left instead of overwriting.
-            do {
-                let rightGroup: [SparkSample] = [
-                    SparkSample(at: at(-225), value: nil),
-                    SparkSample(at: at(-210), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-195), value: nil),
-                    SparkSample(at: at(-180), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-165), value: nil),
-                    SparkSample(at: at(-150), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-135), value: nil),
-                    SparkSample(at: at(-120), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-105), value: nil),
-                    SparkSample(at: at(-90), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-75), value: nil),
-                    SparkSample(at: at(-60), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-45), value: nil),
-                    SparkSample(at: at(-30), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-15), value: nil)
-                ]
-                let rgHover = sampleHover(rightGroup, status: now, minutes: 120, threeColumn: true)
+            // Blocker 1 R4 + Blocker 1 R5: seven alternating isolated readings near the right edge (both with
+            // and without an initial idle sample) shift left with ordered distinct columns and empty breaks.
+            for (label, withInitialIdle, ages) in [
+                ("with-initial-idle", true, [210.0, 180, 150, 120, 90, 60, 30]),
+                ("no-initial-idle", false, [195.0, 165, 135, 105, 75, 45, 15])
+            ] {
+                var group: [SparkSample] = []
+                if withInitialIdle { group.append(SparkSample(at: at(-(ages[0] + 15)), value: nil)) }
+                for (i, age) in ages.enumerated() {
+                    let pt = (i % 2 == 0) ? SparkPoint(decode: 40) : SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)
+                    group.append(SparkSample(at: at(-age), value: pt))
+                    group.append(SparkSample(at: at(-(age - 15)), value: nil))
+                }
+                let rgHover = sampleHover(group, status: now, minutes: 120, threeColumn: true)
                 let rgPlot = overviewPlot(rgHover)
                 let rgImg = render(rgHover.card, dark: dark, scale: 2)
-                var greenCols = 0, amberCols = 0
-                for x in stride(from: rgPlot.maxX - 14, through: rgPlot.maxX, by: 0.5) {
+                var runs: [(kind: String, x: CGFloat)] = []
+                var lastKind = "empty"
+                for x in stride(from: rgPlot.maxX - 18, through: rgPlot.maxX, by: 0.5) {
                     let cols = layerRows(rgImg, column: x, in: (rgPlot.minY - 2)...(rgPlot.maxY + 1))
-                    if !cols.green.isEmpty { greenCols += 1 }
-                    if !cols.amber.isEmpty { amberCols += 1 }
+                    let kind = !cols.green.isEmpty ? "G" : (!cols.amber.isEmpty ? "A" : "empty")
+                    if kind != "empty" && kind != lastKind { runs.append((kind, x)) }
+                    lastKind = kind
                 }
-                check(greenCols >= 4 && amberCols >= 3,
-                      "Right-edge crowded isolated readings all stay visible without overwrite (\(scheme)): "
-                      + "greenCols=\(greenCols) amberCols=\(amberCols)")
+                let expectedOrder = ["G", "A", "G", "A", "G", "A", "G"]
+                check(runs.map(\.kind) == expectedOrder,
+                      "Right-edge crowded readings (\(label)) preserve all 7 ordered alternating columns (\(scheme)): \(runs)")
             }
 
-            // Blocker 2 R4: interior prefill reading next to decode after a collapsed decode is preserved.
-            do {
-                let interior = sampleHover([
+            // Blocker 2 R4 + Blocker 2 R5: shifted multi-pixel segment keeps final color transition intact.
+            for (label, firstColor, secondColor) in [
+                ("decode-then-prefill", SparkPoint(decode: 40), SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                ("prefill-then-decode", SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8), SparkPoint(decode: 40))
+            ] {
+                let shifted = sampleHover([
                     SparkSample(at: at(-615), value: nil),
-                    SparkSample(at: at(-600), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-600), value: firstColor),
                     SparkSample(at: at(-585), value: nil),
-                    SparkSample(at: at(-570), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-555), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-540), value: nil)
+                    SparkSample(at: at(-555), value: firstColor),
+                    SparkSample(at: at(-540), value: firstColor),
+                    SparkSample(at: at(-525), value: secondColor),
+                    SparkSample(at: at(-510), value: nil)
                 ], status: now, minutes: 120, threeColumn: true)
-                let intPlot = overviewPlot(interior)
-                let intImg = render(interior.card, dark: dark, scale: 2)
-                let x0 = intPlot.maxX - intPlot.width * 600 / 7200
+                let shPlot = overviewPlot(shifted)
+                let shImg = render(shifted.card, dark: dark, scale: 2)
+                let x0 = shPlot.maxX - shPlot.width * 600 / 7200
                 var amberTotal = 0, greenTotal = 0
-                for x in stride(from: x0 - 1, through: x0 + 4, by: 0.5) {
-                    let cols = layerRows(intImg, column: x, in: (intPlot.minY - 2)...(intPlot.maxY + 1))
+                for x in stride(from: x0 - 1, through: x0 + 6, by: 0.5) {
+                    let cols = layerRows(shImg, column: x, in: (shPlot.minY - 2)...(shPlot.maxY + 1))
                     amberTotal += cols.amber.count
                     greenTotal += cols.green.count
                 }
                 check(amberTotal > 0 && greenTotal > 0,
-                      "Interior prefill reading next to collapsed neighbor stays visible (\(scheme)): "
+                      "Shifted multi-pixel segment (\(label)) keeps final color transition visible (\(scheme)): "
                       + "amber=\(amberTotal) green=\(greenTotal)")
             }
 
-            // Blocker 3 R4: separate pure-prefill and pure-decode readings collapsing into one column
-            // never sum to an artificial peak above the measured 78.8 ceiling.
+            // Blocker 3 R5: internal clip intersecting outer segment clip preserves final color transition.
+            for (label, leadPt, tailPt) in [
+                ("decode-to-prefill", SparkPoint(decode: 40), SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                ("prefill-to-decode", SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8), SparkPoint(decode: 40))
+            ] {
+                let tailHover = sampleHover([
+                    SparkSample(at: at(-585), value: nil),
+                    SparkSample(at: at(-570), value: leadPt),
+                    SparkSample(at: at(-555), value: leadPt),
+                    SparkSample(at: at(-540), value: tailPt),
+                    SparkSample(at: at(-525), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let tPlot = overviewPlot(tailHover)
+                let tImg = render(tailHover.card, dark: dark, scale: 2)
+                let x0 = tPlot.maxX - tPlot.width * 570 / 7200
+                var amberTotal = 0, greenTotal = 0
+                for x in stride(from: x0 - 1, through: x0 + 4, by: 0.5) {
+                    let cols = layerRows(tImg, column: x, in: (tPlot.minY - 2)...(tPlot.maxY + 1))
+                    amberTotal += cols.amber.count
+                    greenTotal += cols.green.count
+                }
+                check(amberTotal > 0 && greenTotal > 0,
+                      "Internal clip preserves final transition (\(label)) against outer clip (\(scheme)): "
+                      + "amber=\(amberTotal) green=\(greenTotal)")
+            }
+
+            // Blocker 3 R4 + Blocker 4 R5: collapsed heterogeneous readings respect true heights without
+            // combining maxima or inflating tiny decode to another reading's tall peak.
             do {
                 let noSum = sampleHover([
                     SparkSample(at: at(-615), value: nil),
@@ -1716,16 +1742,56 @@ private func checkStackedChart(
                 let nsPlot = overviewPlot(noSum)
                 let nsImg = render(noSum.card, dark: dark, scale: 2)
                 let x0 = nsPlot.maxX - nsPlot.width * 540 / 7200
-                // Ceiling of 78.8 on a 78.8 * 1.15 = 90.62 plot sits at 13% below plot.minY (~7.8pt).
                 let expectedTop = nsPlot.maxY - nsPlot.height * (78.8 / (78.8 * 1.15))
-                var minY: CGFloat = .greatestFiniteMagnitude
+                var measured: [CGFloat] = []
                 for x in stride(from: x0 - 1, through: x0 + 4, by: 0.5) {
                     let cols = layerRows(nsImg, column: x, in: (nsPlot.minY - 1)...(nsPlot.maxY + 1))
-                    if let y = (cols.amber + cols.green).min() { minY = min(minY, y) }
+                    measured.append(contentsOf: cols.amber + cols.green)
                 }
-                check(minY >= expectedTop - 1.5,
+                check(!measured.isEmpty && (measured.min() ?? 0) >= expectedTop - 1.5,
                       "Collapsed heterogeneous run respects true peak ceiling without summing maxima (\(scheme)): "
-                      + "minY=\(minY) expectedTop=\(expectedTop)")
+                      + "count=\(measured.count) minY=\(measured.min() ?? -1) expectedTop=\(expectedTop)")
+
+                // 540s pure prefill 78.8 + 525s mixed (decode 1, impact 1) keeps amber dominant, not 102px green.
+                let dominated = sampleHover([
+                    SparkSample(at: at(-555), value: nil),
+                    SparkSample(at: at(-540), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-525), value: SparkPoint(decode: 1, prefill: 20, prefillImpact: 1)),
+                    SparkSample(at: at(-510), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let domPlot = overviewPlot(dominated)
+                let domImg = render(dominated.card, dark: dark, scale: 2)
+                let dx0 = domPlot.maxX - domPlot.width * 540 / 7200
+                var domAmber = 0, domGreen = 0
+                for x in stride(from: dx0 - 1, through: dx0 + 3, by: 0.5) {
+                    let cols = layerRows(domImg, column: x, in: (domPlot.minY - 1)...(domPlot.maxY + 1))
+                    domAmber += cols.amber.count
+                    domGreen += cols.green.count
+                }
+                check(domAmber > domGreen * 4 && domGreen > 0,
+                      "Collapsed 78.8 prefill + 1/1 mixed keeps amber dominant and green tiny (\(scheme)): "
+                      + "amber=\(domAmber) green=\(domGreen)")
+
+                // Separate pure prefill 1 and pure decode 1 on a 40-scaled chart both stay visible.
+                let equalTiny = sampleHover([
+                    SparkSample(at: at(-700), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-555), value: nil),
+                    SparkSample(at: at(-540), value: SparkPoint(decode: 0, prefill: 20, prefillImpact: 1)),
+                    SparkSample(at: at(-525), value: SparkPoint(decode: 1)),
+                    SparkSample(at: at(-510), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let eqPlot = overviewPlot(equalTiny)
+                let eqImg = render(equalTiny.card, dark: dark, scale: 2)
+                let ex0 = eqPlot.maxX - eqPlot.width * 540 / 7200
+                var eqAmber = 0, eqGreen = 0
+                for x in stride(from: ex0 - 1, through: ex0 + 3, by: 0.5) {
+                    let cols = layerRows(eqImg, column: x, in: (eqPlot.minY - 1)...(eqPlot.maxY + 1))
+                    eqAmber += cols.amber.count
+                    eqGreen += cols.green.count
+                }
+                check(eqAmber > 0 && eqGreen > 0,
+                      "Collapsed equal tiny pure prefill 1 + pure decode 1 both remain visible (\(scheme)): "
+                      + "amber=\(eqAmber) green=\(eqGreen)")
             }
 
             // P3 R4: collapsed mixed reading with decode 80 and prefill 1 preserves visible amber below green.
