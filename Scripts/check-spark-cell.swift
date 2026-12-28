@@ -1774,44 +1774,44 @@ private func checkStackedChart(
                 let dzPlot = NSRect(x: dzChart.minX + 34, y: dzChart.minY + 16,
                                     width: dzChart.width - 44, height: dzChart.height - 36)
                 let dzImg = render(dZoom.card, dark: dark, scale: 1)
-                let startRealX = dzPlot.maxX - dzPlot.width * 3600 / 7200
                 let endRealX = dzPlot.maxX - dzPlot.width * 1830 / 7200
                 let nowStartX = dzPlot.maxX - dzPlot.width * 60 / 7200
-                var activeZoomCols = 0
-                for x in stride(from: floor(startRealX), through: floor(endRealX), by: 1) {
-                    if !layerRows(dzImg, column: x, in: (dzPlot.minY - 2)...(dzPlot.maxY + 1)).green.isEmpty {
-                        activeZoomCols += 1
-                    }
+                let expectedZoomCols = Set((0..<60).map { idx -> CGFloat in
+                    let age = 3600.0 - Double(idx) * 30.0
+                    return floor(dzPlot.maxX - dzPlot.width * age / 7200)
+                })
+                let missingZoomCols = expectedZoomCols.filter { x in
+                    layerRows(dzImg, column: x, in: (dzPlot.minY - 2)...(dzPlot.maxY + 1)).green.isEmpty
                 }
                 var idleLeaks = 0
                 for x in stride(from: ceil(endRealX) + 2, through: floor(nowStartX) - 2, by: 1) {
                     let cols = layerRows(dzImg, column: x, in: (dzPlot.minY - 2)...(dzPlot.maxY + 1))
                     if !cols.green.isEmpty || !cols.amber.isEmpty { idleLeaks += 1 }
                 }
-                check(idleLeaks == 0 && activeZoomCols >= 30,
-                      "60 alternating readings at 1x zoom occupy their true timestamps with zero idle drift (\(scheme)): "
-                      + "activeCols=\(activeZoomCols) leaks=\(idleLeaks)")
+                check(idleLeaks == 0 && missingZoomCols.isEmpty,
+                      "60 alternating readings at 1x zoom cover every expected column with zero idle drift (\(scheme)): "
+                      + "expected=\(expectedZoomCols.count) missing=\(missingZoomCols.count) leaks=\(idleLeaks)")
 
                 let dOv = sampleHover(dense, status: now, minutes: 120, threeColumn: true)
                 let doPlot = overviewPlot(dOv)
                 let doImg = render(dOv.card, dark: dark, scale: 2)
-                let ovStartX = doPlot.maxX - doPlot.width * 3600 / 7200
                 let ovEndX = doPlot.maxX - doPlot.width * 1830 / 7200
                 let ovNowX = doPlot.maxX - doPlot.width * 60 / 7200
-                var activeOvCols = 0
-                for x in stride(from: floor(ovStartX * 2) / 2, through: floor(ovEndX * 2) / 2, by: 0.5) {
-                    if !layerRows(doImg, column: x, in: (doPlot.minY - 2)...(doPlot.maxY + 1)).green.isEmpty {
-                        activeOvCols += 1
-                    }
+                let expectedOvCols = Set((0..<60).map { idx -> CGFloat in
+                    let age = 3600.0 - Double(idx) * 30.0
+                    return floor((doPlot.maxX - doPlot.width * age / 7200) * 2) / 2
+                })
+                let missingOvCols = expectedOvCols.filter { x in
+                    layerRows(doImg, column: x, in: (doPlot.minY - 2)...(doPlot.maxY + 1)).green.isEmpty
                 }
                 var ovLeaks = 0
                 for x in stride(from: ceil(ovEndX * 2) / 2 + 1.0, through: floor(ovNowX * 2) / 2 - 1.0, by: 0.5) {
                     let cols = layerRows(doImg, column: x, in: (doPlot.minY - 2)...(doPlot.maxY + 1))
                     if !cols.green.isEmpty || !cols.amber.isEmpty { ovLeaks += 1 }
                 }
-                check(ovLeaks == 0 && activeOvCols >= 30,
-                      "60 alternating readings at 2x overview occupy their true timestamps with zero idle drift (\(scheme)): "
-                      + "activeCols=\(activeOvCols) leaks=\(ovLeaks)")
+                check(ovLeaks == 0 && missingOvCols.isEmpty,
+                      "60 alternating readings at 2x overview cover every expected column with zero idle drift (\(scheme)): "
+                      + "expected=\(expectedOvCols.count) missing=\(missingOvCols.count) leaks=\(ovLeaks)")
             }
 
             // Blocker 1 R7: 1x alternating decode 80 / impact 40 gives each column one drawing owner so collapsed
@@ -1835,8 +1835,8 @@ private func checkStackedChart(
                       + "amber=\(cols580.amber.count) green=\(cols580.green.count)")
             }
 
-            // Blocker 2 R7: pure prefill 78.8 + mixed (decode 10, impact 60) in one column keeps amber on bottom
-            // (0..60), green in its true mixed band (60..70), and amber peak above (70..78.8).
+            // Blocker 2 R7 + P3 R8: pure prefill 78.8 + mixed (decode 10, impact 60) in one column keeps amber on
+            // bottom (0..60), green in its measured [60..70] band, and amber peak above (70..78.8).
             do {
                 let mixCol = sampleHover([
                     SparkSample(at: at(-555), value: nil),
@@ -1848,12 +1848,78 @@ private func checkStackedChart(
                 let mcImg = render(mixCol.card, dark: dark, scale: 2)
                 let exactCol = floor((mcPlot.maxX - mcPlot.width * 540 / 7200) * 2) / 2
                 let mcCols = layerRows(mcImg, column: exactCol, in: (mcPlot.minY - 2)...(mcPlot.maxY + 1))
+                let topScale = 78.8 * 1.15
+                let expGreenTop = mcPlot.maxY - mcPlot.height * (70.0 / topScale)
+                let expGreenBottom = mcPlot.maxY - mcPlot.height * (60.0 / topScale)
                 check(!mcCols.green.isEmpty && !mcCols.amber.isEmpty
+                      && abs((mcCols.green.min() ?? -99) - expGreenTop) <= 1.5
+                      && abs((mcCols.green.max() ?? -99) - expGreenBottom) <= 1.5
                       && (mcCols.amber.max() ?? 0) > (mcCols.green.max() ?? 0)
                       && (mcCols.amber.min() ?? 9999) < (mcCols.green.min() ?? 0),
-                      "Collapsed pure-prefill 78.8 + mixed 60/10 keeps green inside [60..70] above bottom amber (\(scheme)): "
-                      + "amber=\(mcCols.amber.min() ?? -1)...\(mcCols.amber.max() ?? -1) "
-                      + "green=\(mcCols.green.min() ?? -1)...\(mcCols.green.max() ?? -1)")
+                      "Collapsed pure-prefill 78.8 + mixed 60/10 keeps measured green band [60..70] (\(scheme)): "
+                      + "green=\(mcCols.green.min() ?? -1)...\(mcCols.green.max() ?? -1) "
+                      + "exp=\(expGreenTop)...\(expGreenBottom)")
+            }
+
+            // Blocker 1 R8: multi-sample explicit idle stretch (660..615s) keeps every explicit idle column empty
+            // so the following segment's rising ramp never paints over idle readings.
+            do {
+                let multiIdle = sampleHover([
+                    SparkSample(at: at(-690), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-675), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-660), value: nil),
+                    SparkSample(at: at(-645), value: nil),
+                    SparkSample(at: at(-630), value: nil),
+                    SparkSample(at: at(-615), value: nil),
+                    SparkSample(at: at(-600), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-585), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-570), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-555), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-540), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let miPlot = overviewPlot(multiIdle)
+                let miImg = render(multiIdle.card, dark: dark, scale: 2)
+                var idlePaint = 0
+                for idleAge in [660.0, 645.0, 630.0, 615.0] {
+                    let col = floor((miPlot.maxX - miPlot.width * idleAge / 7200) * 2) / 2
+                    let rows = layerRows(miImg, column: col, in: (miPlot.minY - 2)...(miPlot.maxY + 1))
+                    idlePaint += rows.green.count + rows.amber.count
+                }
+                check(idlePaint == 0,
+                      "Rising ramp after multi-sample idle stretch leaves all explicit idle columns empty (\(scheme)): "
+                      + "idlePaint=\(idlePaint)")
+            }
+
+            // Blocker 2 R8: dense alternating mixed readings A(decode 70, impact 10) / B(decode 10, impact 70)
+            // every 15s (610..490s) preserve the full [10..80] green interval at the exact 550s column.
+            do {
+                var denseMix: [SparkSample] = [SparkSample(at: at(-625), value: nil)]
+                var idx = 0
+                var age: Double = 610
+                while age >= 490 {
+                    let pt = (idx % 2 == 0)
+                        ? SparkPoint(decode: 70, prefill: 200, prefillImpact: 10)
+                        : SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)
+                    denseMix.append(SparkSample(at: at(-age), value: pt))
+                    age -= 15
+                    idx += 1
+                }
+                denseMix.append(SparkSample(at: at(-475), value: nil))
+                let dmHover = sampleHover(denseMix, status: now, minutes: 120, threeColumn: true)
+                let dmPlot = overviewPlot(dmHover)
+                let dmImg = render(dmHover.card, dark: dark, scale: 2)
+                let col550 = floor((dmPlot.maxX - dmPlot.width * 550 / 7200) * 2) / 2
+                let c550 = layerRows(dmImg, column: col550, in: (dmPlot.minY - 2)...(dmPlot.maxY + 1))
+                let topScale = 80.0 * 1.15
+                let expGreenTop = dmPlot.maxY - dmPlot.height * (80.0 / topScale)
+                let expGreenBottom = dmPlot.maxY - dmPlot.height * (10.0 / topScale)
+                check(!c550.green.isEmpty && !c550.amber.isEmpty
+                      && abs((c550.green.min() ?? -99) - expGreenTop) <= 1.5
+                      && abs((c550.green.max() ?? -99) - expGreenBottom) <= 1.5
+                      && (c550.amber.max() ?? 0) > (c550.green.max() ?? 0),
+                      "Dense alternating mixed readings preserve full [10..80] green interval at 550s (\(scheme)): "
+                      + "green=\(c550.green.min() ?? -1)...\(c550.green.max() ?? -1) "
+                      + "exp=\(expGreenTop)...\(expGreenBottom)")
             }
 
             // Blocker 3 R7: dense alternating pure decode 40 / pure prefill 78.8 every 15s (610..310s) at 2x
