@@ -471,34 +471,20 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 colFirst[col] = reading.value
             }
         }
-        if info.readings.count >= 3 {
-            struct BoundaryChange {
-                var index: Int
-                var flip: Bool
-                var dAmber: Double
-                var dDecode: Double
-            }
-            var changes: [BoundaryChange] = []
+        // 3) both endpoints of any significant layer-boundary change narrower than a stroke (< 2pt),
+        //    covering single transitions, monotonic steps, and dense oscillations alike.
+        if info.readings.count >= 2 {
             for idx in 1..<info.readings.count {
                 let a = info.readings[idx - 1].value, b = info.readings[idx].value
                 let flip = (a.decode > 0) != (b.decode > 0) || (a.prefillImpact > 0) != (b.prefillImpact > 0)
-                let dAmber = b.prefillImpact - a.prefillImpact
-                let dDecode = b.decode - a.decode
-                if flip || abs(dAmber) > shiftThreshold || abs(dDecode) > shiftThreshold {
-                    changes.append(BoundaryChange(index: idx, flip: flip, dAmber: dAmber, dDecode: dDecode))
-                }
-            }
-            if changes.count >= 2 {
-                for j in 1..<changes.count {
-                    let c0 = changes[j - 1], c1 = changes[j]
-                    let reverses = (c0.dAmber * c1.dAmber < 0) || (c0.dDecode * c1.dDecode < 0)
-                    if (c0.flip || c1.flip || reverses),
-                       xForAge(info.readings[c1.index].age) - xForAge(info.readings[c0.index - 1].age) < 2.0 {
-                        for idx in (c0.index - 1)...c1.index {
-                            let col = pixelColumn(forAge: info.readings[idx].age)
-                            if !sharedColumns.contains(col), col >= bound.left, col < bound.right {
-                                overrideCols.insert(col)
-                            }
+                let shift = abs(b.prefillImpact - a.prefillImpact) > shiftThreshold
+                    || abs(b.decode - a.decode) > shiftThreshold
+                if (flip || shift),
+                   xForAge(info.readings[idx].age) - xForAge(info.readings[idx - 1].age) < 2.0 {
+                    for endpoint in [idx - 1, idx] {
+                        let col = pixelColumn(forAge: info.readings[endpoint].age)
+                        if !sharedColumns.contains(col), col >= bound.left, col < bound.right {
+                            overrideCols.insert(col)
                         }
                     }
                 }

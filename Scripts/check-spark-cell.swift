@@ -1885,9 +1885,46 @@ private func checkStackedChart(
                     let rows = layerRows(miImg, column: col, in: (miPlot.minY - 2)...(miPlot.maxY + 1))
                     idlePaint += rows.green.count + rows.amber.count
                 }
-                check(idlePaint == 0,
-                      "Rising ramp after multi-sample idle stretch leaves all explicit idle columns empty (\(scheme)): "
-                      + "idlePaint=\(idlePaint)")
+                let leftSegCol = floor((miPlot.maxX - miPlot.width * 675 / 7200) * 2) / 2
+                let rightSegCol = floor((miPlot.maxX - miPlot.width * 570 / 7200) * 2) / 2
+                let leftSegGreen = layerRows(miImg, column: leftSegCol, in: (miPlot.minY - 2)...(miPlot.maxY + 1)).green.count
+                let rightSegGreen = layerRows(miImg, column: rightSegCol, in: (miPlot.minY - 2)...(miPlot.maxY + 1)).green.count
+                check(idlePaint == 0 && leftSegGreen > 0 && rightSegGreen > 0,
+                      "Rising ramp after multi-sample idle stretch leaves all idle columns empty and keeps both segments (\(scheme)): "
+                      + "idlePaint=\(idlePaint) leftGreen=\(leftSegGreen) rightGreen=\(rightSegGreen)")
+            }
+
+            // Blocker 1 R9: single mixed transition (550s decode 70/impact 10 -> 535..490s decode 10/impact 70)
+            // preserves exact measured green intervals at both endpoint columns without amber stroke bleed.
+            do {
+                let singleStep = sampleHover([
+                    SparkSample(at: at(-565), value: nil),
+                    SparkSample(at: at(-550), value: SparkPoint(decode: 70, prefill: 200, prefillImpact: 10)),
+                    SparkSample(at: at(-535), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
+                    SparkSample(at: at(-520), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
+                    SparkSample(at: at(-505), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
+                    SparkSample(at: at(-490), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
+                    SparkSample(at: at(-475), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let ssPlot = overviewPlot(singleStep)
+                let ssImg = render(singleStep.card, dark: dark, scale: 2)
+                let topScale = 80.0 * 1.15
+                let expTop80 = ssPlot.maxY - ssPlot.height * (80.0 / topScale)
+                let exp10 = ssPlot.maxY - ssPlot.height * (10.0 / topScale)
+                let exp70 = ssPlot.maxY - ssPlot.height * (70.0 / topScale)
+                let col550 = floor((ssPlot.maxX - ssPlot.width * 550 / 7200) * 2) / 2
+                let col535 = floor((ssPlot.maxX - ssPlot.width * 535 / 7200) * 2) / 2
+                let c550 = layerRows(ssImg, column: col550, in: (ssPlot.minY - 2)...(ssPlot.maxY + 1))
+                let c535 = layerRows(ssImg, column: col535, in: (ssPlot.minY - 2)...(ssPlot.maxY + 1))
+                check(!c550.green.isEmpty && !c550.amber.isEmpty
+                      && abs((c550.green.min() ?? -99) - expTop80) <= 1.5
+                      && abs((c550.green.max() ?? -99) - exp10) <= 1.5
+                      && !c535.green.isEmpty && !c535.amber.isEmpty
+                      && abs((c535.green.min() ?? -99) - expTop80) <= 1.5
+                      && abs((c535.green.max() ?? -99) - exp70) <= 1.5,
+                      "Single mixed transition keeps exact [10..80] and [70..80] green bands at both endpoints (\(scheme)): "
+                      + "c550=\(c550.green.min() ?? -1)...\(c550.green.max() ?? -1) "
+                      + "c535=\(c535.green.min() ?? -1)...\(c535.green.max() ?? -1)")
             }
 
             // Blocker 2 R8: dense alternating mixed readings A(decode 70, impact 10) / B(decode 10, impact 70)
