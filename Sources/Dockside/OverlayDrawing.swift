@@ -181,210 +181,172 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
     let baseRamp = min(window * 0.008, 12)
     let plotLeftPx = Int(ceil(rect.minX * deviceScale))
     let plotRightPx = max(plotLeftPx + 1, Int(floor(rect.maxX * deviceScale)))
+    func pixelColumn(forAge age: TimeInterval) -> Int {
+        min(plotRightPx - 1, max(plotLeftPx, Int(floor(xForAge(age) * deviceScale))))
+    }
 
-    struct SegmentLayout {
+    func drawCollapsedColumn(_ col: Int, readings: [SparkPoint]) {
+        let colLeft = CGFloat(col) / deviceScale
+        let colWidth = 1 / deviceScale
+        // Preserve true paired reading heights: never mix one reading's amber height with another's total.
+        let peakTotal = readings.map(\.total).max() ?? 0
+        let maxPrefill = readings.map(\.prefillImpact).max() ?? 0
+        let maxDecode = readings.map(\.decode).max() ?? 0
+        let minBar: CGFloat = 1.65
+        let totalTop = base - min(1, max(0, peakTotal / top)) * rect.height
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: colLeft, y: clipTop, width: colWidth, height: clipBottom - clipTop))
+        if maxPrefill > 0 && maxDecode > 0 {
+            let bestMixed = readings.filter { $0.prefillImpact > 0 && $0.decode > 0 }
+                .max(by: { $0.total < $1.total })
+            if let paired = bestMixed, paired.total >= peakTotal - 0.001 {
+                // Genuine mixed reading achieves the peak: stack green above amber using adjusted amber top.
+                let amberRawTop = base - min(1, max(0, paired.prefillImpact / top)) * rect.height
+                let amberTop = max(clipTop + minBar, min(amberRawTop, base - minBar))
+                let greenTop = max(clipTop, min(base - min(1, max(0, paired.total / top)) * rect.height, amberTop - minBar))
+                ctx.setFillColor(palette.amber.cgColor)
+                ctx.fill(CGRect(x: colLeft, y: amberTop, width: colWidth, height: max(0, base - amberTop)))
+                ctx.setFillColor(palette.spark.cgColor)
+                ctx.fill(CGRect(x: colLeft, y: greenTop, width: colWidth, height: max(0, amberTop - greenTop)))
+            } else {
+                // Heterogeneous readings in one column: draw each at its own true height (taller in
+                // back, shorter in front from base) with guaranteed visibility and zero artificial sum.
+                let amberH = max(minBar, min(1, max(0, maxPrefill / top)) * rect.height)
+                let greenH = max(minBar, min(1, max(0, maxDecode / top)) * rect.height)
+                if maxPrefill > maxDecode {
+                    let backTop = max(clipTop, base - max(amberH, 2 * minBar))
+                    let frontH = min(greenH, max(minBar, base - backTop - minBar))
+                    let frontTop = base - frontH
+                    ctx.setFillColor(palette.amber.cgColor)
+                    ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
+                    ctx.setFillColor(palette.spark.cgColor)
+                    ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
+                } else if maxDecode > maxPrefill {
+                    let backTop = max(clipTop, base - max(greenH, 2 * minBar))
+                    let frontH = min(amberH, max(minBar, base - backTop - minBar))
+                    let frontTop = base - frontH
+                    ctx.setFillColor(palette.spark.cgColor)
+                    ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
+                    ctx.setFillColor(palette.amber.cgColor)
+                    ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
+                } else {
+                    let totalH = max(2 * minBar, amberH)
+                    let backTop = max(clipTop, base - totalH)
+                    let midTop = base - max(minBar, (base - backTop) / 2)
+                    ctx.setFillColor(palette.spark.cgColor)
+                    ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, midTop - backTop)))
+                    ctx.setFillColor(palette.amber.cgColor)
+                    ctx.fill(CGRect(x: colLeft, y: midTop, width: colWidth, height: max(0, base - midTop)))
+                }
+            }
+        } else if maxPrefill > 0 {
+            let y = max(clipTop, min(base - minBar, totalTop))
+            ctx.setFillColor(palette.amber.cgColor)
+            ctx.fill(CGRect(x: colLeft, y: y, width: colWidth, height: max(0, base - y)))
+        } else if maxDecode > 0 {
+            let y = max(clipTop, min(base - minBar, totalTop))
+            ctx.setFillColor(palette.spark.cgColor)
+            ctx.fill(CGRect(x: colLeft, y: y, width: colWidth, height: max(0, base - y)))
+        }
+        ctx.restoreGState()
+    }
+
+    // Exact non-shifting device-pixel ranges for every segment's active readings.
+    let activeRanges: [(left: Int, right: Int)] = segments.map { info in
+        let l = pixelColumn(forAge: info.readings[0].age)
+        let r = max(l + 1, min(plotRightPx, pixelColumn(forAge: info.readings[info.readings.count - 1].age) + 1))
+        return (l, r)
+    }
+
+    // Columns where two segments collide are owned exclusively by column aggregation (zero shifting, zero drift).
+    var sharedColumns = Set<Int>()
+    if activeRanges.count > 1 {
+        for index in 0..<(activeRanges.count - 1) {
+            if activeRanges[index + 1].left < activeRanges[index].right {
+                sharedColumns.insert(activeRanges[index + 1].left)
+            }
+        }
+    }
+
+    struct SegmentBounds {
         var left: Int
         var right: Int
-        var activeLeft: Int
-        var activeRight: Int
-        var shiftPx: Int = 0
-        var collapsed: Bool
         var openLeft: Bool
         var openRight: Bool
     }
 
-    // Pass 1: Preallocate integer device-pixel columns from each segment's actual drawn extent, keeping
-    // clipping (`left`/`right`) separate from rigid translation (`shiftPx`) so neighboring runs reserve
-    // distinct columns with a 1-pixel break and crowded right-edge groups shift cleanly left without
-    // clipping or erasing any reading.
-    var layouts: [SegmentLayout] = segments.enumerated().map { number, info in
-        let first = info.readings[0], newest = info.readings[info.readings.count - 1]
-        let previous = number > 0 ? segments[number - 1].readings : nil
-        let next = number + 1 < segments.count ? segments[number + 1].readings : nil
-        let openLeft = info.leftGapAge == nil && previous == nil
-        let openRight = info.rightGapAge == nil && next == nil
-        let activeLeft = min(plotRightPx - 1, max(plotLeftPx, Int(floor(xForAge(first.age) * deviceScale))))
-        let activeRight = min(plotRightPx, max(activeLeft + 1, Int(floor(xForAge(newest.age) * deviceScale)) + 1))
+    let bounds: [SegmentBounds] = segments.enumerated().map { number, info in
+        let active = activeRanges[number]
+        let openLeft = number == 0 && info.leftGapAge == nil && !sharedColumns.contains(active.left)
+        let openRight = number + 1 == segments.count && info.rightGapAge == nil && !sharedColumns.contains(active.right - 1)
 
-        let natLeft: Int
-        if let leftGap = info.leftGapAge {
-            natLeft = max(plotLeftPx, Int(floor(xForAge(leftGap) * deviceScale)) + 1)
-        } else if let prevNewest = previous?.last {
-            let midX = xForAge((prevNewest.age + first.age) / 2)
-            natLeft = max(plotLeftPx, Int(floor(midX * deviceScale)) + 1)
+        var left: Int
+        if number == 0 {
+            if let leftGap = info.leftGapAge {
+                let gapCol = pixelColumn(forAge: leftGap)
+                left = gapCol < active.left ? gapCol + 1 : active.left
+            } else {
+                left = plotLeftPx
+            }
         } else {
-            natLeft = plotLeftPx
-        }
-
-        let natRight: Int
-        if let rightGap = info.rightGapAge {
-            natRight = min(plotRightPx, Int(floor(xForAge(rightGap) * deviceScale)))
-        } else if let nextFirst = next?.first {
-            let midX = xForAge((newest.age + nextFirst.age) / 2)
-            natRight = min(plotRightPx, Int(floor(midX * deviceScale)))
-        } else {
-            natRight = plotRightPx
-        }
-
-        let holdLeft = number == 0 && info.leftGapAge == nil && first.age >= window - openSlack
-        let drawnLeft = holdLeft ? plotLeftPx
-            : max(natLeft, Int(floor(xForAge(min(window, first.age + baseRamp)) * deviceScale)))
-        let drawnRight = min(natRight, Int(ceil(xForAge(max(0, newest.age - baseRamp)) * deviceScale)))
-        let clampedLeft = min(drawnLeft, activeLeft)
-        let clampedRight = max(drawnRight, activeRight)
-        let segLeft = max(natLeft, clampedLeft)
-        let segRight = min(natRight, clampedRight)
-
-        if segRight > segLeft + 1 || (segRight > segLeft && segLeft <= activeLeft && segRight >= activeRight) {
-            let collapsed = segRight - segLeft <= 1
-            return SegmentLayout(left: segLeft, right: segRight, activeLeft: activeLeft, activeRight: activeRight,
-                                 collapsed: collapsed, openLeft: openLeft, openRight: openRight)
-        }
-        let activeX = xForAge(info.readings[info.readings.count / 2].age)
-        let col = min(plotRightPx - 1, max(plotLeftPx, Int(floor(activeX * deviceScale))))
-        return SegmentLayout(left: col, right: col + 1, activeLeft: col, activeRight: col + 1,
-                             collapsed: true, openLeft: openLeft, openRight: openRight)
-    }
-
-    // Forward pass: guarantee at least one empty device-pixel column between adjacent segments.
-    // Trim unused left ramp space when it does not touch active readings; otherwise shift rigidly.
-    if layouts.count > 1 {
-        for index in 1..<layouts.count {
-            let minLeft = layouts[index - 1].right + 1
-            if layouts[index].left < minLeft {
-                let needed = minLeft - layouts[index].left
-                if !layouts[index].collapsed,
-                   minLeft <= layouts[index].activeLeft + layouts[index].shiftPx,
-                   layouts[index].right > minLeft {
-                    layouts[index].left = minLeft
-                } else {
-                    layouts[index].left += needed
-                    layouts[index].right += needed
-                    layouts[index].shiftPx += needed
-                }
+            let prev = activeRanges[number - 1]
+            if active.left > prev.right {
+                let gapAge = segments[number - 1].rightGapAge ?? info.leftGapAge
+                    ?? ((segments[number - 1].readings.last!.age + info.readings[0].age) / 2)
+                let sep = min(active.left - 1, max(prev.right, pixelColumn(forAge: gapAge)))
+                left = sep + 1
+            } else {
+                left = active.left
             }
         }
+
+        var right: Int
+        if number + 1 == segments.count {
+            if let rightGap = info.rightGapAge {
+                let gapCol = pixelColumn(forAge: rightGap)
+                right = gapCol >= active.right ? gapCol : active.right
+            } else {
+                right = plotRightPx
+            }
+        } else {
+            let next = activeRanges[number + 1]
+            if next.left > active.right {
+                let gapAge = info.rightGapAge ?? segments[number + 1].leftGapAge
+                    ?? ((info.readings.last!.age + segments[number + 1].readings[0].age) / 2)
+                let sep = min(next.left - 1, max(active.right, pixelColumn(forAge: gapAge)))
+                right = sep
+            } else {
+                right = active.right
+            }
+        }
+
+        if sharedColumns.contains(active.left) {
+            left = max(left, active.left + 1)
+        }
+        if sharedColumns.contains(active.right - 1) {
+            right = min(right, active.right - 1)
+        }
+        return SegmentBounds(left: left, right: right, openLeft: openLeft, openRight: openRight)
     }
 
-    // Backward pass: if crowded segments pushed past the right plot edge, trim unused right ramp space
-    // or shift the crowded group rigidly left so every reading stays inside its clip.
-    if let lastIndex = layouts.indices.last, layouts[lastIndex].right > plotRightPx {
-        let over = layouts[lastIndex].right - plotRightPx
-        if !layouts[lastIndex].collapsed,
-           layouts[lastIndex].activeRight + layouts[lastIndex].shiftPx <= plotRightPx,
-           plotRightPx > layouts[lastIndex].left {
-            layouts[lastIndex].right = plotRightPx
-        } else {
-            let shift = min(over, max(0, layouts[lastIndex].left - plotLeftPx))
-            layouts[lastIndex].left -= shift
-            layouts[lastIndex].right -= shift
-            layouts[lastIndex].shiftPx -= shift
-            if layouts[lastIndex].right > plotRightPx {
-                layouts[lastIndex].right = plotRightPx
-                layouts[lastIndex].left = max(plotLeftPx, plotRightPx - 1)
-                layouts[lastIndex].collapsed = true
-            }
-        }
-        for index in stride(from: lastIndex - 1, through: 0, by: -1) {
-            let limit = layouts[index + 1].left - 1
-            if layouts[index].right > limit {
-                if !layouts[index].collapsed,
-                   layouts[index].activeRight + layouts[index].shiftPx <= limit,
-                   limit > layouts[index].left {
-                    layouts[index].right = limit
-                } else {
-                    let needed = layouts[index].right - limit
-                    let shift = min(needed, max(0, layouts[index].left - plotLeftPx))
-                    layouts[index].left -= shift
-                    layouts[index].right -= shift
-                    layouts[index].shiftPx -= shift
-                    if layouts[index].right > limit {
-                        layouts[index].right = max(plotLeftPx + 1, limit)
-                        layouts[index].left = max(plotLeftPx, layouts[index].right - 1)
-                        layouts[index].collapsed = true
-                    }
-                }
-            }
-        }
-    }
+    var collapsedColumns: [Int: [SparkPoint]] = [:]
 
     for (number, info) in segments.enumerated() {
+        let bound = bounds[number]
+        for reading in info.readings {
+            let col = pixelColumn(forAge: reading.age)
+            if sharedColumns.contains(col) || bound.right - bound.left <= 1 {
+                collapsedColumns[col, default: []].append(reading.value)
+            }
+        }
+        guard bound.right - bound.left >= 2 else { continue }
+
         var segment = info.readings
         let first = info.readings[0], newest = info.readings[info.readings.count - 1]
         let previous = number > 0 ? segments[number - 1].readings : nil
         let next = number + 1 < segments.count ? segments[number + 1].readings : nil
-        let layout = layouts[number]
-
-        if layout.collapsed || layout.right - layout.left <= 1 {
-            let colLeft = CGFloat(layout.left) / deviceScale
-            let colWidth = 1 / deviceScale
-            // Preserve true paired reading heights: never mix one reading's amber height with another's total.
-            let peakTotal = info.readings.map(\.value.total).max() ?? 0
-            let maxPrefill = info.readings.map(\.value.prefillImpact).max() ?? 0
-            let maxDecode = info.readings.map(\.value.decode).max() ?? 0
-            let minBar: CGFloat = 1.65
-            let totalTop = base - min(1, max(0, peakTotal / top)) * rect.height
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: colLeft, y: clipTop, width: colWidth, height: clipBottom - clipTop))
-            if maxPrefill > 0 && maxDecode > 0 {
-                let bestMixed = info.readings.filter { $0.value.prefillImpact > 0 && $0.value.decode > 0 }
-                    .max(by: { $0.value.total < $1.value.total })?.value
-                if let paired = bestMixed, paired.total >= peakTotal - 0.001 {
-                    // Genuine mixed reading achieves the peak: stack green above amber using adjusted amber top.
-                    let amberRawTop = base - min(1, max(0, paired.prefillImpact / top)) * rect.height
-                    let amberTop = max(clipTop + minBar, min(amberRawTop, base - minBar))
-                    let greenTop = max(clipTop, min(base - min(1, max(0, paired.total / top)) * rect.height, amberTop - minBar))
-                    ctx.setFillColor(palette.amber.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: amberTop, width: colWidth, height: max(0, base - amberTop)))
-                    ctx.setFillColor(palette.spark.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: greenTop, width: colWidth, height: max(0, amberTop - greenTop)))
-                } else {
-                    // Heterogeneous readings collapsed to one column: draw each at its own true height (taller in
-                    // back, shorter in front from base) with guaranteed visibility and zero artificial sum.
-                    let amberH = max(minBar, min(1, max(0, maxPrefill / top)) * rect.height)
-                    let greenH = max(minBar, min(1, max(0, maxDecode / top)) * rect.height)
-                    if maxPrefill > maxDecode {
-                        let backTop = max(clipTop, base - max(amberH, 2 * minBar))
-                        let frontH = min(greenH, max(minBar, base - backTop - minBar))
-                        let frontTop = base - frontH
-                        ctx.setFillColor(palette.amber.cgColor)
-                        ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
-                        ctx.setFillColor(palette.spark.cgColor)
-                        ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
-                    } else if maxDecode > maxPrefill {
-                        let backTop = max(clipTop, base - max(greenH, 2 * minBar))
-                        let frontH = min(amberH, max(minBar, base - backTop - minBar))
-                        let frontTop = base - frontH
-                        ctx.setFillColor(palette.spark.cgColor)
-                        ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
-                        ctx.setFillColor(palette.amber.cgColor)
-                        ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
-                    } else {
-                        let totalH = max(2 * minBar, amberH)
-                        let backTop = max(clipTop, base - totalH)
-                        let midTop = base - max(minBar, (base - backTop) / 2)
-                        ctx.setFillColor(palette.spark.cgColor)
-                        ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, midTop - backTop)))
-                        ctx.setFillColor(palette.amber.cgColor)
-                        ctx.fill(CGRect(x: colLeft, y: midTop, width: colWidth, height: max(0, base - midTop)))
-                    }
-                }
-            } else if maxPrefill > 0 {
-                let y = max(clipTop, min(base - minBar, totalTop))
-                ctx.setFillColor(palette.amber.cgColor)
-                ctx.fill(CGRect(x: colLeft, y: y, width: colWidth, height: max(0, base - y)))
-            } else if maxDecode > 0 {
-                let y = max(clipTop, min(base - minBar, totalTop))
-                ctx.setFillColor(palette.spark.cgColor)
-                ctx.fill(CGRect(x: colLeft, y: y, width: colWidth, height: max(0, base - y)))
-            }
-            ctx.restoreGState()
-            continue
-        }
-
-        let deltaX = CGFloat(layout.shiftPx) / deviceScale
-        let segClipLeft = (layout.openLeft && layout.shiftPx == 0) ? rect.minX - 4 : CGFloat(layout.left) / deviceScale
-        let segClipRight = (layout.openRight && layout.shiftPx == 0) ? rect.maxX + 4 : CGFloat(layout.right) / deviceScale
+        let segClipLeft = bound.openLeft ? rect.minX - 4 : CGFloat(bound.left) / deviceScale
+        let segClipRight = bound.openRight ? rect.maxX + 4 : CGFloat(bound.right) / deviceScale
 
         // Sharp edges to zero against a break. Drawing only: figures and scrub never see these points.
         if first.age < window {
@@ -395,7 +357,7 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 let segGap = previous?.last.map { $0.age - first.age } ?? .infinity
                 let explicitGap = info.leftGapAge.map { max(0, $0 - first.age) } ?? .infinity
                 let clipLimit = (info.leftGapAge != nil || previous != nil)
-                    ? max(0, ageForX(segClipLeft - deltaX) - first.age) : .infinity
+                    ? max(0, ageForX(segClipLeft) - first.age) : .infinity
                 let ramp = min(baseRamp, window - first.age, segGap * 0.35, explicitGap, clipLimit)
                 if ramp > 0 { segment.insert((first.age + ramp, SparkPoint(decode: 0)), at: 0) }
             }
@@ -405,25 +367,28 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             let segGap = next?.first.map { newest.age - $0.age } ?? .infinity
             let explicitGap = info.rightGapAge.map { max(0, newest.age - $0) } ?? .infinity
             let clipLimit = (info.rightGapAge != nil || next != nil)
-                ? max(0, newest.age - ageForX(segClipRight - deltaX)) : .infinity
+                ? max(0, newest.age - ageForX(segClipRight)) : .infinity
             let ramp = min(baseRamp, newest.age, segGap * 0.35, explicitGap, clipLimit)
             if ramp > 0 { segment.append((newest.age - ramp, SparkPoint(decode: 0))) }
         }
         func point(_ age: TimeInterval, _ value: Double) -> CGPoint {
-            CGPoint(x: xForAge(age) + deltaX, y: base - min(1, max(0, value / top)) * rect.height)
+            CGPoint(x: xForAge(age), y: base - min(1, max(0, value / top)) * rect.height)
         }
         let lower = segment.map { point($0.age, $0.value.prefillImpact) }
         let upper = segment.map { point($0.age, $0.value.total) }
+        // If the entire segment's geometry spans less than one device pixel, render at its true column(s).
+        if segment.count == 1 || (upper[segment.count - 1].x - upper[0].x) < 1.0 / deviceScale {
+            for reading in info.readings {
+                let col = pixelColumn(forAge: reading.age)
+                if !sharedColumns.contains(col) {
+                    collapsedColumns[col, default: []].append(reading.value)
+                }
+            }
+            continue
+        }
         ctx.saveGState()
         // Vertical clip stops at `base` so horizontal ramp tails never paint below the plot baseline.
         ctx.clip(to: CGRect(x: segClipLeft, y: clipTop, width: segClipRight - segClipLeft, height: clipBottom - clipTop))
-        // Reachable when an isolated live or edge reading sits within a device pixel of an explicit gap.
-        if segment.count == 1 {
-            if segment[0].value.prefillImpact > 0 { fillChartDot(ctx, at: lower[0], color: palette.amber) }
-            if segment[0].value.decode > 0 { fillChartDot(ctx, at: upper[0], color: palette.spark) }
-            ctx.restoreGState()
-            continue
-        }
         let last = segment.count - 1
         func activeRuns(where shows: (SparkPoint) -> Bool) -> [ClosedRange<Int>] {
             var runs: [ClosedRange<Int>] = []
@@ -440,38 +405,46 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             return runs
         }
 
-        func clipInternal(_ run: ClosedRange<Int>, points: [CGPoint], _ draw: () -> Void) {
+        // Return a valid continuous clip for `run`, or `nil` when snapping/clipping leaves < 1 device pixel
+        // of actual geometry inside the clip (in which case we paint the run's true column bar directly).
+        func continuousClip(for run: ClosedRange<Int>, points: [CGPoint]) -> CGRect? {
             guard run.lowerBound > 0 || run.upperBound < last else {
-                draw()
-                return
+                return CGRect(x: segClipLeft, y: clipTop, width: segClipRight - segClipLeft, height: clipBottom - clipTop)
             }
-            // Snap internal layer boundaries inward to integer device pixels and intersect with the outer
-            // segment clip BEFORE testing for collapse, so a final transition right against `segClipRight`
-            // reserves a visible device-pixel column strictly inside the segment instead of clipping empty.
             let rawLeft = run.lowerBound > 0 ? ceil(points[run.lowerBound].x * deviceScale) / deviceScale : segClipLeft
             let rawRight = run.upperBound < last ? floor(points[run.upperBound].x * deviceScale) / deviceScale : segClipRight
             let effLeft = max(segClipLeft, rawLeft)
             let effRight = min(segClipRight, rawRight)
-            let clipLeft: CGFloat
-            let clipRight: CGFloat
-            if effRight > effLeft {
-                clipLeft = effLeft
-                clipRight = effRight
-            } else {
-                let activeX = points[(run.lowerBound + run.upperBound) / 2].x
-                let rawCol = floor(activeX * deviceScale) / deviceScale
-                let maxColLeft = max(segClipLeft, segClipRight - 1 / deviceScale)
-                clipLeft = min(maxColLeft, max(segClipLeft, rawCol))
-                clipRight = clipLeft + 1 / deviceScale
+            let inkLeft = max(effLeft, points[run.lowerBound].x)
+            let inkRight = min(effRight, points[run.upperBound].x)
+            guard effRight > effLeft, inkRight - inkLeft >= 1.0 / deviceScale else { return nil }
+            return CGRect(x: effLeft, y: clipTop, width: effRight - effLeft, height: clipBottom - clipTop)
+        }
+
+        var collapsedAmberCols: [Int: [SparkPoint]] = [:]
+        var collapsedGreenCols: [Int: [SparkPoint]] = [:]
+        func recordCollapsedRun(_ run: ClosedRange<Int>, isAmber: Bool) {
+            for index in run {
+                let entry = segment[index]
+                let active = isAmber ? entry.value.prefillImpact > 0 : entry.value.decode > 0
+                guard active else { continue }
+                let col = pixelColumn(forAge: entry.age)
+                guard !sharedColumns.contains(col) else { continue }
+                let clampedCol = min(bound.right - 1, max(bound.left, col))
+                if isAmber {
+                    collapsedAmberCols[clampedCol, default: []].append(entry.value)
+                } else {
+                    collapsedGreenCols[clampedCol, default: []].append(entry.value)
+                }
             }
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: clipLeft, y: clipTop, width: clipRight - clipLeft, height: clipBottom - clipTop))
-            draw()
-            ctx.restoreGState()
         }
 
         let amberRuns = activeRuns { $0.prefillImpact > 0 }
         for run in amberRuns {
+            guard let clipRect = continuousClip(for: run, points: lower) else {
+                recordCollapsedRun(run, isAmber: true)
+                continue
+            }
             let amber = CGMutablePath()
             amber.move(to: CGPoint(x: lower[run.lowerBound].x, y: base))
             amber.addLine(to: lower[run.lowerBound])
@@ -480,16 +453,21 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             }
             amber.addLine(to: CGPoint(x: lower[run.upperBound].x, y: base))
             amber.closeSubpath()
-            clipInternal(run, points: lower) {
-                ctx.addPath(amber)
-                ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
-                ctx.fillPath()
-            }
+            ctx.saveGState()
+            ctx.clip(to: clipRect)
+            ctx.addPath(amber)
+            ctx.setFillColor(palette.amber.withAlphaComponent(0.44).cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
         }
 
         // Bounded by both curves, so the two fills never overlap.
         let greenRuns = activeRuns { $0.decode > 0 }
         for run in greenRuns {
+            guard let clipRect = continuousClip(for: run, points: upper) else {
+                recordCollapsedRun(run, isAmber: false)
+                continue
+            }
             let green = CGMutablePath()
             green.move(to: upper[run.lowerBound])
             for index in (run.lowerBound + 1)...run.upperBound {
@@ -500,11 +478,12 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 addSmoothCurve(green, from: lower[index + 1], to: lower[index])
             }
             green.closeSubpath()
-            clipInternal(run, points: upper) {
-                ctx.addPath(green)
-                ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
-                ctx.fillPath()
-            }
+            ctx.saveGState()
+            ctx.clip(to: clipRect)
+            ctx.addPath(green)
+            ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
         }
 
         // Each line runs only over stretches where its own layer has height. Butt caps and pixel-snapped clipping at
@@ -526,16 +505,48 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             return !left.isAmber && right.isAmber
         }
         for stroke in allStrokes {
+            guard let clipRect = continuousClip(for: stroke.run, points: stroke.points) else { continue }
             let path = CGMutablePath()
             path.move(to: stroke.points[stroke.run.lowerBound])
             for index in (stroke.run.lowerBound + 1)...stroke.run.upperBound {
                 addSmoothCurve(path, from: stroke.points[index - 1], to: stroke.points[index])
             }
-            clipInternal(stroke.run, points: stroke.points) {
-                strokeChartLine(ctx, path, color: stroke.color, cap: .butt)
+            ctx.saveGState()
+            ctx.clip(to: clipRect)
+            strokeChartLine(ctx, path, color: stroke.color, cap: .butt)
+            ctx.restoreGState()
+        }
+
+        // Paint any sub-pixel internal color transitions directly at their reserved column(s) so neither
+        // inward snapping nor edge proximity can erase a real prefill or decode transition.
+        let minBar: CGFloat = 1.65
+        for col in Set(collapsedAmberCols.keys).union(collapsedGreenCols.keys).sorted() {
+            let aPts = collapsedAmberCols[col] ?? []
+            let gPts = collapsedGreenCols[col] ?? []
+            if !aPts.isEmpty && !gPts.isEmpty {
+                drawCollapsedColumn(col, readings: aPts + gPts)
+            } else if let peak = gPts.max(by: { $0.total < $1.total }) {
+                let colLeft = CGFloat(col) / deviceScale
+                let colWidth = 1 / deviceScale
+                let amberTop = peak.prefillImpact > 0
+                    ? max(clipTop + minBar, min(base - minBar, base - min(1, max(0, peak.prefillImpact / top)) * rect.height))
+                    : base
+                let greenTop = max(clipTop, min(base - min(1, max(0, peak.total / top)) * rect.height, amberTop - minBar))
+                ctx.setFillColor(palette.spark.cgColor)
+                ctx.fill(CGRect(x: colLeft, y: greenTop, width: colWidth, height: max(0, amberTop - greenTop)))
+            } else if let peak = aPts.max(by: { $0.prefillImpact < $1.prefillImpact }) {
+                let colLeft = CGFloat(col) / deviceScale
+                let colWidth = 1 / deviceScale
+                let amberTop = max(clipTop, min(base - minBar, base - min(1, max(0, peak.prefillImpact / top)) * rect.height))
+                ctx.setFillColor(palette.amber.cgColor)
+                ctx.fill(CGRect(x: colLeft, y: amberTop, width: colWidth, height: max(0, base - amberTop)))
             }
         }
         ctx.restoreGState()
+    }
+
+    for col in collapsedColumns.keys.sorted() {
+        drawCollapsedColumn(col, readings: collapsedColumns[col]!)
     }
     ctx.restoreGState()
 }
