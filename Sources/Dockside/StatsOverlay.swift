@@ -281,7 +281,7 @@ final class StatsOverlayView: NSView {
                      color: palette.primary, alignment: .right)
             drawMinuteChart(tile.samples, now: now, range: tile.range,
                             in: NSRect(x: x, y: y + 27, width: content, height: 31),
-                            color: tile.color(palette), palette: palette, flipped: true)
+                            color: tile.color(palette), palette: palette)
             drawText("Peak \(tile.peak)", in: NSRect(x: x, y: y + 62, width: content, height: 14),
                      font: textFont, color: palette.secondary)
             if let detail = tile.detail {

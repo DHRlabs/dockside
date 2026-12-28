@@ -2,9 +2,9 @@ import AppKit
 
 extension BubblePanel {
     fileprivate var usageOverlay: HoverCardPanel { hoverCard }
-    fileprivate func speedSamples(at now: Date) -> [MinuteSamples<Double?>.Sample] { sparkHistory.samples(at: now) }
-    fileprivate func windowedSpeedSamples(at now: Date) -> [MinuteSamples<Double?>.Sample] { sparkSamples(at: now) }
-    fileprivate func storedSpeedSamples(at now: Date) -> [MinuteSamples<Double?>.Sample] {
+    fileprivate func speedSamples(at now: Date) -> [SparkSample] { sparkHistory.samples(at: now) }
+    fileprivate func windowedSpeedSamples(at now: Date) -> [SparkSample] { sparkSamples(at: now) }
+    fileprivate func storedSpeedSamples(at now: Date) -> [SparkSample] {
         sparkHistory.samples(at: now, window: 24 * 3600)
     }
     fileprivate func openHoverCard() { showHoverCard() }
@@ -374,7 +374,7 @@ private enum OverlaySettingsCheck {
             precondition(spoken.contains("tokens per second live"), spoken)
         }
         let samples = panel.speedSamples(at: now)
-        precondition(samples.compactMap(\.value) == [12, 13, 14, 15]
+        precondition(samples.compactMap { $0.value?.decode } == [12, 13, 14, 15]
                      && samples.map(\.at) == [now - 45, now - 30, now - 15, now],
                      "Future feed samples must be recorded at receipt")
         panel.updateSpark(try spark(speed: 15, at: now + 0.050), at: now + 1)
@@ -979,7 +979,7 @@ private enum OverlaySettingsCheck {
                  "lanes_total":6,"lanes_ours":3,"checked_at":"\(UsageDate.format(received))"}
                 """), at: received)
         }
-        precondition(panel.speedSamples(at: now).map(\.value) == [41.8, nil, nil, nil],
+        precondition(panel.speedSamples(at: now).map { $0.value?.decode } == [41.8, nil, nil, nil],
                      "Three idle replies with untimestamped cached speed must add three chart gaps")
         precondition((card.accessibilityValue() as? String)?.contains("41.8 tokens per second last") == true)
         precondition(inkBounds(render(card), speedRow).map { $0.maxX - $0.minX } == cached.maxX - cached.minX,

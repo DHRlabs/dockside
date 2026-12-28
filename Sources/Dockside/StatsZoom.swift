@@ -272,7 +272,7 @@ extension StatsOverlayView {
             drawThermalCurve(tile, in: area, palette: palette)
         } else {
             drawMinuteChart(tile.samples, now: now, range: tile.range, in: area, color: tile.color(palette), palette: palette,
-                            flipped: true, levels: [])
+                            levels: [])
         }
         let valid = tile.samples.filter { sample in
             sample.value != nil && (0...60).contains(now.timeIntervalSince(sample.at))
