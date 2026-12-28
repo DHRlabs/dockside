@@ -1643,6 +1643,112 @@ private func checkStackedChart(
                       + "greenCols=\(gCols) amberCols=\(aCols)")
             }
 
+            // Blocker 1 R4: seven alternating isolated readings near the right edge shift left instead of overwriting.
+            do {
+                let rightGroup: [SparkSample] = [
+                    SparkSample(at: at(-225), value: nil),
+                    SparkSample(at: at(-210), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-195), value: nil),
+                    SparkSample(at: at(-180), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-165), value: nil),
+                    SparkSample(at: at(-150), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-135), value: nil),
+                    SparkSample(at: at(-120), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-105), value: nil),
+                    SparkSample(at: at(-90), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-75), value: nil),
+                    SparkSample(at: at(-60), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-45), value: nil),
+                    SparkSample(at: at(-30), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-15), value: nil)
+                ]
+                let rgHover = sampleHover(rightGroup, status: now, minutes: 120, threeColumn: true)
+                let rgPlot = overviewPlot(rgHover)
+                let rgImg = render(rgHover.card, dark: dark, scale: 2)
+                var greenCols = 0, amberCols = 0
+                for x in stride(from: rgPlot.maxX - 14, through: rgPlot.maxX, by: 0.5) {
+                    let cols = layerRows(rgImg, column: x, in: (rgPlot.minY - 2)...(rgPlot.maxY + 1))
+                    if !cols.green.isEmpty { greenCols += 1 }
+                    if !cols.amber.isEmpty { amberCols += 1 }
+                }
+                check(greenCols >= 4 && amberCols >= 3,
+                      "Right-edge crowded isolated readings all stay visible without overwrite (\(scheme)): "
+                      + "greenCols=\(greenCols) amberCols=\(amberCols)")
+            }
+
+            // Blocker 2 R4: interior prefill reading next to decode after a collapsed decode is preserved.
+            do {
+                let interior = sampleHover([
+                    SparkSample(at: at(-615), value: nil),
+                    SparkSample(at: at(-600), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-585), value: nil),
+                    SparkSample(at: at(-570), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-555), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-540), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let intPlot = overviewPlot(interior)
+                let intImg = render(interior.card, dark: dark, scale: 2)
+                let x0 = intPlot.maxX - intPlot.width * 600 / 7200
+                var amberTotal = 0, greenTotal = 0
+                for x in stride(from: x0 - 1, through: x0 + 4, by: 0.5) {
+                    let cols = layerRows(intImg, column: x, in: (intPlot.minY - 2)...(intPlot.maxY + 1))
+                    amberTotal += cols.amber.count
+                    greenTotal += cols.green.count
+                }
+                check(amberTotal > 0 && greenTotal > 0,
+                      "Interior prefill reading next to collapsed neighbor stays visible (\(scheme)): "
+                      + "amber=\(amberTotal) green=\(greenTotal)")
+            }
+
+            // Blocker 3 R4: separate pure-prefill and pure-decode readings collapsing into one column
+            // never sum to an artificial peak above the measured 78.8 ceiling.
+            do {
+                let noSum = sampleHover([
+                    SparkSample(at: at(-615), value: nil),
+                    SparkSample(at: at(-600), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-585), value: nil),
+                    SparkSample(at: at(-570), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-555), value: nil),
+                    SparkSample(at: at(-540), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                    SparkSample(at: at(-525), value: SparkPoint(decode: 40)),
+                    SparkSample(at: at(-510), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let nsPlot = overviewPlot(noSum)
+                let nsImg = render(noSum.card, dark: dark, scale: 2)
+                let x0 = nsPlot.maxX - nsPlot.width * 540 / 7200
+                // Ceiling of 78.8 on a 78.8 * 1.15 = 90.62 plot sits at 13% below plot.minY (~7.8pt).
+                let expectedTop = nsPlot.maxY - nsPlot.height * (78.8 / (78.8 * 1.15))
+                var minY: CGFloat = .greatestFiniteMagnitude
+                for x in stride(from: x0 - 1, through: x0 + 4, by: 0.5) {
+                    let cols = layerRows(nsImg, column: x, in: (nsPlot.minY - 1)...(nsPlot.maxY + 1))
+                    if let y = (cols.amber + cols.green).min() { minY = min(minY, y) }
+                }
+                check(minY >= expectedTop - 1.5,
+                      "Collapsed heterogeneous run respects true peak ceiling without summing maxima (\(scheme)): "
+                      + "minY=\(minY) expectedTop=\(expectedTop)")
+            }
+
+            // P3 R4: collapsed mixed reading with decode 80 and prefill 1 preserves visible amber below green.
+            do {
+                let tinyMix = sampleHover([
+                    SparkSample(at: at(-615), value: nil),
+                    SparkSample(at: at(-600), value: SparkPoint(decode: 80, prefill: 20, prefillImpact: 1)),
+                    SparkSample(at: at(-585), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let tmPlot = overviewPlot(tinyMix)
+                let tmImg = render(tinyMix.card, dark: dark, scale: 2)
+                let x0 = tmPlot.maxX - tmPlot.width * 600 / 7200
+                var amberPx = 0, greenPx = 0
+                for x in stride(from: x0 - 1, through: x0 + 1, by: 0.5) {
+                    let cols = layerRows(tmImg, column: x, in: (tmPlot.minY - 2)...(tmPlot.maxY + 1))
+                    amberPx += cols.amber.count
+                    greenPx += cols.green.count
+                }
+                check(amberPx > 0 && greenPx > 0,
+                      "Collapsed mixed decode 80 / prefill 1 preserves visible amber below green (\(scheme)): "
+                      + "amber=\(amberPx) green=\(greenPx)")
+            }
+
             // Blocker 2 R2: a cached live reading at age 30s stays live through SparkStatus.speedSampleAge (60s)
             // and does not falsely close with a ramp down to zero.
             let fresh30 = reading(-30, decode: 80, prefill: 0, phase: "decoding", split: measured)
