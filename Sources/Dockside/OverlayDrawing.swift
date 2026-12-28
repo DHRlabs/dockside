@@ -159,11 +159,21 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 return
             }
             // Snap internal layer boundaries inward to integer device pixels so 2x antialiasing cannot bridge a gap.
+            // If inward rounding collapses an isolated interior reading to zero width, preserve its single pixel column.
             let leftX = run.lowerBound > 0 ? ceil(points[run.lowerBound].x * deviceScale) / deviceScale : rect.minX - 4
             let rightX = run.upperBound < last ? floor(points[run.upperBound].x * deviceScale) / deviceScale : rect.maxX + 4
-            guard rightX > leftX else { return }
+            let clipLeft: CGFloat
+            let clipRight: CGFloat
+            if rightX > leftX {
+                clipLeft = leftX
+                clipRight = rightX
+            } else {
+                let activeX = points[(run.lowerBound + run.upperBound) / 2].x
+                clipLeft = floor(activeX * deviceScale) / deviceScale
+                clipRight = clipLeft + 1 / deviceScale
+            }
             ctx.saveGState()
-            ctx.clip(to: CGRect(x: leftX, y: rect.minY - 4, width: rightX - leftX, height: rect.height + 8))
+            ctx.clip(to: CGRect(x: clipLeft, y: rect.minY - 4, width: clipRight - clipLeft, height: rect.height + 8))
             draw()
             ctx.restoreGState()
         }

@@ -318,10 +318,9 @@ private func sparkStatus(reachable: Bool, tps: Double?, running: Int, lanesTotal
 }
 
 @MainActor
-private func render(_ view: NSView, dark: Bool) -> NSBitmapImageRep {
+private func render(_ view: NSView, dark: Bool, scale: Int = 4) -> NSBitmapImageRep {
     let width = Int(ceil(view.bounds.width))
     let height = Int(ceil(view.bounds.height))
-    let scale = 4
     let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width * scale, pixelsHigh: height * scale,
                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                  colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -1006,13 +1005,18 @@ private func checkResetsNullsAndCounts(url: URL, session: URLSession?, in direct
 /// Pixels of each stacked layer in one column, as points from the top of the image.
 private func layerRows(_ image: NSBitmapImageRep, column: CGFloat, in rows: ClosedRange<CGFloat>)
     -> (amber: [CGFloat], green: [CGFloat]) {
+    let scale = CGFloat(image.pixelsWide) / image.size.width
     var amber: [CGFloat] = [], green: [CGFloat] = []
-    for y in Int(rows.lowerBound * 4)..<Int(rows.upperBound * 4) {
-        let c = image.colorAt(x: Int(column * 4), y: y)!.usingColorSpace(.sRGB)!
+    let px = min(image.pixelsWide - 1, max(0, Int(column * scale)))
+    let yMin = max(0, Int(rows.lowerBound * scale))
+    let yMax = min(image.pixelsHigh, Int(rows.upperBound * scale))
+    guard yMax > yMin else { return (amber, green) }
+    for y in yMin..<yMax {
+        let c = image.colorAt(x: px, y: y)!.usingColorSpace(.sRGB)!
         if c.redComponent - c.greenComponent > 0.03, c.redComponent - c.blueComponent > 0.12 {
-            amber.append(CGFloat(y) / 4)
+            amber.append(CGFloat(y) / scale)
         } else if c.greenComponent - c.redComponent > 0.02, c.greenComponent - c.blueComponent > 0.05 {
-            green.append(CGFloat(y) / 4)
+            green.append(CGFloat(y) / scale)
         }
     }
     return (amber, green)
@@ -1127,7 +1131,8 @@ private func checkStackedChart(
         check(figures?.peak == 29.9 && figures?.low == 29.9 && figures?.last == 29.9,
               "Peak, low and last report decode speed, not the stacked total")
         func pixel(_ image: NSBitmapImageRep, _ x: CGFloat, _ y: CGFloat) -> NSColor {
-            image.colorAt(x: Int(x * 4), y: Int(y * 4))!.usingColorSpace(.sRGB)!
+            let scale = CGFloat(image.pixelsWide) / image.size.width
+            return image.colorAt(x: Int(x * scale), y: Int(y * scale))!.usingColorSpace(.sRGB)!
         }
         let dot = pixel(image, x1, y(29.9))
         check(dot.greenComponent > dot.redComponent + 0.1, "The latest dot sits on the decode curve (\(scheme)): \(dot)")
@@ -1248,31 +1253,72 @@ private func checkStackedChart(
                   "3-col 30m overview has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
                   + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
         }
-        // 2-hour zoom across multiple fractional Retina pixel offsets
+        // 2-hour zoom at 2x Retina across multiple fractional device-pixel offsets
         do {
             for shift in [0.0, -3.0, -6.0, -9.0, -12.0] {
                 let shiftedClean = mixedCleanSamples.map { SparkSample(at: $0.at.addingTimeInterval(shift), value: $0.value) }
                 let cleanHover = sampleHover(shiftedClean, status: now, minutes: 120)
-                let (cleanImage, cleanChart) = zoom(cleanHover)
+                cleanHover.card.zoomTo(.spark)
+                cleanHover.card.frame.size = cleanHover.card.fit(maxWidth: 644)
+                let cleanChart = cleanHover.card.zoomChart(.spark)
+                let cleanImage = render(cleanHover.card, dark: dark, scale: 2)
                 let cx0 = cleanChart.minX + 34, cx1 = cleanChart.maxX - 10
                 let cy0 = cleanChart.minY + 16, cy1 = cleanChart.maxY - 20
                 let midX = cx1 - (cx1 - cx0) * (622.5 - shift) / 7200
                 let cleanMid = layerRows(cleanImage, column: midX, in: (cy0 - 2)...(cy1 + 2))
                 check(cleanMid.amber.isEmpty && !cleanMid.green.isEmpty,
-                      "2h zoom (shift \(shift)s) has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
+                      "2h zoom at 2x (shift \(shift)s) has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
                       + "amber=\(cleanMid.amber.count) green=\(cleanMid.green.count)")
 
                 let shiftedPrefill = decodePrefillSamples.map { SparkSample(at: $0.at.addingTimeInterval(shift), value: $0.value) }
                 let prefillHover = sampleHover(shiftedPrefill, status: now, minutes: 120)
-                let (prefillImage, prefillChart) = zoom(prefillHover)
+                prefillHover.card.zoomTo(.spark)
+                prefillHover.card.frame.size = prefillHover.card.fit(maxWidth: 644)
+                let prefillChart = prefillHover.card.zoomChart(.spark)
+                let prefillImage = render(prefillHover.card, dark: dark, scale: 2)
                 let px0 = prefillChart.minX + 34, px1 = prefillChart.maxX - 10
                 let py0 = prefillChart.minY + 16, py1 = prefillChart.maxY - 20
                 let pMidX = px1 - (px1 - px0) * (622.5 - shift) / 7200
                 let prefillMid = layerRows(prefillImage, column: pMidX, in: (py0 - 2)...(py1 + 2))
                 check(prefillMid.green.isEmpty && !prefillMid.amber.isEmpty,
-                      "2h zoom (shift \(shift)s) has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
+                      "2h zoom at 2x (shift \(shift)s) has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
                       + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
             }
+
+            // Isolated middle reading on 3-col 2-hour overview at 2x Retina is never erased by inward pixel snapping.
+            let isolatedMixed = [
+                SparkSample(at: at(-630), value: SparkPoint(decode: 90)),
+                SparkSample(at: at(-615), value: SparkPoint(decode: 90)),
+                SparkSample(at: at(-600), value: SparkPoint(decode: 40, prefill: 675.6, prefillImpact: 78.8)),
+                SparkSample(at: at(-585), value: SparkPoint(decode: 90)),
+                SparkSample(at: at(-570), value: SparkPoint(decode: 90))
+            ]
+            let isoMixedHover = sampleHover(isolatedMixed, status: now, minutes: 120)
+            let isoMixedPlot = overviewPlot(isoMixedHover)
+            let isoMixedImg = render(isoMixedHover.card, dark: dark, scale: 2)
+            let isoMixedX = isoMixedPlot.maxX - isoMixedPlot.width * 600 / 7200
+            let isoMixedAmber = stride(from: isoMixedX - 1, through: isoMixedX + 1, by: 0.5).reduce(0) { total, x in
+                total + layerRows(isoMixedImg, column: x, in: (isoMixedPlot.minY - 2)...(isoMixedPlot.maxY + 2)).amber.count
+            }
+            check(isoMixedAmber > 0,
+                  "3-col 2h overview at 2x preserves isolated middle mixed reading (\(scheme)): amber=\(isoMixedAmber)")
+
+            let isolatedDecode = [
+                SparkSample(at: at(-630), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                SparkSample(at: at(-615), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                SparkSample(at: at(-600), value: SparkPoint(decode: 90)),
+                SparkSample(at: at(-585), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
+                SparkSample(at: at(-570), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8))
+            ]
+            let isoDecHover = sampleHover(isolatedDecode, status: now, minutes: 120)
+            let isoDecPlot = overviewPlot(isoDecHover)
+            let isoDecImg = render(isoDecHover.card, dark: dark, scale: 2)
+            let isoDecX = isoDecPlot.maxX - isoDecPlot.width * 600 / 7200
+            let isoDecGreen = stride(from: isoDecX - 1, through: isoDecX + 1, by: 0.5).reduce(0) { total, x in
+                total + layerRows(isoDecImg, column: x, in: (isoDecPlot.minY - 2)...(isoDecPlot.maxY + 2)).green.count
+            }
+            check(isoDecGreen > 0,
+                  "3-col 2h overview at 2x preserves isolated middle decode reading (\(scheme)): green=\(isoDecGreen)")
         }
 
         // Small-impact single mixed point (both historical and latest) preserves visible amber above green.
@@ -1309,13 +1355,22 @@ private func checkStackedChart(
                 SparkSample(at: at(0), value: smallImpact)
             ]
             let latestHover = sampleHover(latestSmall, status: now, minutes: 30)
-            let (latestZoom, latestChart) = zoom(latestHover)
+            latestHover.card.zoomTo(.spark)
+            latestHover.card.frame.size = latestHover.card.fit(maxWidth: 644)
+            let latestChart = latestHover.card.zoomChart(.spark)
+            let latestZoom = render(latestHover.card, dark: dark, scale: 2)
             let lx1 = latestChart.maxX - 10
             let ly0 = latestChart.minY + 16, ly1 = latestChart.maxY - 20
-            let latestCol = layerRows(latestZoom, column: lx1, in: (ly0 - 2)...(ly1 + 2))
-            check(!latestCol.amber.isEmpty && !latestCol.green.isEmpty,
-                  "Latest mixed marker with small prefill impact keeps amber visible (\(scheme)): "
-                  + "amber=\(latestCol.amber.count) green=\(latestCol.green.count)")
+            let latestY = ly1 - (ly1 - ly0) * CGFloat(smallImpact.decode / 360.0)
+            let latestAmber = stride(from: lx1 - 5, through: lx1 + 5, by: 0.5).reduce(0) { total, x in
+                total + layerRows(latestZoom, column: x, in: (latestY - 5)...(latestY + 5)).amber.count
+            }
+            let latestGreen = stride(from: lx1 - 5, through: lx1 + 5, by: 0.5).reduce(0) { total, x in
+                total + layerRows(latestZoom, column: x, in: (latestY - 5)...(latestY + 5)).green.count
+            }
+            check(latestAmber > 0 && latestGreen > 0,
+                  "Latest mixed marker with small prefill impact keeps amber visible within 5pt at 2x (\(scheme)): "
+                  + "amber=\(latestAmber) green=\(latestGreen)")
         }
 
         // 90-second segment boundary (gapAfter = 90): 90s stays connected, 91s breaks cleanly.
