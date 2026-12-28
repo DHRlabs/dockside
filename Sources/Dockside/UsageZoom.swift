@@ -1380,18 +1380,38 @@ extension UsageOverlayView {
         }.min { abs(now.timeIntervalSince($0.at) - age) < abs(now.timeIntervalSince($1.at) - age) }
         if let nearest, let sample = nearest.value, abs(now.timeIntervalSince(nearest.at) - age) <= 25 {
             let x = plot.x1 - (plot.x1 - plot.x0) * CGFloat(now.timeIntervalSince(nearest.at) / window)
-            if sample.decode > 0 {
+            let greenY = sample.decode > 0 ? plot.y(sample.total / top) : nil
+            let amberY = (sample.prefill > 0 && sample.prefillImpact > 0) ? plot.y(sample.prefillImpact / top) : nil
+            let separateDots = greenY != nil && amberY != nil && abs((greenY ?? 0) - (amberY ?? 0)) < 6.5
+            let greenX: CGFloat
+            let amberX: CGFloat
+            if separateDots {
+                if x - 3.5 >= plot.x0 + 3 && x + 3.5 <= plot.x1 - 3 {
+                    greenX = x - 3.5
+                    amberX = x + 3.5
+                } else if x - 3.5 < plot.x0 + 3 {
+                    greenX = plot.x0 + 3
+                    amberX = plot.x0 + 10
+                } else {
+                    greenX = plot.x1 - 10
+                    amberX = plot.x1 - 3
+                }
+            } else {
+                greenX = x
+                amberX = x
+            }
+            if let greenY {
                 lines.append(TipLine(color: palette.spark, label: "Decode",
                                      value: "\(SparkStatus.speedString(sample.decode)) tok/s"))
-                dots.append((NSPoint(x: x, y: plot.y(sample.total / top)), palette.spark))
+                dots.append((NSPoint(x: greenX, y: greenY), palette.spark))
             }
             if sample.prefill > 0 {
                 lines.append(TipLine(color: palette.amber, label: "Prefill",
                                      value: "\(SparkStatus.speedString(sample.prefill)) tok/s"))
-                if sample.prefillImpact > 0 {
+                if let amberY {
                     lines.append(TipLine(color: palette.amber.withAlphaComponent(0.55), label: "Impact (est.)",
                                          value: "~\(SparkStatus.speedString(sample.prefillImpact)) tok/s"))
-                    dots.append((NSPoint(x: x, y: plot.y(sample.prefillImpact / top)), palette.amber))
+                    dots.append((NSPoint(x: amberX, y: amberY), palette.amber))
                 }
             }
         } else {

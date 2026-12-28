@@ -1582,6 +1582,89 @@ private func checkStackedChart(
                                            now: at(0), palette: palette)
             check(tip?.lines.contains { $0.text == "No speed reading" } == true && tip?.dots.isEmpty == true,
                   "Hovering an idle break reports no speed (\(scheme))")
+
+            // Blocker 1 R2: explicit idle gaps 15s on each side of a single reading on 3-col 2h overview at 2x
+            // never erase decode, prefill-only, or mixed readings.
+            for (kind, sample, wantGreen, wantAmber) in [
+                ("decode", SparkPoint(decode: 40), true, false),
+                ("prefill", SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8), false, true),
+                ("mixed", SparkPoint(decode: 40, prefill: 675.6, prefillImpact: 78.8), true, true)
+            ] {
+                let boxed = sampleHover([
+                    SparkSample(at: at(-615), value: nil),
+                    SparkSample(at: at(-600), value: sample),
+                    SparkSample(at: at(-585), value: nil)
+                ], status: now, minutes: 120, threeColumn: true)
+                let boxPlot = overviewPlot(boxed)
+                let boxImg = render(boxed.card, dark: dark, scale: 2)
+                let boxX = boxPlot.maxX - boxPlot.width * 600 / 7200
+                var gCount = 0, aCount = 0
+                for x in stride(from: boxX - 1.5, through: boxX + 1.5, by: 0.5) {
+                    let cols = layerRows(boxImg, column: x, in: (boxPlot.minY - 2)...(boxPlot.maxY + 1))
+                    gCount += cols.green.count
+                    aCount += cols.amber.count
+                }
+                check((!wantGreen || gCount > 0) && (!wantAmber || aCount > 0),
+                      "3-col 2h overview at 2x preserves idle-bracketed \(kind) reading (\(scheme)): "
+                      + "green=\(gCount) amber=\(aCount)")
+            }
+
+            // Blocker 2 R2: a cached live reading at age 30s stays live through SparkStatus.speedSampleAge (60s)
+            // and does not falsely close with a ramp down to zero.
+            let fresh30 = reading(-30, decode: 80, prefill: 0, phase: "decoding", split: measured)
+            let fresh30Hover = sampleHover([
+                SparkSample(at: at(-60), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-30), value: SparkPoint(decode: 80))
+            ], status: fresh30, minutes: 15)
+            let f30Plot = overviewPlot(fresh30Hover)
+            let f30Overview = render(fresh30Hover.card, dark: dark, scale: 2)
+            let after30Overview = layerRows(f30Overview, column: f30Plot.maxX - f30Plot.width * 25 / 900,
+                                            in: (f30Plot.minY - 1)...(f30Plot.maxY + 1)).green
+            check(after30Overview.isEmpty,
+                  "Live reading at 30s stays open on overview without a false closing ramp (\(scheme)): after=\(after30Overview.count)")
+            let (fresh30Img, fresh30Chart) = zoom(fresh30Hover)
+            let fx0 = fresh30Chart.minX + 34, fx1 = fresh30Chart.maxX - 10
+            let fy0 = fresh30Chart.minY + 16, fy1 = fresh30Chart.maxY - 20
+            let after30Zoom = layerRows(fresh30Img, column: fx1 - (fx1 - fx0) * 25 / 900,
+                                        in: (fy0 + (fy1 - fy0) * 0.45)...(fy1 + 1)).green
+            check(after30Zoom.isEmpty,
+                  "Live reading at 30s stays open on zoom without a false closing ramp (\(scheme)): after=\(after30Zoom.count)")
+
+            // Blocker 3 R2: scrubbing a low-decode mixed reading keeps both green and amber dots visibly distinct
+            // and outside the tooltip bounds.
+            let lowMix = SparkPoint(decode: 1, prefill: 675.6, prefillImpact: 78.8)
+            let lowHover = sampleHover([
+                SparkSample(at: at(-600), value: SparkPoint(decode: 160)),
+                SparkSample(at: at(-300), value: lowMix)
+            ], status: now, minutes: 15)
+            lowHover.card.zoomTo(.spark)
+            lowHover.card.frame.size = lowHover.card.fit(maxWidth: 644)
+            let lowChart = lowHover.card.zoomChart(.spark)
+            let lx0 = lowChart.minX + 34, lx1 = lowChart.maxX - 10
+            let lowPt = NSPoint(x: lx1 - (lx1 - lx0) * 300 / 900, y: lowChart.midY)
+            let lowTip = lowHover.card.sparkScrub(now, figures: lowHover.card.sparkFigures(now: at(0)),
+                                                  in: lowChart, at: lowPt, now: at(0), palette: palette)
+            check(lowTip != nil && lowTip!.dots.count == 2, "Low-decode mixed scrub returns both dots (\(scheme))")
+            if let lowTip {
+                let sep = hypot(lowTip.dots[0].point.x - lowTip.dots[1].point.x,
+                                lowTip.dots[0].point.y - lowTip.dots[1].point.y)
+                check(sep >= 6.5, "Low-decode mixed scrub dots stay separated (\(scheme)): sep=\(sep)")
+                let tipFrame = chartTooltipFrame(lowTip.lines, at: lowTip.x,
+                                                 avoiding: lowHover.card.scrubAvoidRange(lowTip),
+                                                 avoidingY: lowHover.card.scrubAvoidYRange(lowTip), in: lowChart)
+                for dot in lowTip.dots {
+                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
+                    check(!tipFrame.intersects(dotRect),
+                          "Low-decode mixed tooltip \(tipFrame) clears separated dot \(dotRect) (\(scheme))")
+                }
+                lowHover.card.scrub = lowPt
+                let lowRendered = render(lowHover.card, dark: dark, scale: 2)
+                let gColor = pixel(lowRendered, lowTip.dots[0].point.x, lowTip.dots[0].point.y)
+                let aColor = pixel(lowRendered, lowTip.dots[1].point.x, lowTip.dots[1].point.y)
+                check(gColor.greenComponent > gColor.redComponent + 0.1
+                      && aColor.redComponent > aColor.greenComponent + 0.1,
+                      "Low-decode mixed scrub keeps both dot centers visible (\(scheme)): green=\(gColor) amber=\(aColor)")
+            }
         }
 
         // 90-second segment boundary (gapAfter = 90): 90s stays connected, 91s breaks cleanly.

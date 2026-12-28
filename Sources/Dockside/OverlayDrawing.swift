@@ -186,8 +186,9 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
         let next = number + 1 < segments.count ? segments[number + 1].readings : nil
 
         // Reserve at least one empty device-pixel column at every explicit gap or inter-segment midpoint so
-        // adjacent ramps cannot touch or antialias across an idle break.
-        let segClipLeft: CGFloat
+        // adjacent ramps cannot touch or antialias across an idle break. If inward rounding collapses an active
+        // segment to zero width, preserve the single device-pixel column containing its reading.
+        var segClipLeft: CGFloat
         if let leftGap = info.leftGapAge {
             segClipLeft = (floor(xForAge(leftGap) * deviceScale) + 1) / deviceScale
         } else if let prevNewest = previous?.last {
@@ -197,7 +198,7 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             segClipLeft = rect.minX - 4
         }
 
-        let segClipRight: CGFloat
+        var segClipRight: CGFloat
         if let rightGap = info.rightGapAge {
             segClipRight = floor(xForAge(rightGap) * deviceScale) / deviceScale
         } else if let nextFirst = next?.first {
@@ -206,7 +207,12 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
         } else {
             segClipRight = rect.maxX + 4
         }
-        guard segClipRight > segClipLeft else { continue }
+        if segClipRight <= segClipLeft {
+            let activeX = xForAge(info.readings[info.readings.count / 2].age)
+            let px = floor(activeX * deviceScale) / deviceScale
+            segClipLeft = px
+            segClipRight = px + 1 / deviceScale
+        }
 
         // Sharp edges to zero against a break. Drawing only: figures and scrub never see these points.
         if first.age < window {
@@ -222,7 +228,8 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 if ramp > 0 { segment.insert((first.age + ramp, SparkPoint(decode: 0)), at: 0) }
             }
         }
-        if next != nil || info.rightGapAge != nil || !live || newest.age > openSlack {
+        let liveCutoff = SparkStatus.speedSampleAge.upperBound
+        if next != nil || info.rightGapAge != nil || !live || newest.age > liveCutoff {
             let segGap = next?.first.map { newest.age - $0.age } ?? .infinity
             let explicitGap = info.rightGapAge.map { max(0, newest.age - $0) } ?? .infinity
             let clipLimit = (info.rightGapAge != nil || next != nil)
@@ -332,13 +339,13 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             var points: [CGPoint]
             var color: NSColor
             var isAmber: Bool
-            var span: CGFloat { points[run.upperBound].x - points[run.lowerBound].x }
+            var spanKey: Int { Int(((points[run.upperBound].x - points[run.lowerBound].x) * 1000).rounded()) }
         }
         let allStrokes = (
             greenRuns.map { StrokeRun(run: $0, points: upper, color: palette.spark, isAmber: false) }
             + amberRuns.map { StrokeRun(run: $0, points: lower, color: palette.amber, isAmber: true) }
         ).sorted { left, right in
-            if abs(left.span - right.span) > 0.001 { return left.span > right.span }
+            if left.spanKey != right.spanKey { return left.spanKey > right.spanKey }
             return !left.isAmber && right.isAmber
         }
         for stroke in allStrokes {

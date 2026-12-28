@@ -2739,8 +2739,8 @@ private enum OverlaySettingsCheck {
                      && lanesPicker.titleOfSelectedItem == "Auto" && defaults.object(forKey: DocksideSettings.sparkLanesKey) == nil,
                      "Spark defaults are Auto lanes and 15 minutes")
         precondition(descendants(content).compactMap { $0 as? NSTextField }
-                        .contains { $0.stringValue.contains("15 min default") },
-                     "The Spark History Settings caption displays 15 min default")
+                        .contains { $0.stringValue.contains("15 min default, up to 2 hr") },
+                     "The Spark History Settings caption displays 15 min default, up to 2 hr")
         precondition(!lanesPicker.isEnabled && !lanesStepper.isEnabled && !historySlider.isEnabled,
                      "The Spark rows are disabled while Show Spark is off")
         change(.spark, to: true)
