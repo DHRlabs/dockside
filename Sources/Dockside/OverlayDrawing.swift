@@ -209,34 +209,50 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
                 ctx.setFillColor(palette.spark.cgColor)
                 ctx.fill(CGRect(x: colLeft, y: greenTop, width: colWidth, height: max(0, amberTop - greenTop)))
             } else {
-                // Heterogeneous readings in one column: draw each at its own true height (taller in
-                // back, shorter in front from base) with guaranteed visibility and zero artificial sum.
-                let amberH = max(minBar, min(1, max(0, maxPrefill / top)) * rect.height)
-                let greenH = max(minBar, min(1, max(0, maxDecode / top)) * rect.height)
-                if maxPrefill > maxDecode {
-                    let backTop = max(clipTop, base - max(amberH, 2 * minBar))
-                    let frontH = min(greenH, max(minBar, base - backTop - minBar))
-                    let frontTop = base - frontH
+                // Heterogeneous readings in one column: keep C2 layering truthful without inventing a sum.
+                let pureDecodeMax = readings.filter { $0.prefillImpact == 0 && $0.decode > 0 }.map(\.decode).max() ?? 0
+                if let mixed = bestMixed, mixed.decode > pureDecodeMax {
+                    // Preserve the mixed reading's real lower/upper interval [prefillImpact, total] over the
+                    // taller pure-prefill column so amber stays anchored on zero and green stays in its true band.
+                    let peakAmberTop = max(clipTop, min(base - 2 * minBar, base - min(1, max(0, maxPrefill / top)) * rect.height))
+                    let mixAmberRawTop = base - min(1, max(0, mixed.prefillImpact / top)) * rect.height
+                    let mixAmberTop = max(clipTop + minBar, min(mixAmberRawTop, base - minBar))
+                    let mixGreenTop = max(clipTop, min(base - min(1, max(0, mixed.total / top)) * rect.height, mixAmberTop - minBar))
                     ctx.setFillColor(palette.amber.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
+                    ctx.fill(CGRect(x: colLeft, y: peakAmberTop, width: colWidth, height: max(0, base - peakAmberTop)))
                     ctx.setFillColor(palette.spark.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
-                } else if maxDecode > maxPrefill {
-                    let backTop = max(clipTop, base - max(greenH, 2 * minBar))
-                    let frontH = min(amberH, max(minBar, base - backTop - minBar))
-                    let frontTop = base - frontH
-                    ctx.setFillColor(palette.spark.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
-                    ctx.setFillColor(palette.amber.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
+                    ctx.fill(CGRect(x: colLeft, y: mixGreenTop, width: colWidth, height: max(0, mixAmberTop - mixGreenTop)))
                 } else {
-                    let totalH = max(2 * minBar, amberH)
-                    let backTop = max(clipTop, base - totalH)
-                    let midTop = base - max(minBar, (base - backTop) / 2)
-                    ctx.setFillColor(palette.spark.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, midTop - backTop)))
-                    ctx.setFillColor(palette.amber.cgColor)
-                    ctx.fill(CGRect(x: colLeft, y: midTop, width: colWidth, height: max(0, base - midTop)))
+                    // Pure prefill + pure decode in one column: draw each at its own true height (taller in
+                    // back, shorter in front from base) with guaranteed visibility and zero artificial sum.
+                    let decodePeak = max(pureDecodeMax, maxDecode)
+                    let amberH = max(minBar, min(1, max(0, maxPrefill / top)) * rect.height)
+                    let greenH = max(minBar, min(1, max(0, decodePeak / top)) * rect.height)
+                    if maxPrefill > decodePeak {
+                        let backTop = max(clipTop, base - max(amberH, 2 * minBar))
+                        let frontH = min(greenH, max(minBar, base - backTop - minBar))
+                        let frontTop = base - frontH
+                        ctx.setFillColor(palette.amber.cgColor)
+                        ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
+                        ctx.setFillColor(palette.spark.cgColor)
+                        ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
+                    } else if decodePeak > maxPrefill {
+                        let backTop = max(clipTop, base - max(greenH, 2 * minBar))
+                        let frontH = min(amberH, max(minBar, base - backTop - minBar))
+                        let frontTop = base - frontH
+                        ctx.setFillColor(palette.spark.cgColor)
+                        ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, base - backTop)))
+                        ctx.setFillColor(palette.amber.cgColor)
+                        ctx.fill(CGRect(x: colLeft, y: frontTop, width: colWidth, height: max(0, base - frontTop)))
+                    } else {
+                        let totalH = max(2 * minBar, amberH)
+                        let backTop = max(clipTop, base - totalH)
+                        let midTop = base - max(minBar, (base - backTop) / 2)
+                        ctx.setFillColor(palette.spark.cgColor)
+                        ctx.fill(CGRect(x: colLeft, y: backTop, width: colWidth, height: max(0, midTop - backTop)))
+                        ctx.setFillColor(palette.amber.cgColor)
+                        ctx.fill(CGRect(x: colLeft, y: midTop, width: colWidth, height: max(0, base - midTop)))
+                    }
                 }
             }
         } else if maxPrefill > 0 {
@@ -386,9 +402,6 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             }
             continue
         }
-        ctx.saveGState()
-        // Vertical clip stops at `base` so horizontal ramp tails never paint below the plot baseline.
-        ctx.clip(to: CGRect(x: segClipLeft, y: clipTop, width: segClipRight - segClipLeft, height: clipBottom - clipTop))
         let last = segment.count - 1
         func activeRuns(where shows: (SparkPoint) -> Bool) -> [ClosedRange<Int>] {
             var runs: [ClosedRange<Int>] = []
@@ -404,9 +417,6 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             if let open = start { runs.append(open...last) }
             return runs
         }
-
-        // Return a valid continuous clip for `run`, or `nil` when snapping/clipping leaves < 1 device pixel
-        // of actual geometry inside the clip (in which case we paint the run's true column bar directly).
         func continuousClip(for run: ClosedRange<Int>, points: [CGPoint]) -> CGRect? {
             guard run.lowerBound > 0 || run.upperBound < last else {
                 return CGRect(x: segClipLeft, y: clipTop, width: segClipRight - segClipLeft, height: clipBottom - clipTop)
@@ -421,30 +431,100 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             return CGRect(x: effLeft, y: clipTop, width: effRight - effLeft, height: clipBottom - clipTop)
         }
 
-        var collapsedAmberCols: [Int: [SparkPoint]] = [:]
-        var collapsedGreenCols: [Int: [SparkPoint]] = [:]
-        func recordCollapsedRun(_ run: ClosedRange<Int>, isAmber: Bool) {
-            for index in run {
-                let entry = segment[index]
-                let active = isAmber ? entry.value.prefillImpact > 0 : entry.value.decode > 0
-                guard active else { continue }
-                let col = pixelColumn(forAge: entry.age)
-                guard !sharedColumns.contains(col) else { continue }
-                let clampedCol = min(bound.right - 1, max(bound.left, col))
-                if isAmber {
-                    collapsedAmberCols[clampedCol, default: []].append(entry.value)
-                } else {
-                    collapsedGreenCols[clampedCol, default: []].append(entry.value)
+        let amberRuns = activeRuns { $0.prefillImpact > 0 }
+        let greenRuns = activeRuns { $0.decode > 0 }
+
+        // Identify every column inside this segment that needs single-owner column aggregation instead of
+        // overlapping continuous curves/strokes:
+        // 1) any column containing a collapsed internal run (< 1 device pixel of curve ink),
+        // 2) any column holding multiple readings with conflicting active-layer signatures,
+        // 3) any column inside a dense layer oscillation whose peak-to-peak width is narrower than a stroke (< 2pt).
+        var overrideCols = Set<Int>()
+        for run in amberRuns where continuousClip(for: run, points: lower) == nil {
+            for index in run where segment[index].value.prefillImpact > 0 {
+                let col = pixelColumn(forAge: segment[index].age)
+                if !sharedColumns.contains(col) {
+                    overrideCols.insert(min(bound.right - 1, max(bound.left, col)))
+                }
+            }
+        }
+        for run in greenRuns where continuousClip(for: run, points: upper) == nil {
+            for index in run where segment[index].value.decode > 0 {
+                let col = pixelColumn(forAge: segment[index].age)
+                if !sharedColumns.contains(col) {
+                    overrideCols.insert(min(bound.right - 1, max(bound.left, col)))
+                }
+            }
+        }
+        var colSignatures: [Int: (Bool, Bool)] = [:]
+        for reading in info.readings {
+            let col = pixelColumn(forAge: reading.age)
+            guard !sharedColumns.contains(col), col >= bound.left, col < bound.right else { continue }
+            let sig = (reading.value.decode > 0, reading.value.prefillImpact > 0)
+            if let existing = colSignatures[col], existing != sig {
+                overrideCols.insert(col)
+            } else {
+                colSignatures[col] = sig
+            }
+        }
+        if info.readings.count >= 3 {
+            var transitions: [Int] = []
+            for idx in 1..<info.readings.count {
+                let a = info.readings[idx - 1].value, b = info.readings[idx].value
+                if (a.decode > 0) != (b.decode > 0) || (a.prefillImpact > 0) != (b.prefillImpact > 0) {
+                    transitions.append(idx)
+                }
+            }
+            if transitions.count >= 2 {
+                for j in 1..<transitions.count {
+                    let t0 = transitions[j - 1], t1 = transitions[j]
+                    if xForAge(info.readings[t1].age) - xForAge(info.readings[t0 - 1].age) < 2.0 {
+                        for idx in (t0 - 1)...t1 {
+                            let col = pixelColumn(forAge: info.readings[idx].age)
+                            if !sharedColumns.contains(col), col >= bound.left, col < bound.right {
+                                overrideCols.insert(col)
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        let amberRuns = activeRuns { $0.prefillImpact > 0 }
-        for run in amberRuns {
-            guard let clipRect = continuousClip(for: run, points: lower) else {
-                recordCollapsedRun(run, isAmber: true)
-                continue
+        // Hand every reading in an override column to column aggregation so each column has exactly one owner.
+        if !overrideCols.isEmpty {
+            for reading in info.readings {
+                let col = pixelColumn(forAge: reading.age)
+                if overrideCols.contains(col) {
+                    collapsedColumns[col, default: []].append(reading.value)
+                }
             }
+        }
+
+        // Build maximal contiguous non-override clip rects so continuous curves and strokes never touch overrideCols.
+        var nonOverrideRects: [CGRect] = []
+        var runStart: Int?
+        for col in bound.left..<bound.right {
+            if !overrideCols.contains(col) {
+                if runStart == nil { runStart = col }
+            } else if let start = runStart {
+                let l = (start == bound.left && bound.openLeft) ? rect.minX - 4 : CGFloat(start) / deviceScale
+                nonOverrideRects.append(CGRect(x: l, y: clipTop, width: CGFloat(col) / deviceScale - l, height: clipBottom - clipTop))
+                runStart = nil
+            }
+        }
+        if let start = runStart {
+            let l = (start == bound.left && bound.openLeft) ? rect.minX - 4 : CGFloat(start) / deviceScale
+            let r = bound.openRight ? rect.maxX + 4 : CGFloat(bound.right) / deviceScale
+            nonOverrideRects.append(CGRect(x: l, y: clipTop, width: r - l, height: clipBottom - clipTop))
+        }
+        guard !nonOverrideRects.isEmpty else { continue }
+
+        ctx.saveGState()
+        // Vertical clip stops at `base` so horizontal ramp tails never paint below the plot baseline.
+        ctx.clip(to: nonOverrideRects)
+
+        for run in amberRuns {
+            guard let clipRect = continuousClip(for: run, points: lower) else { continue }
             let amber = CGMutablePath()
             amber.move(to: CGPoint(x: lower[run.lowerBound].x, y: base))
             amber.addLine(to: lower[run.lowerBound])
@@ -462,12 +542,8 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
         }
 
         // Bounded by both curves, so the two fills never overlap.
-        let greenRuns = activeRuns { $0.decode > 0 }
         for run in greenRuns {
-            guard let clipRect = continuousClip(for: run, points: upper) else {
-                recordCollapsedRun(run, isAmber: false)
-                continue
-            }
+            guard let clipRect = continuousClip(for: run, points: upper) else { continue }
             let green = CGMutablePath()
             green.move(to: upper[run.lowerBound])
             for index in (run.lowerBound + 1)...run.upperBound {
@@ -515,32 +591,6 @@ func drawSparkStackChart(_ samples: [SparkSample], now: Date, top: Double, in re
             ctx.clip(to: clipRect)
             strokeChartLine(ctx, path, color: stroke.color, cap: .butt)
             ctx.restoreGState()
-        }
-
-        // Paint any sub-pixel internal color transitions directly at their reserved column(s) so neither
-        // inward snapping nor edge proximity can erase a real prefill or decode transition.
-        let minBar: CGFloat = 1.65
-        for col in Set(collapsedAmberCols.keys).union(collapsedGreenCols.keys).sorted() {
-            let aPts = collapsedAmberCols[col] ?? []
-            let gPts = collapsedGreenCols[col] ?? []
-            if !aPts.isEmpty && !gPts.isEmpty {
-                drawCollapsedColumn(col, readings: aPts + gPts)
-            } else if let peak = gPts.max(by: { $0.total < $1.total }) {
-                let colLeft = CGFloat(col) / deviceScale
-                let colWidth = 1 / deviceScale
-                let amberTop = peak.prefillImpact > 0
-                    ? max(clipTop + minBar, min(base - minBar, base - min(1, max(0, peak.prefillImpact / top)) * rect.height))
-                    : base
-                let greenTop = max(clipTop, min(base - min(1, max(0, peak.total / top)) * rect.height, amberTop - minBar))
-                ctx.setFillColor(palette.spark.cgColor)
-                ctx.fill(CGRect(x: colLeft, y: greenTop, width: colWidth, height: max(0, amberTop - greenTop)))
-            } else if let peak = aPts.max(by: { $0.prefillImpact < $1.prefillImpact }) {
-                let colLeft = CGFloat(col) / deviceScale
-                let colWidth = 1 / deviceScale
-                let amberTop = max(clipTop, min(base - minBar, base - min(1, max(0, peak.prefillImpact / top)) * rect.height))
-                ctx.setFillColor(palette.amber.cgColor)
-                ctx.fill(CGRect(x: colLeft, y: amberTop, width: colWidth, height: max(0, base - amberTop)))
-            }
         }
         ctx.restoreGState()
     }
