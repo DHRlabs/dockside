@@ -787,7 +787,8 @@ final class UsageOverlayView: NSView {
         drawSparkStackChart(sparkSamples, now: now, top: peak, in: plot,
                             decodeFill: status.hasActiveDecodeFields ? 0.22 : 0.15, palette: palette,
                             window: TimeInterval(sparkMinutes * 60), levels: [0, 1],
-                            gapAfter: status.hasActiveDecodeFields ? 90 : nil)
+                            gapAfter: status.hasActiveDecodeFields ? 90 : nil,
+                            live: status.chartPoint(at: now) != nil)
         let label = NSFont.systemFont(ofSize: 8, weight: .medium)
         line(Self.axisLabel(sparkMinutes), x: chart.minX, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary)
         line("tok/s", x: chart.midX - 25, centerY: chart.minY + 72.5, width: 50, font: label, color: palette.tertiary,

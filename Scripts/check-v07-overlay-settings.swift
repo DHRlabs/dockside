@@ -165,7 +165,7 @@ private enum OverlaySettingsCheck {
                      && !labels.contains { $0.contains("+") }, "Timeline labels must be real weekdays: \(labels)")
         precondition(words.components(separatedBy: "Fable 18%").count == 4)
         precondition(words.contains("Full reset · expires") && words.contains("Sample Model") && words.contains("Resets "))
-        precondition(words.contains("last 30 minutes"), words)
+        precondition(words.contains("last 15 minutes"), words)
         let bubbleWords = bubble.accessibilityValue() as? String ?? ""
         precondition(bubbleWords.contains("5h") && bubbleWords.contains("1 banked reset") && !bubbleWords.contains("Fable"))
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
@@ -1228,7 +1228,7 @@ private enum OverlaySettingsCheck {
         panel.place(leftOf: dock)
         panel.setSparkDisplay(lanes: 0, historyMinutes: 30)
 
-        // Spark History: -30 min by default, up to -2 hr, with every sample kept in a 600-sample buffer.
+        // Spark History: -15 min by default, up to -2 hr, with every sample kept in a 600-sample buffer.
         precondition(UsageOverlayView.axisLabel(30) == "−30 min" && UsageOverlayView.axisLabel(120) == "−2 hr"
                      && UsageOverlayView.axisLabel(75) == "−1h 15m" && UsageOverlayView.axisLabel(15) == "−15 min")
         let thirty = panel.windowedSpeedSamples(at: now).count
@@ -2723,7 +2723,7 @@ private enum OverlaySettingsCheck {
         precondition(align.sendAction(align.action, to: align.target))
         precondition(usagePanel.frame == leftBeside && strip.frame == rightBeside && strip.hostedKeys == [button.key])
 
-        // Spark Lanes and Spark History sit under Show Spark: Auto and 30 min by default, dim while Spark is off.
+        // Spark Lanes and Spark History sit under Show Spark: Auto and 15 min by default, dim while Spark is off.
         func labeled<Control: NSView>(_ label: String, as _: Control.Type) -> Control {
             descendants(content).compactMap { $0 as? Control }.first { $0.accessibilityLabel() == label }!
         }
@@ -2735,15 +2735,18 @@ private enum OverlaySettingsCheck {
         func top(_ view: NSView) -> CGFloat { view.convert(view.bounds, to: nil).maxY }
         precondition(top(sparkSwitch) > top(lanesPicker) && top(lanesPicker) > top(historySlider),
                      "Spark Lanes and Spark History sit directly under Show Spark, in that order")
-        precondition(settings.sparkLanes == 0 && settings.sparkHistoryMinutes == 30 && historySlider.integerValue == 30
+        precondition(settings.sparkLanes == 0 && settings.sparkHistoryMinutes == 15 && historySlider.integerValue == 15
                      && lanesPicker.titleOfSelectedItem == "Auto" && defaults.object(forKey: DocksideSettings.sparkLanesKey) == nil,
-                     "Spark defaults are Auto lanes and 30 minutes")
+                     "Spark defaults are Auto lanes and 15 minutes")
+        precondition(descendants(content).compactMap { $0 as? NSTextField }
+                        .contains { $0.stringValue.contains("15 min default, up to 2 hr") },
+                     "The Spark History Settings caption displays 15 min default, up to 2 hr")
         precondition(!lanesPicker.isEnabled && !lanesStepper.isEnabled && !historySlider.isEnabled,
                      "The Spark rows are disabled while Show Spark is off")
         change(.spark, to: true)
         precondition(lanesPicker.isEnabled && lanesStepper.isEnabled && historySlider.isEnabled)
         let card = usagePanel.usageOverlay.card
-        precondition(card.sparkLanes == 0 && card.sparkMinutes == 30)
+        precondition(card.sparkLanes == 0 && card.sparkMinutes == 15)
         lanesPicker.selectItem(withTitle: "4 lanes")
         precondition(lanesPicker.sendAction(lanesPicker.action, to: lanesPicker.target) && settings.sparkLanes == 4
                      && defaults.integer(forKey: DocksideSettings.sparkLanesKey) == 4 && lanesStepper.integerValue == 4

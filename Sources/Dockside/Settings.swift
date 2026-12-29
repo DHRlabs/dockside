@@ -102,7 +102,7 @@ struct DocksideSettings {
     static let sparkLaneRange = 1...12
     static let sparkHistoryRange = 15...120
     static let sparkHistoryStep = 15
-    static let sparkHistoryDefault = 30
+    static let sparkHistoryDefault = 15
     private static let orderKey = "DocksideAccountOrder"
     private static let disabledKey = "DocksideDisabledAccounts"
     static let accountSourcesKey = "DocksideAccountSources"
@@ -634,7 +634,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         let controls = NSStackView(views: [slider, value])
         controls.spacing = 8
         controls.alignment = .centerY
-        let note = caption("Length of the Spark tok/s chart (30 min default, up to 2 hr).")
+        let note = caption("Length of the Spark tok/s chart (\(DocksideSettings.historyShort(DocksideSettings.sparkHistoryDefault)) default, up to \(DocksideSettings.historyShort(DocksideSettings.sparkHistoryRange.upperBound))).")
         let group = NSStackView(views: [row("Spark History", controls), note])
         group.orientation = .vertical
         group.alignment = .leading
