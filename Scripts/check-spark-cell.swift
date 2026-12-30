@@ -3247,6 +3247,37 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     check(explicitNativeNull.measurement(at: at(0)) == .native,
           "Explicit speed_source=native classifies as native even with null instantaneous fields")
 
+    // Regression 11 (Round 4 P2s):
+    // 1) Bare unreachable speed_source=legacy reply (without models or tps) is usable in SparkStatus.updated and clears native chart.
+    let bareOfflineLegacyPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { bareOfflineLegacyPanel.stop() }
+    let liveNative71 = SparkStatus.updated(
+        after: idle(0, ["running": 1, "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0),
+                        "speed_source": "native"]),
+        previous: nil, at: at(0)
+    )!
+    bareOfflineLegacyPanel.updateSpark(liveNative71, at: at(0))
+    let bareOfflineLegacy = SparkStatus.updated(
+        after: raw(["reachable": false, "speed_source": "legacy", "checked_at": stamp(15)]),
+        previous: liveNative71, at: at(15)
+    )!
+    bareOfflineLegacyPanel.updateSpark(bareOfflineLegacy, at: at(15))
+    bareOfflineLegacyPanel.checkCard.now = at(15)
+    check(bareOfflineLegacy.speedSource == .legacy && bareOfflineLegacy.measurement(at: at(15)) == .legacy
+          && bareOfflineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Bare unreachable speed_source=legacy reply updates status and clears native chart")
+
+    // 2) Clock-skewed live reading stamped +5s at local 0 is not double-counted as a burst stamped +5s at local 15.
+    let skewPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { skewPanel.stop() }
+    skewPanel.updateSpark(idle(5, ["running": 1, "phase": "decoding", "decode_tps": 60.0, "decode_at": stamp(5),
+                                   "speed_source": "counter"]), at: at(0))
+    skewPanel.updateSpark(idle(15, ["speed_source": "counter", "recent_decode_tps": 60.0, "recent_at": stamp(5)]),
+                          at: at(15))
+    skewPanel.checkCard.now = at(15)
+    check(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [60],
+          "Clock-skewed live reading stamped +5s is not double-counted as a burst stamped +5s: \(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
+
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
     delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),

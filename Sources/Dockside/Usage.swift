@@ -1308,7 +1308,7 @@ struct SparkStatus: Codable, Equatable {
         }
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
         if var next, !next.models.isEmpty || next.tps != nil || next.hasActiveDecodeFields
-            || next.running > 0 || next.waiting > 0
+            || next.speedSource != nil || next.running > 0 || next.waiting > 0
             || next.reportedLanesTotal != nil || next.reportedLanesOurs != nil {
             next.idleSince = next.running == 0 ? previous?.idleSince : nil
             var status = next.offline(keeping: previous)
@@ -1510,7 +1510,9 @@ final class SparkPoller {
             task = nil
             guard UsageClient.independentSparkURL(in: defaults) == url else { fetch(); return }
             schedule()
-            publish(SparkStatus.updated(after: next, previous: status, at: now()))
+            let merged = SparkStatus.updated(after: next, previous: status, at: now())
+            if merged != nil { remembered = nil }
+            publish(merged)
         }
     }
 
