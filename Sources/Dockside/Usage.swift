@@ -1277,17 +1277,18 @@ struct SparkStatus: Codable, Equatable {
             || mixedAvgTps != nil || prefillAvgTps != nil
     }
 
-    /// Effective speed source provenance: explicit source, else carried provenance, else inferred native from
-    /// affirmative native telemetry (so an older native feed without `speed_source` cannot leak into counter mode).
+    /// Effective speed source provenance: explicit source, else inferred native from affirmative native telemetry,
+    /// else carried provenance across replies that omitted both.
     var speedSourceIdentity: SpeedSource? {
         if let speedSource { return speedSource }
-        if let carriedSpeedSource { return carriedSpeedSource }
-        return hasAffirmativeNativeTelemetry ? .native : nil
+        if hasAffirmativeNativeTelemetry { return .native }
+        return carriedSpeedSource
     }
 
-    /// True when this reply names an explicit speed source that differs from `earlier`'s source provenance.
+    /// True when this reply's own source evidence (explicit or affirmative native) differs from `earlier`'s provenance.
     private func switchedSpeedSource(from earlier: SparkStatus?) -> Bool {
-        guard let current = speedSource, let prior = earlier?.speedSourceIdentity else { return false }
+        guard let current = speedSource ?? (hasAffirmativeNativeTelemetry ? .native : nil),
+              let prior = earlier?.speedSourceIdentity else { return false }
         return current != prior
     }
 
@@ -1305,10 +1306,10 @@ struct SparkStatus: Codable, Equatable {
             && recentDecodeTps == nil && liveDecodeSpeed(at: now) == nil
     }
 
-    /// True when this reply omits `speed_source` and explicitly declares null native averages.
+    /// True when this reply omits `speed_source` and explicitly declares JSON null native averages.
     private var declaresExplicitNullAverages: Bool {
         speedSource == nil
-            && !declared.isDisjoint(with: [.activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
+            && !explicitNulls.isDisjoint(with: [.activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
             && [activeAvgTps, lastActiveAvgTps, cleanAvgTps, lastCleanAvgTps].allSatisfy { $0 == nil }
     }
 
@@ -1332,7 +1333,9 @@ struct SparkStatus: Codable, Equatable {
         }
         if var next, next.reachable, !next.isStale(at: now) {
             if next.normalizedModels.isEmpty, let prior = previous { next.carriedModels = prior.identityModels }
-            if next.speedSource == nil, let prior = previous { next.carriedSpeedSource = prior.speedSourceIdentity }
+            if next.speedSource == nil, !next.hasAffirmativeNativeTelemetry, let prior = previous {
+                next.carriedSpeedSource = prior.speedSourceIdentity
+            }
             next.idleSince = next.reportsIdle ? previous?.idleSince ?? next.checkedAt ?? now : nil
             let kind = next.declaredMeasurement
             let sameKind = previous?.speedKind == nil || previous?.speedKind == kind
@@ -1412,6 +1415,7 @@ struct SparkStatus: Codable, Equatable {
 
     /// This status as offline: no live activity, models, lanes and last average filled in from `known` where missing.
     private func offline(keeping known: SparkStatus?) -> SparkStatus {
+        let ownSourceIdentity = speedSourceIdentity
         let known = (switchedModels(from: known) || switchedSpeedSource(from: known)) ? nil : known
         let earlier = known.map(fillableSpeeds)
         // Chosen before the window's figures are cleared, so going offline never swaps the number on screen. An
@@ -1493,7 +1497,7 @@ struct SparkStatus: Codable, Equatable {
         }
         status.speedSource = speedSource
             ?? ((carriedSpeed || !hasActiveDecodeFields) && !declaresExplicitNullAverages ? known?.speedSource : nil)
-        if status.speedSource == nil, let known { status.carriedSpeedSource = known.speedSourceIdentity }
+        if status.speedSource == nil { status.carriedSpeedSource = ownSourceIdentity ?? known?.speedSourceIdentity }
         status.activeWindowSeconds = status.activeWindowSeconds ?? known?.activeWindowSeconds
         status.reportedLanesTotal = reportedLanesTotal ?? known?.reportedLanesTotal
         status.reportedLanesOurs = reportedLanesOurs ?? known?.reportedLanesOurs

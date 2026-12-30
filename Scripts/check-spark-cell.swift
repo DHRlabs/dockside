@@ -3488,6 +3488,43 @@ private func checkAdaptiveSpark(in directory: URL) throws {
           && olderNativePanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
           "Older native feed without speed_source infers native provenance and does not leak 71 into counter mode")
 
+    // Regression 16 (Round 9 P2s):
+    // 1) Older native 71 -> failed fetch -> counter idle drops 71 because offline preserves native provenance.
+    let failedAfterOlderNative = SparkStatus.updated(after: nil, previous: olderNative71, at: at(10))!
+    let counterAfterFailedNative = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(20)]),
+        previous: failedAfterOlderNative, at: at(20)
+    )!
+    check(failedAfterOlderNative.speedSourceIdentity == .native && counterAfterFailedNative.tps == nil
+          && counterAfterFailedNative.headline() == nil,
+          "Failed fetch preserves older-native provenance so subsequent counter idle drops 71")
+
+    // 2) Counter -> older native 71 -> counter idle detects switches on both transitions.
+    let olderNativeAfterCounter = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 1, "waiting": 0, "lanes_total": 4,
+                    "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(15), "tps": 71.0,
+                    "tps_at": stamp(15), "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    let counterReturnAfterNative = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: olderNativeAfterCounter, at: at(30)
+    )!
+    check(olderNativeAfterCounter.speedSourceIdentity == .native && counterReturnAfterNative.tps == nil
+          && counterReturnAfterNative.headline() == nil,
+          "Affirmative native telemetry overrides carried counter identity so counter return drops 71")
+
+    // 3) Unreachable same-model reply with only unbacked active_avg_tps: 71 (no JSON nulls) still carries counter 42.
+    let offlineUnbackedOnly = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "active_avg_tps": 71.0, "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    check(offlineUnbackedOnly.tps == 42 && offlineUnbackedOnly.speedSource == .counter
+          && offlineUnbackedOnly.headline()?.value == 42,
+          "Unreachable reply with only unbacked active_avg_tps (no JSON nulls) preserves carried counter 42")
+
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
     delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
