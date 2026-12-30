@@ -667,6 +667,8 @@ struct SparkStatus: Codable, Equatable {
     private var speedKind: Measurement?
     /// The speed keys a reply carried, even as null. What it answered is never filled in from an earlier reply.
     private var declared: Set<CodingKeys> = []
+    /// Speed fields whose JSON value was explicitly `null` (distinct from invalid/unbacked values dropped on decode).
+    private var explicitNulls: Set<CodingKeys> = []
     private(set) var speedTimes = SpeedTimes()
 
     /// What an older Ladder's speed times have shown. It travels with the status and the feed cache, so hiding Spark
@@ -812,15 +814,17 @@ struct SparkStatus: Codable, Equatable {
             .flatMap { SpeedSource(rawValue: $0.lowercased()) }
         declared = Set([.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps]
             .filter { container.contains($0) })
+        explicitNulls = Set([.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps]
+            .filter { (try? container.decodeNil(forKey: $0)) == true })
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(reachable, forKey: .reachable)
         try container.encode(models, forKey: .models)
-        // A speed answered with null stays answered through the cache.
+        // A speed answered with JSON null stays answered through the cache; dropped unbacked values do not become null.
         func encodeSpeed(_ value: Double?, _ key: CodingKeys) throws {
-            if value != nil || declared.contains(key) { try container.encode(value, forKey: key) }
+            if value != nil || explicitNulls.contains(key) { try container.encode(value, forKey: key) }
         }
         try encodeSpeed(tps, .tps)
         try container.encodeIfPresent(tpsAt.map(UsageDate.format), forKey: .tpsAt)
@@ -1164,7 +1168,10 @@ struct SparkStatus: Codable, Equatable {
 
     func measurement(at now: Date) -> Measurement? {
         if let speedSource { return speedSource == .legacy ? .legacy : .native }
-        return reachable && !isStale(at: now) ? declaredMeasurement : nil
+        guard reachable, !isStale(at: now) else { return nil }
+        // A partial current-contract reply with no speed_source, no native fields and no legacy tps proves no switch.
+        if hasActiveDecodeFields, !hasNativeSpeed, tps == nil { return nil }
+        return declaredMeasurement
     }
 
     var speedText: String? { headline().map { Self.speedString($0.value) } }
@@ -1263,8 +1270,20 @@ struct SparkStatus: Codable, Equatable {
         return !current.isEmpty && !prior.isEmpty && current != prior
     }
 
-    /// Effective speed source provenance, falling back to the source remembered across replies that omitted it.
-    var speedSourceIdentity: SpeedSource? { speedSource ?? carriedSpeedSource }
+    /// Affirmative native telemetry (positive live rate or server average, not bare idle zeros), so an older native
+    /// feed without `speed_source` establishes native provenance without misclassifying an omitted-source idle poll.
+    private var hasAffirmativeNativeTelemetry: Bool {
+        (decodeTps ?? 0) > 0 || (prefillTps ?? 0) > 0 || hasServerAverage
+            || mixedAvgTps != nil || prefillAvgTps != nil
+    }
+
+    /// Effective speed source provenance: explicit source, else carried provenance, else inferred native from
+    /// affirmative native telemetry (so an older native feed without `speed_source` cannot leak into counter mode).
+    var speedSourceIdentity: SpeedSource? {
+        if let speedSource { return speedSource }
+        if let carriedSpeedSource { return carriedSpeedSource }
+        return hasAffirmativeNativeTelemetry ? .native : nil
+    }
 
     /// True when this reply names an explicit speed source that differs from `earlier`'s source provenance.
     private func switchedSpeedSource(from earlier: SparkStatus?) -> Bool {
@@ -1277,11 +1296,11 @@ struct SparkStatus: Codable, Equatable {
         activeAvgTps != nil || lastActiveAvgTps != nil || cleanAvgTps != nil || lastCleanAvgTps != nil
     }
 
-    /// True when a fresh reachable reply explicitly resets every server decode speed and average to null (e.g.,
+    /// True when a fresh reachable reply explicitly resets every server decode speed and average to JSON null (e.g.,
     /// same-mode counter engine switch on the same model, even if the first new reading is prefill-only).
     func isExplicitTelemetryReset(at now: Date) -> Bool {
         reachable && !isStale(at: now)
-            && declared.isSuperset(of: [.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
+            && explicitNulls.isSuperset(of: [.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
             && tps == nil && !hasServerAverage
             && recentDecodeTps == nil && liveDecodeSpeed(at: now) == nil
     }

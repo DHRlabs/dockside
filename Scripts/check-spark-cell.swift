@@ -3020,8 +3020,8 @@ private func checkAdaptiveSpark(in directory: URL) throws {
           "Partial offline reply that omits models still carries the previous model's averages")
 
     // Regression 2: Late burst inserts chronologically before a real idle gap, renders, preserves the gap,
-    // deduplicates repeats, keeps near-exact timestamp when recent_at == now, and failed insert does not consume
-    // lastSparkRecentTime.
+    // deduplicates repeats, keeps near-exact timestamp when recent_at == now, and colliding burst timestamps do not
+    // block earlier distinct bursts.
     let latePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { latePanel.stop() }
     let lateCard = latePanel.checkCard
@@ -3052,7 +3052,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     check(nowBurstSample != nil && abs(nowBurstSample!.at.timeIntervalSince(at(45))) < 0.05
           && lateCard.sparkSamples.last?.value == nil,
           "A burst with recent_at == now stays within 50ms of now and is followed by an idle break")
-    // Failed insertion (colliding with an existing live sample at 60) must not consume lastSparkRecentTime.
+    // Colliding burst at 60 is skipped by timestamp deduplication without blocking an earlier distinct burst at 55.
     let liveAt60 = idle(60, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(60),
                              "speed_source": "counter"])
     latePoll(liveAt60, at: 60)
@@ -3434,6 +3434,59 @@ private func checkAdaptiveSpark(in directory: URL) throws {
           && twoDelayed.contains(where: { $0.at > at(10) && $0.at < at(25) && $0.value == nil })
           && twoDelayed.contains(where: { $0.at == at(25) && $0.value?.decode == 62 }),
           "Two delayed bursts at 10 and 25 stay separated by an idle break: \(twoDelayed.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // Regression 15 (Round 8 P2s):
+    // 1) Partial two-null current-contract reply WITHOUT speed_source does not classify as legacy or erase chart.
+    let partialNoSourcePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { partialNoSourcePanel.stop() }
+    partialNoSourcePanel.updateSpark(llamaCounter, at: at(0))
+    let partialTwoNullsNoSource = raw(["reachable": true, "models": [model], "running": 0, "waiting": 0,
+                                       "lanes_total": 4, "tps": NSNull(), "last_active_avg_tps": NSNull(),
+                                       "checked_at": stamp(15)])
+    partialNoSourcePanel.updateSpark(partialTwoNullsNoSource, at: at(15))
+    partialNoSourcePanel.checkCard.now = at(15)
+    check(partialTwoNullsNoSource.measurement(at: at(15)) == nil
+          && partialNoSourcePanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          "Partial two-null reply without speed_source preserves counter chart instead of classifying as legacy")
+
+    // 2) Unbacked active_avg_tps (omitted active_samples) normalized to nil does NOT count as explicit JSON null reset,
+    // even after caching.
+    let invalidAvgPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { invalidAvgPanel.stop() }
+    invalidAvgPanel.updateSpark(llamaCounter, at: at(0))
+    let unbackedAvgReply = raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                                "speed_source": "counter", "tps": NSNull(), "active_avg_tps": 71.0,
+                                "last_active_avg_tps": NSNull(), "clean_avg_tps": NSNull(),
+                                "last_clean_avg_tps": NSNull(), "checked_at": stamp(15)])
+    let cachedUnbacked = try cached(unbackedAvgReply)
+    invalidAvgPanel.updateSpark(cachedUnbacked, at: at(15))
+    invalidAvgPanel.checkCard.now = at(15)
+    check(!unbackedAvgReply.isExplicitTelemetryReset(at: at(15))
+          && !cachedUnbacked.isExplicitTelemetryReset(at: at(15))
+          && invalidAvgPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          "Unbacked active_avg_tps dropped on decode does not trigger a false telemetry reset, even after caching")
+
+    // 3) Older native feed (no speed_source) infers native provenance and does not leak 71 into counter idle mode.
+    let olderNativePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { olderNativePanel.stop() }
+    let olderNative71 = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 1, "waiting": 0, "lanes_total": 4,
+                    "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0), "tps": 71.0,
+                    "tps_at": stamp(0), "checked_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    olderNativePanel.updateSpark(olderNative71, at: at(0))
+    let counterAfterOlderNative = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(15)]),
+        previous: olderNative71, at: at(15)
+    )!
+    olderNativePanel.updateSpark(counterAfterOlderNative, at: at(15))
+    olderNativePanel.checkCard.now = at(15)
+    check(olderNative71.speedSourceIdentity == .native && counterAfterOlderNative.tps == nil
+          && counterAfterOlderNative.headline() == nil
+          && olderNativePanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Older native feed without speed_source infers native provenance and does not leak 71 into counter mode")
 
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
