@@ -215,8 +215,7 @@ final class UsageOverlayView: NSView {
             let speeds = SparkDrawing.spokenSpeeds(status, averageSpeed: figures?.average, averageAt: figures?.lastAt,
                                                    historyMinutes: sparkMinutes, at: now)
             let lanes = SparkLanes(status, setting: sparkLanes, at: now)
-            let details = status.prefillDetails.map { "\($0.label.lowercased()) \($0.value)" }
-            return ([model, "\(lanes.shown) lanes"] + speeds + details
+            return ([model, "\(lanes.shown) lanes"] + speeds
                     + ["chart of the last \(DocksideSettings.historySpoken(sparkMinutes))"]).joined(separator: ", ")
         }
         setAccessibilityElement(true)
@@ -769,22 +768,14 @@ final class UsageOverlayView: NSView {
                        digits: avgText ?? "--", unit: avgText != nil ? "tok/s" : nil,
                        in: rect, top: top, palette: palette, dim: !live || headline?.isCarried == true,
                        waiting: queued)
-        // The last average stays on screen, dimmed, while the Spark is offline, idle or prefilling.
-        // While prefill runs, the line that explains the speed takes the model row.
-        if let prefillLine = status.prefillLine(at: now) {
-            var size: CGFloat = 10.5
-            func font() -> NSFont { .monospacedDigitSystemFont(ofSize: size, weight: .semibold) }
-            while size > 7.5, ceil(textSize(prefillLine, font: font()).width) > width { size -= 0.25 }
-            line(prefillLine, x: x, centerY: top + 27.5, width: width, font: font(), color: palette.primary)
-        } else {
-            let rest = " · \(sparkStateText(status, at: now)) · \(lanes.queuedText) queued"
-            drawSubtitle(bold: status.shortModel ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
-        }
+        // The last average stays on screen, dimmed, while the Spark is offline, idle or busy.
+        let rest = " · \(sparkStateText(status, at: now)) · \(lanes.queuedText) queued"
+        drawSubtitle(bold: status.shortModel ?? "Model unavailable", rest: rest, in: rect, top: top, palette: palette)
 
         let chart = NSRect(x: x, y: top + 36, width: width, height: Self.chartHeight)
         let plot = NSRect(x: chart.minX, y: chart.minY + 5, width: width, height: 60)
-        let peak = max(10, sparkStackPeak(now: now) * 1.15)
-        drawSparkStackChart(sparkSamples, now: now, top: peak, in: plot,
+        let peak = max(10, sparkPeak(now: now) * 1.15)
+        drawSparkChart(sparkSamples, now: now, top: peak, in: plot,
                             decodeFill: status.hasActiveDecodeFields ? 0.22 : 0.15, palette: palette,
                             window: TimeInterval(sparkMinutes * 60), levels: [0, 1],
                             gapAfter: status.hasActiveDecodeFields ? 90 : nil,
@@ -811,9 +802,8 @@ final class UsageOverlayView: NSView {
         } else if let phase {
             phaseWord = phase.label
             switch phase {
-            case .decoding: dotColor = palette.spark
-            case .mixed, .prefilling: dotColor = palette.amber
-            case .idle: dotColor = palette.secondary.withAlphaComponent(0.5)
+            case .decoding, .mixed: dotColor = palette.spark
+            case .prefilling, .idle: dotColor = palette.secondary.withAlphaComponent(0.5)
             }
         } else {
             phaseWord = live ? "Decoding" : status.hasActiveDecodeFields ? "Phase unknown" : "last"
@@ -827,8 +817,7 @@ final class UsageOverlayView: NSView {
         if let headline, let date = status.ageDate(of: headline, at: now) {
             let age = SparkStatus.shortAge(of: date, at: now)
             let short: String = switch headline.source {
-            case .cleanAverage, .lastCleanAverage: "Decoding"
-            case .activeAverage, .lastAverage: headline.allMixed ? "With prefill" : "All decode"
+            case .activeAverage, .lastAverage: "Decoding"
             case .plottedAverage: "Running"
             case .lastReading: "Last"
             }

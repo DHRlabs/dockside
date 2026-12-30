@@ -232,7 +232,7 @@ final class BubblePanel: NSPanel {
     private let hoverCard = HoverCardPanel()
     private var alignment = DockAlignment.beside
     /// Holds the longest Spark History window (2 hours) at a burst plus gap every 15 seconds (960 entries), with headroom.
-    private var sparkHistory = MinuteSamples<SparkPoint?>(capacity: 1200)
+    private var sparkHistory = MinuteSamples<Double?>(capacity: 1200)
     /// Minimum separation between a plotted burst and its trailing idle break (above `sparkScrub`'s 1 ms slop).
     private static let burstGapMargin: TimeInterval = 0.01
     private var sparkLanes = 0
@@ -358,12 +358,12 @@ final class BubblePanel: NSPanel {
             if status.hasServerAverage { sparkHadServerAverage = true }
             sparkSource = status.source
             sparkMeasurement = measurement ?? sparkMeasurement
-            // Only live decoding, live prefill and completed bursts are plotted, each once; the rest is a break.
-            if let point = status.chartPoint(at: now) {
+            // Only live decoding and completed bursts are plotted, each once; the rest is a break.
+            if let speed = status.chartPoint(at: now) {
                 let read = status.readAt ?? now
                 if lastSparkSampleTime.map({ read > $0 }) ?? true,
                    !acceptedSparkReadingTimes.contains(read),
-                   plotSparkSample(point, at: min(now, read)) {
+                   plotSparkSample(speed, at: min(now, read)) {
                     lastSparkSampleTime = read
                     acceptedSparkReadingTimes.insert(read)
                 }
@@ -373,7 +373,7 @@ final class BubblePanel: NSPanel {
                 if let recent = status.recentChartPoint(at: now),
                    !acceptedSparkReadingTimes.contains(recent.at) {
                     let at = min(now.addingTimeInterval(-Self.burstGapMargin), recent.at)
-                    if plotSparkBurst(recent.point, at: at) {
+                    if plotSparkBurst(recent.speed, at: at) {
                         burst = at
                         acceptedSparkReadingTimes.insert(recent.at)
                     }
@@ -406,7 +406,7 @@ final class BubblePanel: NSPanel {
         sparkSyntheticGaps = []
     }
 
-    /// Every reading with neither decoding nor prefill marks a gap, the first one included, so neither the line nor the tooltip
+    /// Every reading with no decode speed marks a gap, the first one included, so neither the line nor the tooltip
     /// reaches across it. It is timed by its own reading when that is recent, so the next plotted one still lands after it.
     /// The break after a burst plotted by the same reply always lands after it, even when the reading's time does not.
     private func markSparkGap(_ status: SparkStatus, at now: Date, after burst: Date? = nil) {
@@ -427,9 +427,9 @@ final class BubblePanel: NSPanel {
 
     /// Inserts a completed burst chronologically while preserving surrounding idle gaps. If an idle gap already sits
     /// at `at`, the burst takes that slot (`ensureBurstBreaks` restores separation after `markSparkGap` runs).
-    private func plotSparkBurst(_ point: SparkPoint, at: Date) -> Bool {
+    private func plotSparkBurst(_ speed: Double, at: Date) -> Bool {
         var replacedGap = false
-        let inserted = sparkHistory.insert(point, at: at) { existing in
+        let inserted = sparkHistory.insert(speed, at: at) { existing in
             if existing == nil { replacedGap = true; return true }
             return false
         }
@@ -459,7 +459,7 @@ final class BubblePanel: NSPanel {
 
     /// Adds a plotted sample. A reading taken just before a failed poll was noticed belongs after that break, not
     /// lost behind it, so this Mac's own gap moves to between the two samples.
-    private func plotSparkSample(_ point: SparkPoint, at: Date) -> Bool {
+    private func plotSparkSample(_ speed: Double, at: Date) -> Bool {
         var displaced: [Date] = []
         while let last = sparkHistory.last, last.value == nil, last.at >= at, sparkSyntheticGaps.contains(last.at) {
             sparkSyntheticGaps.remove(last.at)
@@ -478,7 +478,7 @@ final class BubblePanel: NSPanel {
             let gap = previous.map { $0.addingTimeInterval(at.timeIntervalSince($0) / 2) } ?? at.addingTimeInterval(-1)
             if sparkHistory.append(nil, at: gap, replacingLast: false) { sparkSyntheticGaps.insert(gap) }
         }
-        return sparkHistory.append(point, at: at, replacingLast: false)
+        return sparkHistory.append(speed, at: at, replacingLast: false)
     }
 
     /// The Spark as it is on screen now: a reading past its freshness window shows no busy lanes and no queue on
@@ -552,7 +552,7 @@ final class BubblePanel: NSPanel {
 
     private func plottedSparkSummary(at now: Date = Date()) -> (average: Double, at: Date)? {
         let valid = sparkSamples(at: now).compactMap { sample -> (at: Date, value: Double)? in
-            guard let value = sample.value?.decode, value.isFinite, value > 0 else { return nil }
+            guard let value = sample.value, value.isFinite, value > 0 else { return nil }
             return (sample.at, value)
         }
         guard let latest = valid.last?.at else { return nil }
