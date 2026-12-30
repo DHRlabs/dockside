@@ -231,8 +231,10 @@ final class BubblePanel: NSPanel {
     private let bubbleView = BubbleView()
     private let hoverCard = HoverCardPanel()
     private var alignment = DockAlignment.beside
-    /// Holds the longest Spark History window (2 hours) at one reading per 15 seconds, with headroom.
-    private var sparkHistory = MinuteSamples<SparkPoint?>(capacity: 600)
+    /// Holds the longest Spark History window (2 hours) at a burst plus gap every 15 seconds (960 entries), with headroom.
+    private var sparkHistory = MinuteSamples<SparkPoint?>(capacity: 1200)
+    /// Minimum separation between a plotted burst and its trailing idle break (above `sparkScrub`'s 1 ms slop).
+    private static let burstGapMargin: TimeInterval = 0.01
     private var sparkLanes = 0
     private var sparkHistoryMinutes = DocksideSettings.sparkHistoryDefault
     /// Where the pointer is; replaced in checks that cannot move the real one.
@@ -332,9 +334,8 @@ final class BubblePanel: NSPanel {
                 clearSparkSeries()
             }
             if status.source != sparkSource { sparkModels = nil }
-            let models = Set(status.models.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty })
-            if status.reachable, !models.isEmpty {
+            let models = status.normalizedModels
+            if !models.isEmpty {
                 if let sparkModels, sparkModels != models { clearSparkSeries() }
                 sparkModels = models
             }
@@ -347,13 +348,15 @@ final class BubblePanel: NSPanel {
                     lastSparkSampleTime = read
                 }
             } else {
-                // A burst that ran between two polls goes in before the idle break at this one.
+                // A burst that ran between two polls goes in chronologically before its idle break.
                 var burst: Date?
                 if let recent = status.recentChartPoint(at: now),
                    lastSparkRecentTime.map({ recent.at > $0 }) ?? true {
-                    let at = min(now.addingTimeInterval(-1), recent.at)
-                    if plotSparkSample(recent.point, at: at) { burst = at }
-                    lastSparkRecentTime = recent.at
+                    let at = min(now.addingTimeInterval(-Self.burstGapMargin), recent.at)
+                    if plotSparkBurst(recent.point, at: at) {
+                        burst = at
+                        lastSparkRecentTime = recent.at
+                    }
                 }
                 markSparkGap(status, at: now, after: burst)
             }
@@ -385,8 +388,13 @@ final class BubblePanel: NSPanel {
         let own = status.reachable && !status.isStale(at: now)
             ? readAt.flatMap { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) ? $0 : nil } : nil
         let read = min(now, own ?? now)
-        let at = burst.map { max(read, $0.addingTimeInterval(1)) } ?? read
+        let at = burst.map { min(now, max(read, $0.addingTimeInterval(Self.burstGapMargin))) } ?? read
         if sparkHistory.append(nil, at: at, replacingLast: false), own == nil { sparkSyntheticGaps.insert(at) }
+    }
+
+    /// Inserts a completed burst chronologically while preserving surrounding idle gaps.
+    private func plotSparkBurst(_ point: SparkPoint, at: Date) -> Bool {
+        sparkHistory.insert(point, at: at, replacingEqual: false)
     }
 
     /// Adds a plotted sample. A reading taken just before a failed poll was noticed belongs after that break, not
@@ -430,7 +438,8 @@ final class BubblePanel: NSPanel {
             let samples = sparkSamples(at: now)
             let window = TimeInterval(sparkHistoryMinutes * 60)
             boundaries.append(samples.first { $0.value != nil }.map { $0.at.addingTimeInterval(window) })
-            var ages = [shown.headline(plottedAverage: plottedSparkAverage(at: now)).flatMap {
+            let summary = plottedSparkSummary(at: now)
+            var ages = [shown.headline(plottedAverage: summary?.average, plottedAt: summary?.at).flatMap {
                 shown.ageDate(of: $0, at: now)
             }]
             // The hover card also dates the last decode.
@@ -481,10 +490,13 @@ final class BubblePanel: NSPanel {
         sparkHistory.samples(at: now, window: TimeInterval(sparkHistoryMinutes * 60))
     }
 
-    private func plottedSparkAverage(at now: Date = Date()) -> Double? {
-        let values = sparkSamples(at: now).compactMap { $0.value?.decode }.filter { $0.isFinite && $0 > 0 }
-        guard !values.isEmpty else { return nil }
-        return values.reduce(0, +) / Double(values.count)
+    private func plottedSparkSummary(at now: Date = Date()) -> (average: Double, at: Date)? {
+        let valid = sparkSamples(at: now).compactMap { sample -> (at: Date, value: Double)? in
+            guard let value = sample.value?.decode, value.isFinite, value > 0 else { return nil }
+            return (sample.at, value)
+        }
+        guard let latest = valid.last?.at else { return nil }
+        return (valid.map(\.value).reduce(0, +) / Double(valid.count), latest)
     }
 
     func setAlignment(_ alignment: DockAlignment) {
@@ -496,8 +508,8 @@ final class BubblePanel: NSPanel {
     private func updateContents(at now: Date = Date()) {
         let sparkNow = spark?.normalized(at: now)
         let samples = sparkSamples(at: now)
-        let average = plottedSparkAverage(at: now)
-        bubbleView.update(bubbleReadings, spark: sparkNow, sparkAverage: average)
+        let summary = plottedSparkSummary(at: now)
+        bubbleView.update(bubbleReadings, spark: sparkNow, sparkAverage: summary?.average, sparkAverageAt: summary?.at)
         hoverCard.update(readings, spark: sparkNow, sparkSamples: samples, history: usageHistory,
                          feed: historyFeed, claudeOrganizationID: historyClaudeOrganizationID)
         if let location {
@@ -721,10 +733,12 @@ private final class BubbleView: NSView {
     override func mouseEntered(with event: NSEvent) { onHover?(true) }
     override func mouseExited(with event: NSEvent) { onHover?(false) }
 
-    func update(_ readings: [UsageReading], spark: SparkStatus? = nil, sparkAverage: Double? = nil) {
+    func update(_ readings: [UsageReading], spark: SparkStatus? = nil, sparkAverage: Double? = nil,
+                sparkAverageAt: Date? = nil) {
         meters.readings = readings
         meters.spark = spark
         meters.sparkAverage = sparkAverage
+        meters.sparkAverageAt = sparkAverageAt
         refreshUsageDisplay()
     }
 
@@ -745,6 +759,7 @@ private final class BubbleView: NSView {
         }
         let spark = meters.spark.map {
             SparkDrawing.accessibilityText($0, lanes: meters.sparkLanes, averageSpeed: meters.sparkAverage,
+                                           averageAt: meters.sparkAverageAt,
                                            historyMinutes: meters.sparkMinutes, at: now)
         }
         setAccessibilityValue((usage + banked + [spark].compactMap { $0 }).joined(separator: ". "))
@@ -785,6 +800,7 @@ final class UsageMetersView: NSView {
     var spark: SparkStatus?
     /// Average over plotted decoding samples, used when an older Ladder or legacy health averages nothing.
     var sparkAverage: Double?
+    var sparkAverageAt: Date?
     var sparkMinutes = DocksideSettings.sparkHistoryDefault
     /// The Spark Lanes setting: 0 follows the reported lanes, 1...16 shows that many.
     var sparkLanes = 0
@@ -831,7 +847,7 @@ final class UsageMetersView: NSView {
             if !groups.isEmpty {
                 CockpitDraw.divider(at: x - layout.gap / 2, height: height, scale: s, color: palette.border)
             }
-            SparkDrawing.normal(spark, lanes: sparkLanes, averageSpeed: sparkAverage,
+            SparkDrawing.normal(spark, lanes: sparkLanes, averageSpeed: sparkAverage, averageAt: sparkAverageAt,
                                 in: NSRect(x: x, y: 0, width: layout.columnWidth, height: height),
                                 scale: s, theme: theme, palette: palette,
                                 icon: BubblePanel.AccountIcon.images[.spark], at: now)
@@ -949,7 +965,8 @@ final class UsageMetersView: NSView {
             let width = BubblePanel.compactCellWidth
             let center = count == 0 ? bounds.midX : bounds.maxX - 8 - width / 2
             let cell = NSRect(x: center - width / 2, y: 0, width: width, height: height)
-            SparkDrawing.compact(spark, lanes: sparkLanes, averageSpeed: sparkAverage, in: cell, scale: scale,
+            SparkDrawing.compact(spark, lanes: sparkLanes, averageSpeed: sparkAverage, averageAt: sparkAverageAt,
+                                 in: cell, scale: scale,
                                  palette: palette, icon: BubblePanel.AccountIcon.images[.spark], at: now)
         }
         let accountWidth = bounds.width - (spark == nil ? 0 : BubblePanel.compactSparkWidth)

@@ -1243,11 +1243,11 @@ private enum OverlaySettingsCheck {
         let buffer = BubblePanel(usageHistory: UsageHistory(file: nil))
         defer { buffer.stop() }
         var buffered = now
-        for minute in 1...700 {
+        for minute in 1...1300 {
             buffered = now + Double(minute) * 60
             buffer.updateSpark(sparkJSON(running: 3, waiting: 2, total: 6, at: buffered), at: buffered)
         }
-        precondition(buffer.storedSpeedSamples(at: buffered).count == 600, "The Spark buffer holds exactly 600 samples")
+        precondition(buffer.storedSpeedSamples(at: buffered).count == 1200, "The Spark buffer holds exactly 1200 samples")
         precondition(UsageOverlayView.axisLabel(30) == "−30 min")
 
         // Click-to-zoom, with the pointer held where it is so the check can also prove the overlay stays put.

@@ -33,6 +33,45 @@ struct MinuteSamples<Value> {
         return true
     }
 
+    /// Inserts a sample at its chronological position. Returns false if an entry already sits at `date`
+    /// (unless `replacingEqual` is true) or if `date` is older than the oldest retained sample in a full buffer.
+    @discardableResult
+    mutating func insert(_ value: Value, at date: Date, replacingEqual: Bool = false) -> Bool {
+        if count == 0 || date > last!.at {
+            return append(value, at: date, replacingLast: false)
+        }
+        let capacity = storage.count
+        let start = (next + capacity - count) % capacity
+        var pos = count
+        while pos > 0 {
+            let entry = storage[(start + pos - 1) % capacity]!
+            if entry.at == date {
+                guard replacingEqual else { return false }
+                storage[(start + pos - 1) % capacity] = Sample(at: date, value: value)
+                return true
+            }
+            if entry.at < date { break }
+            pos -= 1
+        }
+        if pos == 0 && count == capacity { return false }
+        if count < capacity {
+            var index = count
+            while index > pos {
+                storage[(start + index) % capacity] = storage[(start + index - 1) % capacity]
+                index -= 1
+            }
+            storage[(start + pos) % capacity] = Sample(at: date, value: value)
+            next = (next + 1) % capacity
+            count += 1
+        } else {
+            for index in 0..<(pos - 1) {
+                storage[(start + index) % capacity] = storage[(start + index + 1) % capacity]
+            }
+            storage[(start + pos - 1) % capacity] = Sample(at: date, value: value)
+        }
+        return true
+    }
+
     mutating func removeLast() {
         guard count > 0 else { return }
         next = (next + storage.count - 1) % storage.count

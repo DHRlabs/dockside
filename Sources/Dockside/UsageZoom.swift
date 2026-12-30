@@ -910,6 +910,7 @@ extension UsageOverlayView {
 
     struct SparkFigures {
         var last: Double?
+        var lastAt: Date?
         var peak: Double
         var peakAt: Date?
         var average: Double
@@ -927,7 +928,7 @@ extension UsageOverlayView {
         guard let peak = valid.max(by: { $0.value < $1.value }) else { return nil }
         let peakValue = peak.value
         let values = valid.map(\.value)
-        return SparkFigures(last: values.last, peak: peakValue, peakAt: peak.at,
+        return SparkFigures(last: values.last, lastAt: valid.last?.at, peak: peakValue, peakAt: peak.at,
                             average: values.reduce(0, +) / Double(values.count), low: values.min() ?? peakValue)
     }
 
@@ -992,7 +993,7 @@ extension UsageOverlayView {
         let window = DocksideSettings.historyShort(sparkMinutes)
         func tokens(_ value: Double?) -> String { value.map(SparkStatus.speedString) ?? "--" }
         func rate(_ value: Double) -> String { "\(SparkStatus.speedString(value)) tok/s" }
-        let headline = status.headline(plottedAverage: figures?.average)
+        let headline = status.headline(plottedAverage: figures?.average, plottedAt: figures?.lastAt)
         let native = status.hasActiveDecodeFields
         var throughputRows: [(String, String)] = [
             (headline?.label ?? (native ? "Avg decoding" : "Avg while running"), headline.map { rate($0.value) } ?? "--")
@@ -1093,7 +1094,7 @@ extension UsageOverlayView {
         cursor += nameWidth + 8
         let rightEdge = bounds.width - pad
         let figures = sparkFigures(now: now)
-        let headline = status.headline(plottedAverage: figures?.average)
+        let headline = status.headline(plottedAverage: figures?.average, plottedAt: figures?.lastAt)
         let bigLeft: CGFloat
         if let headline {
             bigLeft = drawBigValue(SparkStatus.speedString(headline.value), unit: " tok/s", right: rightEdge, centerY: 25,
@@ -1417,7 +1418,7 @@ extension UsageOverlayView {
         } else {
             lines.append(TipLine(color: nil, label: "No speed reading", value: nil))
         }
-        if let headline = status.headline(plottedAverage: figures?.average) {
+        if let headline = status.headline(plottedAverage: figures?.average, plottedAt: figures?.lastAt) {
             lines.append(TipLine(color: palette.secondary, label: headline.label,
                                  value: "\(SparkStatus.speedString(headline.value)) tok/s"))
             if let laneAverage = status.laneAverage {

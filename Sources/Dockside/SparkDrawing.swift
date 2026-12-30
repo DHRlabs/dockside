@@ -37,7 +37,8 @@ enum SparkDrawing {
     /// cell so the bolt and the speed readout never overlap on a short Dock.
     private static let compactStackHeight: CGFloat = 48.5
 
-    static func compact(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil, in cell: NSRect,
+    static func compact(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil,
+                        averageAt: Date? = nil, in cell: NSRect,
                         scale: CGFloat, palette: DocksidePalette, icon: NSImage?, at now: Date = Date()) {
         let s = min(scale, cell.height / compactStackHeight)
         let floor = cell.minY
@@ -52,7 +53,7 @@ enum SparkDrawing {
             drawWaitingPill(lanes.extraWaiting, x: bolt.maxX + 2 * s, centerY: bolt.midY, height: 11 * s,
                             maxRight: cell.maxX, fontSize: 8 * s, radius: 3 * s, palette: palette)
         }
-        let headline = status.headline(plottedAverage: averageSpeed)
+        let headline = status.headline(plottedAverage: averageSpeed, plottedAt: averageAt)
         let digits = headline.map { SparkStatus.speedString($0.value) } ?? "--"
         let speedInk = speedColor(status, headline: headline, at: now, palette: palette)
         let speedRect = NSRect(x: cell.minX, y: floor + 17.5 * s, width: cell.width, height: 14 * s)
@@ -121,14 +122,15 @@ enum SparkDrawing {
     /// The Spark cell at the approved geometry (points at a 50-point Dock): bolt top left, the active average
     /// speed top right, the lane row on the same baseline as every account's weekly bar, and the phase/state text
     /// with "tok/s" below. While prefill runs, that text moves up to make a second row for the two live rates.
-    static func normal(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil, in cell: NSRect,
+    static func normal(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil,
+                       averageAt: Date? = nil, in cell: NSRect,
                        scale s: CGFloat, theme: DocksideTheme, palette: DocksidePalette, icon: NSImage?, at now: Date) {
         let top = cell.maxY
         let lanes = SparkLanes(status, setting: setting, at: now)
         drawTinted(icon, in: NSRect(x: cell.minX, y: top - 18 * s, width: 13 * s, height: 13 * s),
                    color: status.reachable ? palette.legible(palette.spark) : palette.secondary.withAlphaComponent(0.45))
         // The speed takes its width first, then its "avg" label; the waiting pill fills what is left beside the bolt.
-        let headline = status.headline(plottedAverage: averageSpeed)
+        let headline = status.headline(plottedAverage: averageSpeed, plottedAt: averageAt)
         let speedLeft = drawRightNumber(headline.map { SparkStatus.speedString($0.value) } ?? "--",
                                         unit: nil, right: cell.maxX,
                                         top: top - 4 * s, width: cell.width - 17 * s, scale: s,
@@ -254,6 +256,7 @@ enum SparkDrawing {
         return rect
     }
 
+    // Pinched, compact, and micro cells intentionally compress lanes into at most 4 proportional indicators; 1-16 per-lane blocks live in normal, overview, and zoom views.
     static func pinched(_ status: SparkStatus, lanes setting: Int = 0, center: NSPoint, height: CGFloat,
                         palette: DocksidePalette, at now: Date = Date()) {
         let lanes = SparkLanes(status, setting: setting, at: now)
@@ -275,10 +278,12 @@ enum SparkDrawing {
     }
 
     static func accessibilityText(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil,
+                                  averageAt: Date? = nil,
                                   historyMinutes: Int = DocksideSettings.sparkHistoryDefault, at now: Date,
                                   includesSpeed: Bool = true) -> String {
         let speeds = includesSpeed
-            ? spokenSpeeds(status, averageSpeed: averageSpeed, historyMinutes: historyMinutes, at: now) : []
+            ? spokenSpeeds(status, averageSpeed: averageSpeed, averageAt: averageAt,
+                           historyMinutes: historyMinutes, at: now) : []
         let phase = status.hasActiveDecodeFields ? status.effectivePhase(at: now)?.label : nil
         let extra = SparkLanes(status, setting: setting, at: now).extraWaiting
         let waiting = status.reachable && extra > 0 ? "\(extra) waiting" : nil
@@ -290,7 +295,7 @@ enum SparkDrawing {
 
     /// The speeds as VoiceOver says them: what Spark is doing right now, then the average with its source and the
     /// interval it covers. Only the first is ever called live.
-    static func spokenSpeeds(_ status: SparkStatus, averageSpeed: Double?, historyMinutes: Int,
+    static func spokenSpeeds(_ status: SparkStatus, averageSpeed: Double?, averageAt: Date? = nil, historyMinutes: Int,
                              at now: Date) -> [String] {
         func rate(_ value: Double) -> String { "\(SparkStatus.speedString(value)) tokens per second" }
         func perLane(_ value: Double) -> String { "\(SparkStatus.speedString(value)) per lane" }
@@ -301,7 +306,7 @@ enum SparkDrawing {
             if status.hasActiveDecodeFields, let lane = status.laneTps { parts.append(perLane(lane)) }
         }
         if let prefill = status.livePrefill(at: now) { parts.append("prefill \(rate(prefill)) live") }
-        guard let headline = status.headline(plottedAverage: averageSpeed),
+        guard let headline = status.headline(plottedAverage: averageSpeed, plottedAt: averageAt),
               live == nil || headline.source != .lastReading else { return parts }
         var average = rate(headline.value) + (live == nil ? " last" : "")
         switch headline.source {
@@ -343,6 +348,7 @@ enum SparkDrawing {
         return palette.primary
     }
 
+    // Compact and micro cells intentionally compress lanes into at most 4 proportional blocks; 1-16 per-lane blocks live in normal, overview, and zoom views.
     private static func drawLaneSquares(_ status: SparkStatus, lanes: SparkLanes, x: CGFloat, y: CGFloat,
                                         size: CGFloat, gap: CGFloat, palette: DocksidePalette) {
         let count = min(4, lanes.shown)
