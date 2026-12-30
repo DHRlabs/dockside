@@ -2827,7 +2827,9 @@ private func checkActiveDecodeContract(in directory: URL) throws {
         let scheme = dark ? "dark" : "light"
         let palette = DocksidePalette(dark: dark)
         func bubble(_ status: SparkStatus, _ stage: DockStage, height: CGFloat, name: String) throws -> NSBitmapImageRep {
-            let meters = UsageMetersView(frame: NSRect(x: 0, y: 0, width: 62, height: height))
+            // The normal cell draws nothing when the view is narrower than its layout.
+            let width = stage == .normal ? BubblePanel.normalLayout(height: height, count: 1).width : 62
+            let meters = UsageMetersView(frame: NSRect(x: 0, y: 0, width: width, height: height))
             meters.stage = stage
             meters.now = at(0)
             meters.readings = []
@@ -2837,7 +2839,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
             return image
         }
         func amber(_ image: NSBitmapImageRep, height: CGFloat) -> Int {
-            let cell = NSRect(x: 0, y: 0, width: 62, height: height)
+            let cell = NSRect(x: 0, y: 0, width: image.size.width, height: height)
             return amberCount(image, palette.amber, in: cell) + amberCount(image, palette.legible(palette.amber), in: cell)
         }
         // A four-digit speed still keeps its unit row in the 46-point cell of a tall Dock.
@@ -2846,6 +2848,11 @@ private func checkActiveDecodeContract(in directory: URL) throws {
             let decoding = native(at: 0, decode: 10.4, prefill: 0, phase: "decoding", average: speed, last: speed)
             let normal = try bubble(mixed, .normal, height: 50, name: "mixed-normal-\(Int(speed))")
             check(amber(normal, height: 50) == 0, "The normal bubble draws no amber while mixed (\(scheme), \(speed))")
+            // The phase word sits left of "tok/s", 31 to 40.5 points below the top of a 50-point cell.
+            let layout = BubblePanel.normalLayout(height: 50, count: 1)
+            let word = amberCount(normal, palette.secondary,
+                                  in: NSRect(x: layout.inset, y: 31, width: layout.columnWidth / 2, height: 9.5))
+            check(word > 10, "The normal bubble draws the phase word in secondary gray while mixed (\(scheme), \(speed)): \(word) pixels")
             let compact = try bubble(mixed, .compact, height: 100, name: "mixed-compact-\(Int(speed))")
             let plain = try bubble(decoding, .compact, height: 100, name: "decoding-compact-\(Int(speed))")
             check(amber(compact, height: 100) == 0
