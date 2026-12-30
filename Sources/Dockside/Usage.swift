@@ -1237,11 +1237,11 @@ struct SparkStatus: Codable, Equatable {
             // The average's age replaces the idle duration, so the row never carries two times.
             return "\(state.hasPrefix("idle") ? "idle" : state) · \(Self.shortAge(of: date, at: now))"
         }
-        var word = phase.label
+        // The bubble reads mixed traffic as decoding; the hover card, zoomed card and VoiceOver name the throttle.
+        var word = (phase == .mixed ? .decoding : phase).label
         if short {
             switch phase {
-            case .decoding: word = "Decode"
-            case .mixed: word = "Throttled"
+            case .decoding, .mixed: word = "Decode"
             case .prefilling: word = "Prefill"
             case .idle: break
             }
