@@ -3126,9 +3126,85 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                           "recent_decode_tps": 58.0, "recent_at": stamp(115)]),
         previous: counterCold, at: at(120)
     )!
-    let burstHeadline = counterAfterBurst.headline(plottedAverage: 58.0)
+    let burstHeadline = counterAfterBurst.headline(plottedAverage: 58.0, plottedAt: at(115))
     check(burstHeadline?.source == .plottedAverage && burstHeadline?.at == at(115),
           "Counter-mode plottedAverage headline uses the fresh burst timestamp (115s), not older tpsAt (0s): \(String(describing: burstHeadline?.at))")
+    check(counterAfterBurst.bubbleStateText(at: at(120), headline: burstHeadline) == "Idle · 5s",
+          "Normal bubble state text uses the plotted burst headline age (5s), not tps_at (2m): \(counterAfterBurst.bubbleStateText(at: at(120), headline: burstHeadline))")
+    let preferPlotted = counterAfterBurst.headline(plottedAverage: 58.0, plottedAt: at(90))
+    check(preferPlotted?.at == at(90),
+          "Explicit plottedAt takes precedence over speedTimes.decoded (90s vs 115s): \(String(describing: preferPlotted?.at))")
+
+    // Regression 7 (Round 2 P1 #1): Model change across an unnamed intermediate reply (and through cache) drops old speeds.
+    let unnamedMiddle = SparkStatus.updated(
+        after: raw(["reachable": true, "running": 0, "waiting": 0, "lanes_total": 8, "checked_at": stamp(15),
+                    "speed_source": "counter"]),
+        previous: modelACounter, at: at(15)
+    )!
+    check(unnamedMiddle.models.isEmpty && unnamedMiddle.tps == 42 && unnamedMiddle.modelIdentity == [model],
+          "Unnamed intermediate reply keeps public models empty while preserving carried model identity")
+    let modelBAfterUnnamed = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0,
+                    "lanes_total": 8, "checked_at": stamp(30), "speed_source": "counter"]),
+        previous: unnamedMiddle, at: at(30)
+    )!
+    check(modelBAfterUnnamed.tps == nil && modelBAfterUnnamed.tpsAt == nil && modelBAfterUnnamed.idleSince == at(30),
+          "Model B after unnamed intermediate reply does not inherit Model A speed or idle clock")
+    let cachedUnnamed = try cached(unnamedMiddle)
+    let modelBAfterCachedUnnamed = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0,
+                    "lanes_total": 8, "checked_at": stamp(30), "speed_source": "counter"]),
+        previous: cachedUnnamed, at: at(30)
+    )!
+    check(modelBAfterCachedUnnamed.tps == nil && modelBAfterCachedUnnamed.headline() == nil,
+          "Cached unnamed intermediate reply still prevents Model A speed bleeding into Model B")
+
+    // Regression 8 (Round 2 P1 #2 & P2 #3): Burst colliding with an idle gap at exact timestamp 15 still plots
+    // and preserves a break; out-of-order burst at 20 after burst at 25 still plots; delayed idle gap at 20 after
+    // live decoding at 30 inserts chronologically and separates burst at 15 from live decoding at 30.
+    let gapPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { gapPanel.stop() }
+    gapPanel.updateSpark(idle(15, ["decode_at": stamp(15)]), at: at(15))
+    gapPanel.updateSpark(idle(30, ["speed_source": "counter", "recent_decode_tps": 52.0, "recent_at": stamp(15)]),
+                         at: at(30))
+    gapPanel.checkCard.now = at(30)
+    let afterGapCollide = gapPanel.checkCard.sparkSamples
+    check(afterGapCollide.contains(where: { $0.at == at(15) && $0.value?.decode == 52 })
+          && afterGapCollide.contains(where: { $0.at > at(15) && $0.value == nil }),
+          "Burst at exact idle-gap timestamp 15 replaces gap and re-inserts trailing break: \(afterGapCollide.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+    gapPanel.updateSpark(idle(35, ["speed_source": "counter", "recent_decode_tps": 64.0, "recent_at": stamp(25)]),
+                         at: at(35))
+    gapPanel.updateSpark(idle(40, ["speed_source": "counter", "recent_decode_tps": 59.0, "recent_at": stamp(20)]),
+                         at: at(40))
+    gapPanel.checkCard.now = at(40)
+    check(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [52, 59, 64],
+          "Out-of-order burst at 20 after burst at 25 still plots chronologically: \(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
+
+    let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { delayPanel.stop() }
+    delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
+                                     "speed_source": "counter"]), at: at(30))
+    delayPanel.updateSpark(idle(20, ["decode_at": stamp(20), "speed_source": "counter",
+                                     "recent_decode_tps": 50.0, "recent_at": stamp(15)]), at: at(45))
+    delayPanel.checkCard.now = at(45)
+    let delayed = delayPanel.checkCard.sparkSamples
+    check(delayed.map { $0.value?.decode } == [50, nil, 80] && delayed.map(\.at) == [at(15), at(20), at(30)],
+          "Delayed idle reading at 20 with burst at 15 inserts trailing break chronologically before live decode at 30: \(delayed.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // Regression 9 (Round 2 P2 #4): Explicit speed_source=legacy with idle phase clears native chart speeds.
+    let legacySwitchPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { legacySwitchPanel.stop() }
+    legacySwitchPanel.updateSpark(idle(0, ["running": 1, "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0),
+                                           "speed_source": "native"]), at: at(0))
+    let legacyReply = idle(15, ["speed_source": "legacy", "phase": "idle", "tps": 21.0, "tps_at": stamp(15),
+                                "decode_tps": NSNull(), "active_avg_tps": NSNull(), "last_active_avg_tps": NSNull(),
+                                "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()])
+    legacySwitchPanel.updateSpark(legacyReply, at: at(15))
+    legacySwitchPanel.checkCard.now = at(15)
+    let legacyPlot = legacySwitchPanel.checkCard.sparkSamples.compactMap { $0.value?.decode }
+    check(legacyReply.measurement(at: at(15)) == .legacy && legacyPlot.isEmpty
+          && legacyReply.headline()?.value == 21 && legacyReply.headline()?.source == .lastReading,
+          "Explicit speed_source=legacy with idle phase classifies as legacy, clears native chart, and shows 21: \(legacyPlot)")
 }
 
 @MainActor

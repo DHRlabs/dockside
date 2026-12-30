@@ -251,8 +251,9 @@ final class BubblePanel: NSPanel {
     private var sparkMeasurement: SparkStatus.Measurement?
     /// The models the plotted samples came from; a different set starts the chart over.
     private var sparkModels: Set<String>?
-    /// The newest completed burst already plotted, so a repeated poll never plots it again.
-    private var lastSparkRecentTime: Date?
+    /// Completed bursts already plotted, keyed by each burst's own timestamp so out-of-order bursts never drop
+    /// and repeated polls never double-plot.
+    private var acceptedSparkRecentTimes: Set<Date> = []
     /// Gaps timed by when this Mac noticed (a failed or old poll), not by a reading of Spark.
     private var sparkSyntheticGaps: Set<Date> = []
     private var closeTimer: Timer?
@@ -334,7 +335,7 @@ final class BubblePanel: NSPanel {
                 clearSparkSeries()
             }
             if status.source != sparkSource { sparkModels = nil }
-            let models = status.normalizedModels
+            let models = status.modelIdentity
             if !models.isEmpty {
                 if let sparkModels, sparkModels != models { clearSparkSeries() }
                 sparkModels = models
@@ -351,11 +352,11 @@ final class BubblePanel: NSPanel {
                 // A burst that ran between two polls goes in chronologically before its idle break.
                 var burst: Date?
                 if let recent = status.recentChartPoint(at: now),
-                   lastSparkRecentTime.map({ recent.at > $0 }) ?? true {
+                   !acceptedSparkRecentTimes.contains(recent.at) {
                     let at = min(now.addingTimeInterval(-Self.burstGapMargin), recent.at)
-                    if plotSparkBurst(recent.point, at: at) {
+                    if plotSparkBurst(recent.point, at: at, now: now) {
                         burst = at
-                        lastSparkRecentTime = recent.at
+                        acceptedSparkRecentTimes.insert(recent.at)
                     }
                 }
                 markSparkGap(status, at: now, after: burst)
@@ -367,6 +368,7 @@ final class BubblePanel: NSPanel {
         }
         let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
         sparkSyntheticGaps = sparkSyntheticGaps.filter { now.timeIntervalSince($0) <= longest }
+        acceptedSparkRecentTimes = acceptedSparkRecentTimes.filter { now.timeIntervalSince($0) <= longest }
         spark = status
         scheduleSparkRefresh()
         updateContents(at: now)
@@ -375,7 +377,7 @@ final class BubblePanel: NSPanel {
     private func clearSparkSeries() {
         sparkHistory.removeAll()
         lastSparkSampleTime = nil
-        lastSparkRecentTime = nil
+        acceptedSparkRecentTimes = []
         sparkMeasurement = nil
         sparkSyntheticGaps = []
     }
@@ -389,12 +391,24 @@ final class BubblePanel: NSPanel {
             ? readAt.flatMap { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) ? $0 : nil } : nil
         let read = min(now, own ?? now)
         let at = burst.map { min(now, max(read, $0.addingTimeInterval(Self.burstGapMargin))) } ?? read
-        if sparkHistory.append(nil, at: at, replacingLast: false), own == nil { sparkSyntheticGaps.insert(at) }
+        if sparkHistory.insert(nil, at: at), own == nil { sparkSyntheticGaps.insert(at) }
     }
 
-    /// Inserts a completed burst chronologically while preserving surrounding idle gaps.
-    private func plotSparkBurst(_ point: SparkPoint, at: Date) -> Bool {
-        sparkHistory.insert(point, at: at, replacingEqual: false)
+    /// Inserts a completed burst chronologically while preserving surrounding idle gaps. If an idle gap already sits
+    /// at `at`, the burst takes that slot and re-inserts the break right after it so later samples stay separated.
+    private func plotSparkBurst(_ point: SparkPoint, at: Date, now: Date) -> Bool {
+        var replacedGap = false
+        let inserted = sparkHistory.insert(point, at: at) { existing in
+            if existing == nil { replacedGap = true; return true }
+            return false
+        }
+        guard inserted else { return false }
+        if replacedGap {
+            sparkSyntheticGaps.remove(at)
+            let gapAt = min(now, at.addingTimeInterval(Self.burstGapMargin))
+            if gapAt > at { _ = sparkHistory.insert(nil, at: gapAt) }
+        }
+        return true
     }
 
     /// Adds a plotted sample. A reading taken just before a failed poll was noticed belongs after that break, not

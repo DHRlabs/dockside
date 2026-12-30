@@ -169,14 +169,14 @@ enum SparkDrawing {
         var showsUnit = status.reachable || headline != nil
         var stateWidth = showsUnit ? row.width - unitWidth - 4 * s : row.width
         func fits(_ text: String, _ width: CGFloat) -> Bool { ceil(textSize(text, font: font).width) <= width }
-        var state = status.bubbleStateText(at: now)
+        var state = status.bubbleStateText(at: now, headline: headline)
         if !fits(state, stateWidth) {
-            state = status.bubbleStateText(at: now, short: true)
+            state = status.bubbleStateText(at: now, short: true, headline: headline)
             // The phase and its age matter more than a unit under a number that is plainly a speed.
             if !fits(state, stateWidth) {
                 showsUnit = false
                 stateWidth = row.width
-                let full = status.bubbleStateText(at: now)
+                let full = status.bubbleStateText(at: now, headline: headline)
                 if fits(full, stateWidth) { state = full }
             }
         }
