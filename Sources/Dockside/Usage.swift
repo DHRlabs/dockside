@@ -657,7 +657,9 @@ struct SparkStatus: Codable, Equatable {
     private(set) var recentPrefillTps: Double?
     private(set) var recentAt: Date?
     /// True when the reply carried any active-decode key, even as an explicit null: that Ladder is the authority on
-    /// averages, so Dockside computes none. Only an older Ladder, which sends none of the keys, is averaged here.
+    /// True when the reply carries any active-decode field (even as null). A native Ladder (`speed_source` omitted
+    /// or `native`) never falls back to client-side averages; `counter` and `legacy` fall back when all four averages
+    /// are empty. Only an older Ladder, which sends none of the keys, is averaged here unconditionally.
     private(set) var hasActiveDecodeFields = false
     /// The endpoint this reading was fetched from. Kept in memory only, so the chart never joins two sources.
     var source: String?
@@ -816,6 +818,9 @@ struct SparkStatus: Codable, Equatable {
             .filter { container.contains($0) })
         explicitNulls = Set([.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps]
             .filter { (try? container.decodeNil(forKey: $0)) == true })
+        if speedSource == nil, carriedSpeedSource == nil, hasAffirmativeNativeTelemetry {
+            carriedSpeedSource = .native
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1277,18 +1282,13 @@ struct SparkStatus: Codable, Equatable {
             || mixedAvgTps != nil || prefillAvgTps != nil
     }
 
-    /// Effective speed source provenance: explicit source, else inferred native from affirmative native telemetry,
-    /// else carried provenance across replies that omitted both.
-    var speedSourceIdentity: SpeedSource? {
-        if let speedSource { return speedSource }
-        if hasAffirmativeNativeTelemetry { return .native }
-        return carriedSpeedSource
-    }
+    /// Effective speed source provenance: explicit source, else carried/inferred provenance resolved at decode time
+    /// (so averages filled in later during offline carry never masquerade as fresh native evidence).
+    var speedSourceIdentity: SpeedSource? { speedSource ?? carriedSpeedSource }
 
-    /// True when this reply's own source evidence (explicit or affirmative native) differs from `earlier`'s provenance.
+    /// True when this reply's own source evidence differs from `earlier`'s provenance.
     private func switchedSpeedSource(from earlier: SparkStatus?) -> Bool {
-        guard let current = speedSource ?? (hasAffirmativeNativeTelemetry ? .native : nil),
-              let prior = earlier?.speedSourceIdentity else { return false }
+        guard let current = speedSourceIdentity, let prior = earlier?.speedSourceIdentity else { return false }
         return current != prior
     }
 
@@ -1316,9 +1316,13 @@ struct SparkStatus: Codable, Equatable {
     /// The status a poll result leaves on screen. A reading whose own `checkedAt` has gone stale stops
     /// showing live activity, and a partial offline reading keeps the models, lanes and last active average known.
     static func updated(after next: SparkStatus?, previous: SparkStatus?, at now: Date = Date()) -> SparkStatus? {
-        // Nothing carries over from another endpoint, a different loaded model set, or a different explicit engine source.
+        // Nothing carries over from another endpoint, a different loaded model set, or a different engine source.
+        // Same-endpoint model identity still carries across a source switch onto an unnamed reply.
+        let sameEndpoint = next.map { previous?.source == $0.source } ?? true
+        let priorModels = sameEndpoint && !(next?.switchedModels(from: previous) ?? false)
+            ? (previous?.identityModels ?? []) : []
         let previous: SparkStatus? = if let next {
-            previous?.source == next.source && !next.switchedModels(from: previous)
+            sameEndpoint && !next.switchedModels(from: previous)
                 && !next.switchedSpeedSource(from: previous) ? previous : nil
         } else {
             previous
@@ -1332,8 +1336,8 @@ struct SparkStatus: Codable, Equatable {
             next?.speedTimes.merge(SpeedTimes(idle: at))
         }
         if var next, next.reachable, !next.isStale(at: now) {
-            if next.normalizedModels.isEmpty, let prior = previous { next.carriedModels = prior.identityModels }
-            if next.speedSource == nil, !next.hasAffirmativeNativeTelemetry, let prior = previous {
+            if next.normalizedModels.isEmpty, !priorModels.isEmpty { next.carriedModels = priorModels }
+            if next.speedSource == nil, next.carriedSpeedSource == nil, let prior = previous {
                 next.carriedSpeedSource = prior.speedSourceIdentity
             }
             next.idleSince = next.reportsIdle ? previous?.idleSince ?? next.checkedAt ?? now : nil
@@ -1364,6 +1368,7 @@ struct SparkStatus: Codable, Equatable {
             || next.reportedLanesTotal != nil || next.reportedLanesOurs != nil {
             next.idleSince = next.running == 0 ? previous?.idleSince : nil
             var status = next.offline(keeping: previous)
+            if status.normalizedModels.isEmpty, !priorModels.isEmpty { status.carriedModels = priorModels }
             status.usageStale = next.usageStale || next.isStale(at: now)
             return status
         }
@@ -1496,7 +1501,8 @@ struct SparkStatus: Codable, Equatable {
             carriedSpeed = true
         }
         status.speedSource = speedSource
-            ?? ((carriedSpeed || !hasActiveDecodeFields) && !declaresExplicitNullAverages ? known?.speedSource : nil)
+            ?? ((carriedSpeed || !hasAffirmativeNativeTelemetry) && !declaresExplicitNullAverages
+                ? known?.speedSource : nil)
         if status.speedSource == nil { status.carriedSpeedSource = ownSourceIdentity ?? known?.speedSourceIdentity }
         status.activeWindowSeconds = status.activeWindowSeconds ?? known?.activeWindowSeconds
         status.reportedLanesTotal = reportedLanesTotal ?? known?.reportedLanesTotal

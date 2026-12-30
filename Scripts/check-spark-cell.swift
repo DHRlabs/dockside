@@ -3525,6 +3525,45 @@ private func checkAdaptiveSpark(in directory: URL) throws {
           && offlineUnbackedOnly.headline()?.value == 42,
           "Unreachable reply with only unbacked active_avg_tps (no JSON nulls) preserves carried counter 42")
 
+    // Regression 17 (Round 10 P2s):
+    // 1) Carried counter average in an unreachable clean_avg_tps: null reply keeps .counter provenance (not .native).
+    let cleanNullOffline = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "clean_avg_tps": NSNull(), "checked_at": stamp(15)]),
+        previous: llamaCounter, at: at(15)
+    )!
+    let cachedCleanNullOffline = try cached(cleanNullOffline)
+    let nativeAfterCleanNull = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "speed_source": "native", "checked_at": stamp(30)]),
+        previous: cachedCleanNullOffline, at: at(30)
+    )!
+    check(cleanNullOffline.speedSourceIdentity == .counter && cachedCleanNullOffline.speedSourceIdentity == .counter
+          && nativeAfterCleanNull.lastActiveAvgTps == nil && nativeAfterCleanNull.headline() == nil,
+          "Carried counter average keeps .counter provenance through offline and cache and does not bleed into native")
+
+    // 2) Unreachable reply with only unbacked active_avg_tps preserves burst-only counter fallback for chart-only 55.
+    let burstOfflineUnbacked = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "active_avg_tps": 71.0, "checked_at": stamp(15)]),
+        previous: burstOnlyCounter, at: at(15)
+    )!
+    check(burstOfflineUnbacked.speedSource == .counter
+          && burstOfflineUnbacked.headline(plottedAverage: 55.0)?.value == 55.0,
+          "Unreachable reply with only unbacked active_avg_tps preserves burst-only counter fallback 55")
+
+    // 3) Source switch onto an unnamed counter reading still remembers Model A identity so Model B drops 42.
+    let unnamedCounterAfterNative = SparkStatus.updated(
+        after: raw(["reachable": true, "running": 0, "waiting": 0, "lanes_total": 4, "speed_source": "counter",
+                    "tps": 42.0, "tps_at": stamp(15), "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    let modelBCounterAfterSourceSwitch = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: unnamedCounterAfterNative, at: at(30)
+    )!
+    check(unnamedCounterAfterNative.models.isEmpty && unnamedCounterAfterNative.modelIdentity == [model]
+          && modelBCounterAfterSourceSwitch.tps == nil && modelBCounterAfterSourceSwitch.headline() == nil,
+          "Source switch onto unnamed counter reply retains Model A identity so Model B does not inherit 42")
+
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
     delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
