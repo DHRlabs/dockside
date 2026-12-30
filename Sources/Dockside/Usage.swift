@@ -1258,6 +1258,12 @@ struct SparkStatus: Codable, Equatable {
         return !current.isEmpty && !prior.isEmpty && current != prior
     }
 
+    /// True when both replies report explicit speed sources that differ (e.g., native <-> counter).
+    private func switchedSpeedSource(from earlier: SparkStatus?) -> Bool {
+        guard let current = speedSource, let prior = earlier?.speedSource else { return false }
+        return current != prior
+    }
+
     /// True when this reply omits `speed_source` and explicitly declares null native averages.
     private var declaresExplicitNullAverages: Bool {
         speedSource == nil
@@ -1268,9 +1274,10 @@ struct SparkStatus: Codable, Equatable {
     /// The status a poll result leaves on screen. A reading whose own `checkedAt` has gone stale stops
     /// showing live activity, and a partial offline reading keeps the models, lanes and last active average known.
     static func updated(after next: SparkStatus?, previous: SparkStatus?, at now: Date = Date()) -> SparkStatus? {
-        // Nothing carries over from another endpoint or a different loaded model set.
+        // Nothing carries over from another endpoint, a different loaded model set, or a different explicit engine source.
         let previous: SparkStatus? = if let next {
-            previous?.source == next.source && !next.switchedModels(from: previous) ? previous : nil
+            previous?.source == next.source && !next.switchedModels(from: previous)
+                && !next.switchedSpeedSource(from: previous) ? previous : nil
         } else {
             previous
         }
@@ -1292,7 +1299,7 @@ struct SparkStatus: Codable, Equatable {
             // An idle reply that leaves the speed out keeps the last one on screen, never one measured another way.
             // A current Ladder's null is its answer.
             if next.running == 0, next.tps == nil, sameKind,
-               !(next.hasActiveDecodeFields && next.declared.contains(.tps)),
+               !((next.hasActiveDecodeFields || next.speedSource != nil) && next.declared.contains(.tps)),
                !next.declaresExplicitNullAverages {
                 next.tps = previous?.tps
                 next.tpsAt = previous?.tpsAt
@@ -1354,7 +1361,7 @@ struct SparkStatus: Codable, Equatable {
         if otherKind || declared.contains(.lastActiveAvgTps) {
             (earlier.activeAvgTps, earlier.lastActiveAvgTps, earlier.lastActiveAt) = (nil, nil, nil)
         }
-        if otherKind || (hasActiveDecodeFields && declared.contains(.tps))
+        if otherKind || ((hasActiveDecodeFields || speedSource != nil) && declared.contains(.tps))
             || (declaresExplicitNullAverages && (known.speedSource == .counter || known.speedSource == .legacy)) {
             (earlier.tps, earlier.tpsAt) = (nil, nil)
         }
@@ -1363,7 +1370,7 @@ struct SparkStatus: Codable, Equatable {
 
     /// This status as offline: no live activity, models, lanes and last average filled in from `known` where missing.
     private func offline(keeping known: SparkStatus?) -> SparkStatus {
-        let known = switchedModels(from: known) ? nil : known
+        let known = (switchedModels(from: known) || switchedSpeedSource(from: known)) ? nil : known
         let earlier = known.map(fillableSpeeds)
         // Chosen before the window's figures are cleared, so going offline never swaps the number on screen. An
         // empty window already shows the last clean average first.

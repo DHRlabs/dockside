@@ -249,6 +249,7 @@ final class BubblePanel: NSPanel {
     /// The endpoint and measurement the plotted samples came from; a change in either starts the chart over.
     private var sparkSource: String?
     private var sparkMeasurement: SparkStatus.Measurement?
+    private var sparkSpeedSource: SparkStatus.SpeedSource?
     /// The models the plotted samples came from; a different set starts the chart over.
     private var sparkModels: Set<String>?
     /// Original timestamps of accepted live readings and completed bursts, so clock-skewed live readings are never
@@ -334,7 +335,14 @@ final class BubblePanel: NSPanel {
                 || (measurement != nil && sparkMeasurement != nil && measurement != sparkMeasurement) {
                 clearSparkSeries()
             }
-            if status.source != sparkSource { sparkModels = nil }
+            if status.source != sparkSource {
+                sparkModels = nil
+                sparkSpeedSource = nil
+            }
+            if let explicitSource = status.speedSource {
+                if let sparkSpeedSource, sparkSpeedSource != explicitSource { clearSparkSeries() }
+                sparkSpeedSource = explicitSource
+            }
             let models = status.modelIdentity
             if !models.isEmpty {
                 if let sparkModels, sparkModels != models { clearSparkSeries() }
@@ -368,6 +376,7 @@ final class BubblePanel: NSPanel {
             clearSparkSeries()
             sparkSource = nil
             sparkModels = nil
+            sparkSpeedSource = nil
         }
         let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
         sparkSyntheticGaps = sparkSyntheticGaps.filter { now.timeIntervalSince($0) <= longest }

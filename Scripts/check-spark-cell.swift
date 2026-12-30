@@ -3278,6 +3278,46 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     check(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [60],
           "Clock-skewed live reading stamped +5s is not double-counted as a burst stamped +5s: \(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
 
+    // Regression 12 (Round 5 P2s):
+    // 1) Explicit native -> counter engine switch on the same model clears chart and drops old native speed.
+    let engineSwitchPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { engineSwitchPanel.stop() }
+    let native71 = SparkStatus.updated(
+        after: idle(0, ["models": [model], "running": 1, "phase": "decoding", "decode_tps": 71.0,
+                        "decode_at": stamp(0), "tps": 71.0, "tps_at": stamp(0), "speed_source": "native"]),
+        previous: nil, at: at(0)
+    )!
+    engineSwitchPanel.updateSpark(native71, at: at(0))
+    let counterAfterNative = SparkStatus.updated(
+        after: idle(15, ["models": [model], "speed_source": "counter"]),
+        previous: native71, at: at(15)
+    )!
+    engineSwitchPanel.updateSpark(counterAfterNative, at: at(15))
+    engineSwitchPanel.checkCard.now = at(15)
+    check(counterAfterNative.tps == nil && counterAfterNative.headline() == nil
+          && engineSwitchPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Explicit native -> counter switch on the same model clears chart and does not carry 71 tok/s")
+
+    // 2) Explicit tps: null with speed_source: counter (without active-decode fields) clears stale speed reachable and offline.
+    let counter42 = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 8,
+                    "speed_source": "counter", "tps": 42.0, "tps_at": stamp(0), "checked_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    let reachableNullTps = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 8,
+                    "speed_source": "counter", "tps": NSNull(), "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    let offlineNullTps = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "speed_source": "counter", "tps": NSNull(),
+                    "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    check(reachableNullTps.tps == nil && reachableNullTps.headline() == nil
+          && offlineNullTps.tps == nil && offlineNullTps.headline() == nil,
+          "Explicit tps: null with speed_source=counter (without active-decode fields) clears stale 42 reachable and offline")
+
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
     delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
