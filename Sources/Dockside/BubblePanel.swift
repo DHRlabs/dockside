@@ -250,6 +250,9 @@ final class BubblePanel: NSPanel {
     private var sparkSource: String?
     private var sparkMeasurement: SparkStatus.Measurement?
     private var sparkSpeedSource: SparkStatus.SpeedSource?
+    /// True once Ladder has reported a server-computed average on the current series, so a complete explicit
+    /// telemetry reset (same-mode counter engine switch) clears the retained chart.
+    private var sparkHadServerAverage = false
     /// The models the plotted samples came from; a different set starts the chart over.
     private var sparkModels: Set<String>?
     /// Original timestamps of accepted live readings and completed bursts, so clock-skewed live readings are never
@@ -348,6 +351,8 @@ final class BubblePanel: NSPanel {
                 if let sparkModels, sparkModels != models { clearSparkSeries() }
                 sparkModels = models
             }
+            if sparkHadServerAverage, status.isExplicitTelemetryReset(at: now) { clearSparkSeries() }
+            if status.hasServerAverage { sparkHadServerAverage = true }
             sparkSource = status.source
             sparkMeasurement = measurement ?? sparkMeasurement
             // Only live decoding, live prefill and completed bursts are plotted, each once; the rest is a break.
@@ -365,12 +370,13 @@ final class BubblePanel: NSPanel {
                 if let recent = status.recentChartPoint(at: now),
                    !acceptedSparkReadingTimes.contains(recent.at) {
                     let at = min(now.addingTimeInterval(-Self.burstGapMargin), recent.at)
-                    if plotSparkBurst(recent.point, at: at, now: now) {
+                    if plotSparkBurst(recent.point, at: at) {
                         burst = at
                         acceptedSparkReadingTimes.insert(recent.at)
                     }
                 }
                 markSparkGap(status, at: now, after: burst)
+                if let burst { ensureBurstBreak(after: burst, now: now) }
             }
         } else {
             clearSparkSeries()
@@ -391,6 +397,7 @@ final class BubblePanel: NSPanel {
         lastSparkSampleTime = nil
         acceptedSparkReadingTimes = []
         sparkMeasurement = nil
+        sparkHadServerAverage = false
         sparkSyntheticGaps = []
     }
 
@@ -414,20 +421,24 @@ final class BubblePanel: NSPanel {
     }
 
     /// Inserts a completed burst chronologically while preserving surrounding idle gaps. If an idle gap already sits
-    /// at `at`, the burst takes that slot and re-inserts the break right after it so later samples stay separated.
-    private func plotSparkBurst(_ point: SparkPoint, at: Date, now: Date) -> Bool {
+    /// at `at`, the burst takes that slot (`ensureBurstBreak` restores separation after `markSparkGap` runs).
+    private func plotSparkBurst(_ point: SparkPoint, at: Date) -> Bool {
         var replacedGap = false
         let inserted = sparkHistory.insert(point, at: at) { existing in
             if existing == nil { replacedGap = true; return true }
             return false
         }
-        guard inserted else { return false }
-        if replacedGap {
-            sparkSyntheticGaps.remove(at)
-            let gapAt = min(now, at.addingTimeInterval(Self.burstGapMargin))
-            if gapAt > at { _ = sparkHistory.insert(nil, at: gapAt) }
-        }
-        return true
+        if inserted, replacedGap { sparkSyntheticGaps.remove(at) }
+        return inserted
+    }
+
+    /// Ensures a newly inserted completed burst never connects directly to a later plotted reading without an idle break.
+    private func ensureBurstBreak(after burst: Date, now: Date) {
+        guard let following = sparkHistory.nextSample(after: burst), following.value != nil else { return }
+        let ceiling = min(now, following.at)
+        let desired = burst.addingTimeInterval(Self.burstGapMargin)
+        let gapAt = desired < ceiling ? desired : burst.addingTimeInterval(ceiling.timeIntervalSince(burst) / 2)
+        if gapAt > burst, gapAt < ceiling { _ = sparkHistory.insert(nil, at: gapAt) }
     }
 
     /// Adds a plotted sample. A reading taken just before a failed poll was noticed belongs after that break, not

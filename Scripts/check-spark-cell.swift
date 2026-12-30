@@ -3318,6 +3318,61 @@ private func checkAdaptiveSpark(in directory: URL) throws {
           && offlineNullTps.tps == nil && offlineNullTps.headline() == nil,
           "Explicit tps: null with speed_source=counter (without active-decode fields) clears stale 42 reachable and offline")
 
+    // Regression 13 (Round 6 P2s & P3):
+    // 1) Same-mode counter engine switch (llama.cpp -> vLLM on same model) with complete explicit telemetry reset clears chart.
+    let sameModeResetPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { sameModeResetPanel.stop() }
+    let llamaCounter = idle(0, ["models": [model], "running": 1, "phase": "decoding", "decode_tps": 71.0,
+                                "decode_at": stamp(0), "active_avg_tps": 71.0, "active_samples": 1,
+                                "last_active_avg_tps": 71.0, "last_active_at": stamp(0), "tps": 71.0,
+                                "tps_at": stamp(0), "speed_source": "counter"])
+    sameModeResetPanel.updateSpark(llamaCounter, at: at(0))
+    let vllmReset = idle(15, ["models": [model], "speed_source": "counter", "tps": NSNull(),
+                              "active_avg_tps": NSNull(), "active_samples": 0, "last_active_avg_tps": NSNull(),
+                              "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()])
+    sameModeResetPanel.updateSpark(vllmReset, at: at(15))
+    sameModeResetPanel.checkCard.now = at(15)
+    check(sameModeResetPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty
+          && vllmReset.headline() == nil,
+          "Same-mode counter engine switch explicit telemetry reset clears prior chart so 71 does not return")
+
+    // 2) Source provenance survives an intermediate reply omitting speed_source (and cache), blocking native -> omitted -> counter carry.
+    let omittedSourceMiddle = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "phase": "idle", "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    let cachedOmittedSource = try cached(omittedSourceMiddle)
+    let counterOmittedTps = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: cachedOmittedSource, at: at(30)
+    )!
+    check(omittedSourceMiddle.tps == 71 && counterOmittedTps.tps == nil && counterOmittedTps.headline() == nil,
+          "Carried speed provenance survives intermediate reply omitting speed_source and cache so counter idle drops 71")
+    // P3: Direct native -> counter switch with tps omitted (not null) also drops carried 71.
+    let directCounterOmittedTps = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    check(directCounterOmittedTps.tps == nil && directCounterOmittedTps.headline() == nil,
+          "Direct native -> counter switch with omitted tps does not inherit 71")
+
+    // 3) Delayed burst at 15 arriving at 45 after live decoding at 30 inserts trailing break before 30.
+    let bridgePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { bridgePanel.stop() }
+    bridgePanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
+                                      "speed_source": "counter"]), at: at(30))
+    bridgePanel.updateSpark(idle(45, ["speed_source": "counter", "recent_decode_tps": 54.0, "recent_at": stamp(15)]),
+                            at: at(45))
+    bridgePanel.checkCard.now = at(45)
+    let bridged = bridgePanel.checkCard.sparkSamples
+    check(bridged.contains(where: { $0.at == at(15) && $0.value?.decode == 54 })
+          && bridged.contains(where: { $0.at > at(15) && $0.at < at(30) && $0.value == nil })
+          && bridged.contains(where: { $0.at == at(30) && $0.value?.decode == 80 }),
+          "Delayed burst at 15 arriving at 45 inserts trailing break before live decode at 30: \(bridged.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
     delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
