@@ -2863,6 +2863,761 @@ private func checkActiveDecodeContract(in directory: URL) throws {
 /// Draws each state as the Dock bubble (normal and compact), the overlay tile (two and three columns) and the zoomed
 /// card, dark and light.
 @MainActor
+private func checkAdaptiveSpark(in directory: URL) throws {
+    let base = Date(timeIntervalSince1970: (Date().timeIntervalSince1970).rounded(.down))
+    func at(_ offset: TimeInterval) -> Date { base.addingTimeInterval(offset) }
+    func stamp(_ offset: TimeInterval) -> String { UsageDate.format(at(offset)) }
+    /// An idle current-Ladder reply with every average an explicit null.
+    func idle(_ offset: TimeInterval, _ extra: [String: Any] = [:]) -> SparkStatus {
+        var object: [String: Any] = [
+            "reachable": true, "models": [model], "tps": NSNull(), "running": 0, "waiting": 0, "lanes_total": 16,
+            "checked_at": stamp(offset), "decode_tps": NSNull(), "prefill_tps": NSNull(), "phase": "idle",
+            "decode_at": stamp(offset), "active_avg_tps": NSNull(), "active_samples": 0,
+            "last_active_avg_tps": NSNull(), "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()
+        ]
+        object.merge(extra) { _, new in new }
+        return try! JSONDecoder().decode(SparkStatus.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+    func cached(_ status: SparkStatus) throws -> SparkStatus {
+        try JSONDecoder().decode(SparkStatus.self, from: JSONEncoder().encode(status))
+    }
+
+    // Cold start: only a Ladder that says its speed is counter-backed or legacy may stand a reading in.
+    let reading: [String: Any] = ["tps": 42.0, "tps_at": stamp(0)]
+    for source in ["counter", "legacy"] {
+        let cold = idle(0, reading.merging(["speed_source": source]) { _, new in new })
+        check(cold.headline()?.value == 42 && cold.headline()?.source == .lastReading
+              && cold.headline(plottedAverage: 30)?.source == .plottedAverage
+              && cold.headline(plottedAverage: 30)?.value == 30,
+              "A \(source) speed source with no average yet shows its reading")
+        let started = SparkStatus.updated(after: cold, previous: nil, at: at(0))!
+        let lost = SparkStatus.updated(after: nil, previous: started, at: at(15))!
+        let bare = try JSONDecoder().decode(SparkStatus.self, from: Data(#"{"reachable":false}"#.utf8))
+        let down = SparkStatus.updated(after: bare, previous: started, at: at(15))!
+        let restored = try cached(lost)
+        for status in [started, lost, down, restored, started.normalized(at: at(400))] {
+            check(status.tps == 42 && status.tpsAt == at(0) && status.headline()?.value == 42
+                  && status.speedSource?.rawValue == source,
+                  "A \(source) reading keeps its speed, time and source offline and cached: \(String(describing: status.headline()))")
+        }
+    }
+    for extra in [["speed_source": "native"], [:]] as [[String: Any]] {
+        let native = idle(0, reading.merging(extra) { _, new in new })
+        check(native.headline(plottedAverage: 30) == nil && native.headline() == nil,
+              "A native Ladder's explicit nulls still show no speed: \(extra)")
+    }
+
+    // A completed burst is plotted once, lights no lane and is followed by the idle break.
+    let burst: [String: Any] = ["speed_source": "counter", "recent_decode_tps": 55.0, "recent_prefill_tps": 400.0,
+                                "recent_at": stamp(7)]
+    let finished = idle(15, burst)
+    let recached = try cached(finished)
+    check(recached == finished && finished.recentChartPoint(at: at(15))?.point.decode == 55
+          && finished.recentChartPoint(at: at(15))?.point.prefill == 400
+          && finished.recentChartPoint(at: at(15))?.at == at(7), "The burst fields decode and survive the cache")
+    check(finished.recentChartPoint(at: at(68)) == nil && finished.recentChartPoint(at: at(400)) == nil,
+          "An old burst is not plotted")
+    let gone = SparkStatus.updated(after: nil, previous: finished, at: at(20))!
+    let regone = try cached(gone)
+    check(gone.recentChartPoint(at: at(20)) == nil && regone.recentChartPoint(at: at(20)) == nil,
+          "A burst is never carried into an offline status")
+    check(finished.busyLanes(at: at(15)) == 0 && SparkLanes(finished, setting: 0, at: at(15)).lit == 0
+          && finished.chartPoint(at: at(15)) == nil, "A completed burst lights no lane")
+    let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { panel.stop() }
+    let card = panel.checkCard
+    var plotted: [Double?] { card.sparkSamples.map { $0.value?.decode } }
+    func poll(_ status: SparkStatus, at offset: TimeInterval) {
+        card.now = at(offset)
+        panel.updateSpark(status, at: at(offset))
+    }
+    poll(idle(0), at: 0)
+    poll(finished, at: 15)
+    check(plotted == [nil, 55, nil], "A burst between polls is a point followed by a break: \(plotted)")
+    poll(idle(30, burst), at: 30)
+    check(plotted.compactMap { $0 } == [55] && plotted.last == .some(nil), "A repeated burst plots once: \(plotted)")
+    // A reading timed no later than its burst, and a burst stamped ahead of this Mac's clock.
+    poll(idle(45, ["decode_at": stamp(40), "recent_decode_tps": 60.0, "recent_at": stamp(40)]), at: 45)
+    poll(idle(60, ["recent_decode_tps": 65.0, "recent_at": stamp(70)]), at: 60)
+    check(plotted == [nil, 55, nil, nil, 60, nil, 65, nil], "Every burst is followed by its own break: \(plotted)")
+
+    // A different model set starts the chart over; the same set in another order does not.
+    let pair = [model, secondModel]
+    poll(idle(75, ["models": pair, "recent_decode_tps": 70.0, "recent_at": stamp(72)]), at: 75)
+    check(plotted == [70, nil], "A model switch drops the old model's points: \(plotted)")
+    poll(idle(90, ["models": [" \(secondModel) ", model]]), at: 90)
+    poll(idle(105, ["models": [String]()]), at: 105)
+    check(plotted.compactMap { $0 } == [70], "The same models, or none named, keep the chart: \(plotted)")
+    poll(idle(120, ["models": [secondModel]]), at: 120)
+    check(plotted.compactMap { $0 }.isEmpty, "Dropping a model starts over: \(plotted)")
+
+    for (name, short) in [("DeepSeek-V4.1-Flash-1214-DERISKED-FP8", "DeepSeek V4.1 Flash"),
+                          ("NemoChonk-Flash-422B-Derisked", "NemoChonk Flash 422B"),
+                          ("Qwen/Qwen3-Coder-Next-FP8", "Qwen3 Coder Next"),
+                          ("Llama-3.3-70B-Instruct-AWQ", "Llama 3.3 70B"), ("glm-4.7-flash", "glm 4.7 flash"),
+                          ("Model_Big-4.5bpw-exl3", "Model Big"), ("Qwen3-Next-80B-A3B", "Qwen3 Next 80B"),
+                          ("mistral", "mistral"), ("org/chat", "chat")] {
+        let shown = idle(0, ["models": [name]]).shortModel
+        check(shown == short, "\(name) reads \(short): \(shown ?? "-")")
+    }
+
+    // Sixteen lanes on the bubble, the overview tile and the zoomed card, and +N past them.
+    let sixteen = idle(0, ["running": 16, "phase": "decoding", "decode_tps": 80.0, "speed_source": "counter",
+                           "models": ["DeepSeek-V4.1-Flash-1214-DERISKED-FP8"]])
+    let over = idle(0, ["running": 19, "lanes_total": 19])
+    check(SparkLanes(sixteen, setting: 0, at: at(0)).lit == 16 && SparkLanes(over, setting: 0, at: at(0)).shown == 16
+          && SparkLanes(over, setting: 0, at: at(0)).extraWaiting == 3, "Sixteen lanes draw, the rest wait as +N")
+    let hover = HoverCardPanel()
+    hover.card.now = at(0)
+    hover.update([], spark: sixteen, sparkSamples: [])
+    _ = hover.size(maxWidth: 800, maxHeight: 700)
+    hover.card.frame.size = hover.card.fit(maxWidth: 644)
+    try write(render(hover.card, dark: true), name: "lanes-16-overview", to: directory)
+    hover.card.zoomTo(.spark)
+    hover.card.frame.size = hover.card.fit(maxWidth: 644)
+    try write(render(hover.card, dark: true), name: "lanes-16-zoom", to: directory)
+
+    // Regression 1: Model swaps never retain old speeds, averages, speed_source, speedTimes, or idle state.
+    func raw(_ object: [String: Any]) -> SparkStatus {
+        try! JSONDecoder().decode(SparkStatus.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+    let modelACounter = SparkStatus.updated(
+        after: idle(0, ["models": [model], "speed_source": "counter", "tps": 42.0, "tps_at": stamp(0),
+                        "recent_decode_tps": 55.0, "recent_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    let modelBIdle = raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0,
+                          "lanes_total": 8, "checked_at": stamp(15)])
+    let swappedIdle = SparkStatus.updated(after: modelBIdle, previous: modelACounter, at: at(15))!
+    check(swappedIdle.tps == nil && swappedIdle.tpsAt == nil && swappedIdle.headline() == nil
+          && swappedIdle.speedSource == nil && swappedIdle.speedTimes == SparkStatus.SpeedTimes()
+          && swappedIdle.idleSince == at(15),
+          "Model swap to idle reply with omitted tps does not inherit old counter speed or idle clock")
+
+    let modelANative = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "tps": 71.0, "tps_at": stamp(0), "running": 2,
+                    "waiting": 0, "lanes_total": 4, "checked_at": stamp(0), "decode_tps": 71.0,
+                    "prefill_tps": 0, "phase": "decoding", "decode_at": stamp(0), "clean_avg_tps": 71.0,
+                    "clean_samples": 4, "last_clean_avg_tps": 71.0, "last_clean_at": stamp(0),
+                    "active_avg_tps": 64.0, "active_samples": 5, "last_active_avg_tps": 64.0,
+                    "last_active_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    let modelBOffline = raw(["reachable": false, "models": [secondModel], "checked_at": stamp(15)])
+    let swappedOffline = SparkStatus.updated(after: modelBOffline, previous: modelANative, at: at(15))!
+    check(swappedOffline.tps == nil && swappedOffline.lastCleanAvgTps == nil
+          && swappedOffline.lastActiveAvgTps == nil && swappedOffline.headline() == nil
+          && swappedOffline.speedSource == nil && swappedOffline.models == [secondModel],
+          "Partial offline model swap does not inherit previous model's clean or active averages")
+    let modelACached = try cached(modelANative)
+    let swappedFromCache = SparkStatus.updated(after: modelBOffline, previous: modelACached, at: at(15))!
+    check(swappedFromCache.lastCleanAvgTps == nil && swappedFromCache.lastActiveAvgTps == nil
+          && swappedFromCache.headline() == nil,
+          "Cached model A averages do not bleed onto a partial offline model B reply")
+    let partialNoModels = SparkStatus.updated(after: raw(["reachable": false, "checked_at": stamp(15)]),
+                                              previous: modelANative, at: at(15))!
+    check(partialNoModels.models == [model] && partialNoModels.lastCleanAvgTps == 71,
+          "Partial offline reply that omits models still carries the previous model's averages")
+
+    // Regression 2: Late burst inserts chronologically before a real idle gap, renders, preserves the gap,
+    // deduplicates repeats, keeps near-exact timestamp when recent_at == now, and colliding burst timestamps do not
+    // block earlier distinct bursts.
+    let latePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { latePanel.stop() }
+    let lateCard = latePanel.checkCard
+    func latePoll(_ status: SparkStatus, at offset: TimeInterval) {
+        lateCard.now = at(offset)
+        latePanel.updateSpark(status, at: at(offset))
+    }
+    latePoll(idle(0), at: 0)
+    // Real idle gap at 14.5 (with own timestamp at 14.5 so it is not synthetic).
+    latePoll(idle(14.5, ["decode_at": stamp(14.5)]), at: 14.5)
+    // Late burst stamped 14 arrives at 15.
+    let lateBurst = idle(15, ["speed_source": "counter", "recent_decode_tps": 55.0, "recent_at": stamp(14)])
+    latePoll(lateBurst, at: 15)
+    let lateSamples = lateCard.sparkSamples
+    check(lateSamples.map { $0.value?.decode } == [nil, 55, nil, nil]
+          && lateSamples.map(\.at) == [at(0), at(14), at(14.5), at(15)],
+          "Late burst at 14 inserts chronologically before real idle gap at 14.5: \(lateSamples.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+    // Verify the late burst renders on the chart.
+    lateCard.frame.size = lateCard.fit(maxWidth: 644)
+    _ = render(lateCard, dark: true)
+    // Duplicate poll with the same recent_at does not double-plot.
+    latePoll(idle(30, ["speed_source": "counter", "recent_decode_tps": 55.0, "recent_at": stamp(14)]), at: 30)
+    check(lateCard.sparkSamples.compactMap { $0.value?.decode } == [55],
+          "Duplicate poll with the same recent_at does not double-plot: \(lateCard.sparkSamples.compactMap { $0.value?.decode })")
+    // Burst stamped at recent_at == now is not shifted back by a full second and still has a trailing break.
+    latePoll(idle(45, ["speed_source": "counter", "recent_decode_tps": 61.0, "recent_at": stamp(45)]), at: 45)
+    let nowBurstSample = lateCard.sparkSamples.last { $0.value != nil }
+    check(nowBurstSample != nil && abs(nowBurstSample!.at.timeIntervalSince(at(45))) < 0.05
+          && lateCard.sparkSamples.last?.value == nil,
+          "A burst with recent_at == now stays within 50ms of now and is followed by an idle break")
+    // Colliding burst at 60 is skipped by timestamp deduplication without blocking an earlier distinct burst at 55.
+    let liveAt60 = idle(60, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(60),
+                             "speed_source": "counter"])
+    latePoll(liveAt60, at: 60)
+    // Duplicate burst at 60 is rejected by timestamp deduplication without blocking an earlier distinct burst at 55.
+    latePoll(idle(65, ["speed_source": "counter", "recent_decode_tps": 72.0, "recent_at": stamp(60)]), at: 65)
+    latePoll(idle(70, ["speed_source": "counter", "recent_decode_tps": 68.0, "recent_at": stamp(55)]), at: 70)
+    check(lateCard.sparkSamples.compactMap { $0.value?.decode } == [55, 61, 68, 80],
+          "Timestamp deduplication skips colliding burst at 60 without blocking distinct burst at 55: \(lateCard.sparkSamples.compactMap { $0.value?.decode })")
+
+    // Regression 3: Offline reply after a counter reading with omitted speed_source and explicit null averages
+    // does not inherit .counter and returns headline(plottedAverage: 40) == nil.
+    let offlineNativeNullsTpsNull = raw([
+        "reachable": false, "models": [model], "tps": NSNull(), "checked_at": stamp(15),
+        "decode_tps": NSNull(), "prefill_tps": NSNull(), "phase": NSNull(), "decode_at": NSNull(),
+        "active_avg_tps": NSNull(), "active_samples": 0, "last_active_avg_tps": NSNull(),
+        "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()
+    ])
+    let offlineNativeNullsTpsOmitted = raw([
+        "reachable": false, "models": [model], "checked_at": stamp(15),
+        "decode_tps": NSNull(), "active_avg_tps": NSNull(), "active_samples": 0,
+        "last_active_avg_tps": NSNull(), "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()
+    ])
+    for (label, reply) in [("tps null", offlineNativeNullsTpsNull), ("tps omitted", offlineNativeNullsTpsOmitted)] {
+        let merged = SparkStatus.updated(after: reply, previous: modelACounter, at: at(15))!
+        let recachedNulls = try cached(merged)
+        check(merged.speedSource == nil && merged.headline(plottedAverage: 40) == nil && merged.headline() == nil
+              && recachedNulls.speedSource == nil && recachedNulls.headline(plottedAverage: 40) == nil,
+              "Offline explicit native nulls (\(label)) after counter reading do not inherit .counter or show plotted average")
+    }
+
+    // Regression 4: Active decoding reading with missing instantaneous speed and recent_decode_tps does not plot burst.
+    let activeMissingSpeed = idle(15, ["running": 1, "phase": "decoding", "decode_tps": NSNull(),
+                                       "recent_decode_tps": 55.0, "recent_at": stamp(12)])
+    check(activeMissingSpeed.recentChartPoint(at: at(15)) == nil,
+          "Active decoding reading with missing decode_tps rejects recent_decode_tps burst")
+    let activePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { activePanel.stop() }
+    activePanel.updateSpark(activeMissingSpeed, at: at(15))
+    check(activePanel.checkCard.sparkSamples.compactMap { $0.value?.decode }.isEmpty,
+          "Active decoding reading with missing decode_tps plots no burst")
+
+    // Regression 5: Full 2-hour window of burst + idle gap every 15s (480 bursts + 480 gaps = 960 entries)
+    // retains the entire 2-hour span without evicting the first 45 minutes.
+    let twoHourPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { twoHourPanel.stop() }
+    twoHourPanel.setSparkDisplay(lanes: 0, historyMinutes: 120)
+    let endOffset: TimeInterval = 7200
+    for step in 0..<480 {
+        let pollOffset = Double(step) * 15 + 15
+        let burstOffset = pollOffset - 5
+        let burstReply = idle(pollOffset, ["speed_source": "counter", "recent_decode_tps": 50.0 + Double(step % 10),
+                                           "recent_at": stamp(burstOffset)])
+        twoHourPanel.updateSpark(burstReply, at: at(pollOffset))
+    }
+    twoHourPanel.checkCard.now = at(endOffset)
+    let twoHourSamples = twoHourPanel.checkCard.sparkSamples
+    let twoHourBursts = twoHourSamples.filter { $0.value != nil }
+    let twoHourSpan = (twoHourBursts.last?.at.timeIntervalSince(twoHourBursts.first?.at ?? at(endOffset))) ?? 0
+    check(twoHourBursts.count == 480 && twoHourSpan >= 7180,
+          "2-hour buffer retains all 480 bursts and gaps across full 2-hour span (got \(twoHourBursts.count) bursts, span \(Int(twoHourSpan))s)")
+
+    // Regression 6 (P3 #2): Counter-mode headline(.plottedAverage) dates from the newest accepted plotted decode time
+    // (including a fresh burst), not an older tpsAt.
+    let counterCold = SparkStatus.updated(
+        after: idle(0, ["speed_source": "counter", "tps": 42.0, "tps_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    let counterAfterBurst = SparkStatus.updated(
+        after: idle(120, ["speed_source": "counter", "tps": 42.0, "tps_at": stamp(0),
+                          "recent_decode_tps": 58.0, "recent_at": stamp(115)]),
+        previous: counterCold, at: at(120)
+    )!
+    let burstHeadline = counterAfterBurst.headline(plottedAverage: 58.0, plottedAt: at(115))
+    check(burstHeadline?.source == .plottedAverage && burstHeadline?.at == at(115),
+          "Counter-mode plottedAverage headline uses the fresh burst timestamp (115s), not older tpsAt (0s): \(String(describing: burstHeadline?.at))")
+    check(counterAfterBurst.bubbleStateText(at: at(120), headline: burstHeadline) == "Idle · 5s",
+          "Normal bubble state text uses the plotted burst headline age (5s), not tps_at (2m): \(counterAfterBurst.bubbleStateText(at: at(120), headline: burstHeadline))")
+    let preferPlotted = counterAfterBurst.headline(plottedAverage: 58.0, plottedAt: at(90))
+    check(preferPlotted?.at == at(90),
+          "Explicit plottedAt takes precedence over speedTimes.decoded (90s vs 115s): \(String(describing: preferPlotted?.at))")
+
+    // Regression 7 (Round 2 P1 #1): Model change across an unnamed intermediate reply (and through cache) drops old speeds.
+    let unnamedMiddle = SparkStatus.updated(
+        after: raw(["reachable": true, "running": 0, "waiting": 0, "lanes_total": 8, "checked_at": stamp(15),
+                    "speed_source": "counter"]),
+        previous: modelACounter, at: at(15)
+    )!
+    check(unnamedMiddle.models.isEmpty && unnamedMiddle.tps == 42 && unnamedMiddle.modelIdentity == [model],
+          "Unnamed intermediate reply keeps public models empty while preserving carried model identity")
+    let modelBAfterUnnamed = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0,
+                    "lanes_total": 8, "checked_at": stamp(30), "speed_source": "counter"]),
+        previous: unnamedMiddle, at: at(30)
+    )!
+    check(modelBAfterUnnamed.tps == nil && modelBAfterUnnamed.tpsAt == nil && modelBAfterUnnamed.idleSince == at(30),
+          "Model B after unnamed intermediate reply does not inherit Model A speed or idle clock")
+    let cachedUnnamed = try cached(unnamedMiddle)
+    let modelBAfterCachedUnnamed = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0,
+                    "lanes_total": 8, "checked_at": stamp(30), "speed_source": "counter"]),
+        previous: cachedUnnamed, at: at(30)
+    )!
+    check(modelBAfterCachedUnnamed.tps == nil && modelBAfterCachedUnnamed.headline() == nil,
+          "Cached unnamed intermediate reply still prevents Model A speed bleeding into Model B")
+
+    // Regression 8 (Round 2 P1 #2 & P2 #3): Burst colliding with an idle gap at exact timestamp 15 still plots
+    // and preserves a break; out-of-order burst at 20 after burst at 25 still plots; delayed idle gap at 20 after
+    // live decoding at 30 inserts chronologically and separates burst at 15 from live decoding at 30.
+    let gapPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { gapPanel.stop() }
+    gapPanel.updateSpark(idle(15, ["decode_at": stamp(15)]), at: at(15))
+    gapPanel.updateSpark(idle(22, ["running": 1, "phase": "decoding", "decode_tps": 77.0, "decode_at": stamp(22),
+                                   "speed_source": "counter"]), at: at(22))
+    gapPanel.updateSpark(idle(30, ["speed_source": "counter", "recent_decode_tps": 52.0, "recent_at": stamp(15)]),
+                         at: at(30))
+    gapPanel.checkCard.now = at(30)
+    let afterGapCollide = gapPanel.checkCard.sparkSamples
+    check(afterGapCollide.contains(where: { $0.at == at(15) && $0.value?.decode == 52 })
+          && afterGapCollide.contains(where: { $0.at > at(15) && $0.at < at(22) && $0.value == nil }),
+          "Burst at exact idle-gap timestamp 15 replaces gap and re-inserts break before live decode at 22: \(afterGapCollide.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+    gapPanel.updateSpark(idle(35, ["speed_source": "counter", "recent_decode_tps": 64.0, "recent_at": stamp(25)]),
+                         at: at(35))
+    gapPanel.updateSpark(idle(40, ["speed_source": "counter", "recent_decode_tps": 59.0, "recent_at": stamp(20)]),
+                         at: at(40))
+    gapPanel.checkCard.now = at(40)
+    check(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [52, 59, 77, 64],
+          "Out-of-order burst at 20 after burst at 25 still plots chronologically: \(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
+
+    // Regression 10 (Round 3 P1 & P2s):
+    // 1) recall restores model identity across unnamed counter reply after poller restart.
+    var restartedUnnamed = raw(["reachable": true, "running": 0, "waiting": 0, "lanes_total": 8,
+                                "checked_at": stamp(15), "speed_source": "counter", "tps": 42.0, "tps_at": stamp(15)])
+    restartedUnnamed.recall(modelACounter.speedTimes, models: modelACounter.identityModels)
+    let restartedUnnamedMerged = SparkStatus.updated(after: restartedUnnamed, previous: nil, at: at(15))!
+    let modelBAfterRestart = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0,
+                    "lanes_total": 8, "checked_at": stamp(30), "speed_source": "counter"]),
+        previous: restartedUnnamedMerged, at: at(30)
+    )!
+    check(restartedUnnamedMerged.models.isEmpty && restartedUnnamedMerged.modelIdentity == [model]
+          && modelBAfterRestart.tps == nil && modelBAfterRestart.headline() == nil,
+          "Recall restores model identity onto unnamed reply so subsequent Model B drops old speed")
+
+    // 2) Offline explicit speed_source=legacy clears native chart speeds.
+    let offlineLegacyPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { offlineLegacyPanel.stop() }
+    offlineLegacyPanel.updateSpark(idle(0, ["running": 1, "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0),
+                                            "speed_source": "native"]), at: at(0))
+    let offlineLegacyReply = raw(["reachable": false, "models": [model], "speed_source": "legacy",
+                                  "tps": 21.0, "tps_at": stamp(15), "checked_at": stamp(15)])
+    offlineLegacyPanel.updateSpark(offlineLegacyReply, at: at(15))
+    offlineLegacyPanel.checkCard.now = at(15)
+    check(offlineLegacyReply.measurement(at: at(15)) == .legacy
+          && offlineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty
+          && offlineLegacyReply.headline()?.value == 21,
+          "Offline explicit speed_source=legacy clears native chart and shows 21")
+
+    // 3) Live-sample collision at exact timestamp 15 preserves live sample and inserts idle break immediately after.
+    let liveCollidePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { liveCollidePanel.stop() }
+    liveCollidePanel.updateSpark(idle(15, ["running": 1, "phase": "decoding", "decode_tps": 70.0, "decode_at": stamp(15),
+                                           "speed_source": "counter"]), at: at(15))
+    liveCollidePanel.updateSpark(idle(15, ["decode_at": stamp(15), "speed_source": "counter",
+                                           "recent_decode_tps": 55.0, "recent_at": stamp(15)]), at: at(30))
+    liveCollidePanel.updateSpark(idle(45, ["running": 1, "phase": "decoding", "decode_tps": 75.0, "decode_at": stamp(45),
+                                           "speed_source": "counter"]), at: at(45))
+    liveCollidePanel.checkCard.now = at(45)
+    let collidedSamples = liveCollidePanel.checkCard.sparkSamples
+    check(collidedSamples.contains(where: { $0.at == at(15) && $0.value?.decode == 70 })
+          && collidedSamples.contains(where: { $0.at > at(15) && $0.at < at(45) && $0.value == nil })
+          && collidedSamples.contains(where: { $0.at == at(45) && $0.value?.decode == 75 }),
+          "Live-sample collision at 15 preserves live sample and inserts idle break before 45: \(collidedSamples.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // 4) Partial offline reply omitting measurement fields preserves burst-only counter headline.
+    let burstOnlyCounter = SparkStatus.updated(
+        after: idle(0, ["models": [model], "speed_source": "counter", "tps": NSNull(),
+                        "recent_decode_tps": 55.0, "recent_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    let partialOfflineSameModel = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "checked_at": stamp(15)]),
+        previous: burstOnlyCounter, at: at(15)
+    )!
+    check(partialOfflineSameModel.speedSource == .counter
+          && partialOfflineSameModel.headline(plottedAverage: 55.0)?.value == 55.0,
+          "Partial offline reply omitting measurement fields preserves counter fallback for burst-only headline")
+
+    // 5) P3: Explicit speed_source=native with null instantaneous fields classifies as native.
+    let explicitNativeNull = raw(["reachable": true, "models": [model], "speed_source": "native",
+                                  "decode_tps": NSNull(), "phase": NSNull(), "checked_at": stamp(0)])
+    check(explicitNativeNull.measurement(at: at(0)) == .native,
+          "Explicit speed_source=native classifies as native even with null instantaneous fields")
+
+    // Regression 11 (Round 4 P2s):
+    // 1) Bare unreachable speed_source=legacy reply (without models or tps) is usable in SparkStatus.updated and clears native chart.
+    let bareOfflineLegacyPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { bareOfflineLegacyPanel.stop() }
+    let liveNative71 = SparkStatus.updated(
+        after: idle(0, ["running": 1, "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0),
+                        "speed_source": "native"]),
+        previous: nil, at: at(0)
+    )!
+    bareOfflineLegacyPanel.updateSpark(liveNative71, at: at(0))
+    let bareOfflineLegacy = SparkStatus.updated(
+        after: raw(["reachable": false, "speed_source": "legacy", "checked_at": stamp(15)]),
+        previous: liveNative71, at: at(15)
+    )!
+    bareOfflineLegacyPanel.updateSpark(bareOfflineLegacy, at: at(15))
+    bareOfflineLegacyPanel.checkCard.now = at(15)
+    check(bareOfflineLegacy.speedSource == .legacy && bareOfflineLegacy.measurement(at: at(15)) == .legacy
+          && bareOfflineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Bare unreachable speed_source=legacy reply updates status and clears native chart")
+
+    // 2) Clock-skewed live reading stamped +5s at local 0 is not double-counted as a burst stamped +5s at local 15.
+    let skewPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { skewPanel.stop() }
+    skewPanel.updateSpark(idle(5, ["running": 1, "phase": "decoding", "decode_tps": 60.0, "decode_at": stamp(5),
+                                   "speed_source": "counter"]), at: at(0))
+    skewPanel.updateSpark(idle(15, ["speed_source": "counter", "recent_decode_tps": 60.0, "recent_at": stamp(5)]),
+                          at: at(15))
+    skewPanel.checkCard.now = at(15)
+    check(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [60],
+          "Clock-skewed live reading stamped +5s is not double-counted as a burst stamped +5s: \(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
+
+    // Regression 12 (Round 5 P2s):
+    // 1) Explicit native -> counter engine switch on the same model clears chart and drops old native speed.
+    let engineSwitchPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { engineSwitchPanel.stop() }
+    let native71 = SparkStatus.updated(
+        after: idle(0, ["models": [model], "running": 1, "phase": "decoding", "decode_tps": 71.0,
+                        "decode_at": stamp(0), "tps": 71.0, "tps_at": stamp(0), "speed_source": "native"]),
+        previous: nil, at: at(0)
+    )!
+    engineSwitchPanel.updateSpark(native71, at: at(0))
+    let counterAfterNative = SparkStatus.updated(
+        after: idle(15, ["models": [model], "speed_source": "counter"]),
+        previous: native71, at: at(15)
+    )!
+    engineSwitchPanel.updateSpark(counterAfterNative, at: at(15))
+    engineSwitchPanel.checkCard.now = at(15)
+    check(counterAfterNative.tps == nil && counterAfterNative.headline() == nil
+          && engineSwitchPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Explicit native -> counter switch on the same model clears chart and does not carry 71 tok/s")
+
+    // 2) Explicit tps: null with speed_source: counter (without active-decode fields) clears stale speed reachable and offline.
+    let counter42 = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 8,
+                    "speed_source": "counter", "tps": 42.0, "tps_at": stamp(0), "checked_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    let reachableNullTps = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 8,
+                    "speed_source": "counter", "tps": NSNull(), "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    let offlineNullTps = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "speed_source": "counter", "tps": NSNull(),
+                    "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    check(reachableNullTps.tps == nil && reachableNullTps.headline() == nil
+          && offlineNullTps.tps == nil && offlineNullTps.headline() == nil,
+          "Explicit tps: null with speed_source=counter (without active-decode fields) clears stale 42 reachable and offline")
+
+    // Regression 13 (Round 6 P2s & P3):
+    // 1) Same-mode counter engine switch (llama.cpp -> vLLM on same model) with complete explicit telemetry reset clears chart.
+    let sameModeResetPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { sameModeResetPanel.stop() }
+    let llamaCounter = idle(0, ["models": [model], "running": 1, "phase": "decoding", "decode_tps": 71.0,
+                                "decode_at": stamp(0), "active_avg_tps": 71.0, "active_samples": 1,
+                                "last_active_avg_tps": 71.0, "last_active_at": stamp(0), "tps": 71.0,
+                                "tps_at": stamp(0), "speed_source": "counter"])
+    sameModeResetPanel.updateSpark(llamaCounter, at: at(0))
+    let vllmReset = idle(15, ["models": [model], "speed_source": "counter", "tps": NSNull(),
+                              "active_avg_tps": NSNull(), "active_samples": 0, "last_active_avg_tps": NSNull(),
+                              "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()])
+    sameModeResetPanel.updateSpark(vllmReset, at: at(15))
+    sameModeResetPanel.checkCard.now = at(15)
+    check(sameModeResetPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty
+          && vllmReset.headline() == nil,
+          "Same-mode counter engine switch explicit telemetry reset clears prior chart so 71 does not return")
+
+    // 2) Source provenance survives an intermediate reply omitting speed_source (and cache), blocking native -> omitted -> counter carry.
+    let omittedSourceMiddle = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "phase": "idle", "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    let cachedOmittedSource = try cached(omittedSourceMiddle)
+    let counterOmittedTps = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: cachedOmittedSource, at: at(30)
+    )!
+    check(omittedSourceMiddle.tps == 71 && counterOmittedTps.tps == nil && counterOmittedTps.headline() == nil,
+          "Carried speed provenance survives intermediate reply omitting speed_source and cache so counter idle drops 71")
+    // P3: Direct native -> counter switch with tps omitted (not null) also drops carried 71.
+    let directCounterOmittedTps = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    check(directCounterOmittedTps.tps == nil && directCounterOmittedTps.headline() == nil,
+          "Direct native -> counter switch with omitted tps does not inherit 71")
+
+    // 3) Delayed burst at 15 arriving at 45 after live decoding at 30 inserts trailing break before 30.
+    let bridgePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { bridgePanel.stop() }
+    bridgePanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
+                                      "speed_source": "counter"]), at: at(30))
+    bridgePanel.updateSpark(idle(45, ["speed_source": "counter", "recent_decode_tps": 54.0, "recent_at": stamp(15)]),
+                            at: at(45))
+    bridgePanel.checkCard.now = at(45)
+    let bridged = bridgePanel.checkCard.sparkSamples
+    check(bridged.contains(where: { $0.at == at(15) && $0.value?.decode == 54 })
+          && bridged.contains(where: { $0.at > at(15) && $0.at < at(30) && $0.value == nil })
+          && bridged.contains(where: { $0.at == at(30) && $0.value?.decode == 80 }),
+          "Delayed burst at 15 arriving at 45 inserts trailing break before live decode at 30: \(bridged.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // Regression 14 (Round 7 P2s):
+    // 1) Incomplete reply declaring only tps: null and last_active_avg_tps: null (omitting other averages) does NOT erase chart.
+    let partialKeepPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { partialKeepPanel.stop() }
+    partialKeepPanel.updateSpark(llamaCounter, at: at(0))
+    let partialTwoNulls = raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                               "speed_source": "counter", "tps": NSNull(), "last_active_avg_tps": NSNull(),
+                               "checked_at": stamp(15)])
+    partialKeepPanel.updateSpark(partialTwoNulls, at: at(15))
+    partialKeepPanel.checkCard.now = at(15)
+    check(partialKeepPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          "Partial reply omitting three averages does not erase chart history")
+
+    // 2) Counter engine switch whose first new reading is prefill-only clears prior decode series before plotting prefill.
+    let prefillResetPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { prefillResetPanel.stop() }
+    prefillResetPanel.updateSpark(llamaCounter, at: at(0))
+    let prefillOnlyAfterSwitch = idle(15, ["models": [model], "running": 1, "phase": "prefilling",
+                                           "decode_tps": 0.0, "prefill_tps": 420.0, "decode_at": stamp(15),
+                                           "speed_source": "counter", "tps": NSNull(),
+                                           "active_avg_tps": NSNull(), "active_samples": 0,
+                                           "last_active_avg_tps": NSNull(), "clean_avg_tps": NSNull(),
+                                           "last_clean_avg_tps": NSNull()])
+    prefillResetPanel.updateSpark(prefillOnlyAfterSwitch, at: at(15))
+    prefillResetPanel.checkCard.now = at(15)
+    let prefillPoints = prefillResetPanel.checkCard.sparkSamples.compactMap(\.value)
+    check(prefillPoints.count == 1 && prefillPoints[0].decode == 0 && prefillPoints[0].prefill == 420,
+          "Prefill-only reading after counter engine switch clears prior 71 decode series before plotting prefill: \(prefillPoints)")
+
+    // 3) Cached provenance (omitted speed_source with carriedSpeedSource == .native) clears chart on counter idle reply.
+    let provPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { provPanel.stop() }
+    let omittedNativeLive = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 1, "waiting": 0, "lanes_total": 4,
+                    "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(15), "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    let cachedOmittedNativeLive = try cached(omittedNativeLive)
+    provPanel.updateSpark(cachedOmittedNativeLive, at: at(15))
+    let counterIdleAfterCached = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: cachedOmittedNativeLive, at: at(30)
+    )!
+    provPanel.updateSpark(counterIdleAfterCached, at: at(30))
+    provPanel.checkCard.now = at(30)
+    check(counterIdleAfterCached.tps == nil && provPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Cached native provenance clears chart when counter idle reply arrives")
+
+    // 4) Two delayed bursts (10 at time 30, then 25 at time 45) stay separated by an idle break between 10 and 25.
+    let twoDelayedPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { twoDelayedPanel.stop() }
+    twoDelayedPanel.updateSpark(idle(30, ["speed_source": "counter", "recent_decode_tps": 50.0, "recent_at": stamp(10)]),
+                                at: at(30))
+    twoDelayedPanel.updateSpark(idle(45, ["speed_source": "counter", "recent_decode_tps": 62.0, "recent_at": stamp(25)]),
+                                at: at(45))
+    twoDelayedPanel.checkCard.now = at(45)
+    let twoDelayed = twoDelayedPanel.checkCard.sparkSamples
+    check(twoDelayed.contains(where: { $0.at == at(10) && $0.value?.decode == 50 })
+          && twoDelayed.contains(where: { $0.at > at(10) && $0.at < at(25) && $0.value == nil })
+          && twoDelayed.contains(where: { $0.at == at(25) && $0.value?.decode == 62 }),
+          "Two delayed bursts at 10 and 25 stay separated by an idle break: \(twoDelayed.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // Regression 15 (Round 8 P2s):
+    // 1) Partial two-null current-contract reply WITHOUT speed_source does not classify as legacy or erase chart.
+    let partialNoSourcePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { partialNoSourcePanel.stop() }
+    partialNoSourcePanel.updateSpark(llamaCounter, at: at(0))
+    let partialTwoNullsNoSource = raw(["reachable": true, "models": [model], "running": 0, "waiting": 0,
+                                       "lanes_total": 4, "tps": NSNull(), "last_active_avg_tps": NSNull(),
+                                       "checked_at": stamp(15)])
+    partialNoSourcePanel.updateSpark(partialTwoNullsNoSource, at: at(15))
+    partialNoSourcePanel.checkCard.now = at(15)
+    check(partialTwoNullsNoSource.measurement(at: at(15)) == nil
+          && partialNoSourcePanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          "Partial two-null reply without speed_source preserves counter chart instead of classifying as legacy")
+
+    // 2) Unbacked active_avg_tps (omitted active_samples) normalized to nil does NOT count as explicit JSON null reset,
+    // even after caching.
+    let invalidAvgPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { invalidAvgPanel.stop() }
+    invalidAvgPanel.updateSpark(llamaCounter, at: at(0))
+    let unbackedAvgReply = raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                                "speed_source": "counter", "tps": NSNull(), "active_avg_tps": 71.0,
+                                "last_active_avg_tps": NSNull(), "clean_avg_tps": NSNull(),
+                                "last_clean_avg_tps": NSNull(), "checked_at": stamp(15)])
+    let cachedUnbacked = try cached(unbackedAvgReply)
+    invalidAvgPanel.updateSpark(cachedUnbacked, at: at(15))
+    invalidAvgPanel.checkCard.now = at(15)
+    check(!unbackedAvgReply.isExplicitTelemetryReset(at: at(15))
+          && !cachedUnbacked.isExplicitTelemetryReset(at: at(15))
+          && invalidAvgPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          "Unbacked active_avg_tps dropped on decode does not trigger a false telemetry reset, even after caching")
+
+    // 3) Older native feed (no speed_source) infers native provenance and does not leak 71 into counter idle mode.
+    let olderNativePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { olderNativePanel.stop() }
+    let olderNative71 = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 1, "waiting": 0, "lanes_total": 4,
+                    "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0), "tps": 71.0,
+                    "tps_at": stamp(0), "checked_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    olderNativePanel.updateSpark(olderNative71, at: at(0))
+    let counterAfterOlderNative = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(15)]),
+        previous: olderNative71, at: at(15)
+    )!
+    olderNativePanel.updateSpark(counterAfterOlderNative, at: at(15))
+    olderNativePanel.checkCard.now = at(15)
+    check(olderNative71.speedSourceIdentity == .native && counterAfterOlderNative.tps == nil
+          && counterAfterOlderNative.headline() == nil
+          && olderNativePanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Older native feed without speed_source infers native provenance and does not leak 71 into counter mode")
+
+    // Regression 16 (Round 9 P2s):
+    // 1) Older native 71 -> failed fetch -> counter idle drops 71 because offline preserves native provenance.
+    let failedAfterOlderNative = SparkStatus.updated(after: nil, previous: olderNative71, at: at(10))!
+    let counterAfterFailedNative = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(20)]),
+        previous: failedAfterOlderNative, at: at(20)
+    )!
+    check(failedAfterOlderNative.speedSourceIdentity == .native && counterAfterFailedNative.tps == nil
+          && counterAfterFailedNative.headline() == nil,
+          "Failed fetch preserves older-native provenance so subsequent counter idle drops 71")
+
+    // 2) Counter -> older native 71 -> counter idle detects switches on both transitions.
+    let olderNativeAfterCounter = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 1, "waiting": 0, "lanes_total": 4,
+                    "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(15), "tps": 71.0,
+                    "tps_at": stamp(15), "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    let counterReturnAfterNative = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: olderNativeAfterCounter, at: at(30)
+    )!
+    check(olderNativeAfterCounter.speedSourceIdentity == .native && counterReturnAfterNative.tps == nil
+          && counterReturnAfterNative.headline() == nil,
+          "Affirmative native telemetry overrides carried counter identity so counter return drops 71")
+
+    // 3) Unreachable same-model reply with only unbacked active_avg_tps: 71 (no JSON nulls) still carries counter 42.
+    let offlineUnbackedOnly = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "active_avg_tps": 71.0, "checked_at": stamp(15)]),
+        previous: counter42, at: at(15)
+    )!
+    check(offlineUnbackedOnly.tps == 42 && offlineUnbackedOnly.speedSource == .counter
+          && offlineUnbackedOnly.headline()?.value == 42,
+          "Unreachable reply with only unbacked active_avg_tps (no JSON nulls) preserves carried counter 42")
+
+    // Regression 17 (Round 10 P2s):
+    // 1) Carried counter average in an unreachable clean_avg_tps: null reply keeps .counter provenance (not .native).
+    let cleanNullOffline = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "clean_avg_tps": NSNull(), "checked_at": stamp(15)]),
+        previous: llamaCounter, at: at(15)
+    )!
+    let cachedCleanNullOffline = try cached(cleanNullOffline)
+    let nativeAfterCleanNull = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "speed_source": "native", "checked_at": stamp(30)]),
+        previous: cachedCleanNullOffline, at: at(30)
+    )!
+    check(cleanNullOffline.speedSourceIdentity == .counter && cachedCleanNullOffline.speedSourceIdentity == .counter
+          && nativeAfterCleanNull.lastActiveAvgTps == nil && nativeAfterCleanNull.headline() == nil,
+          "Carried counter average keeps .counter provenance through offline and cache and does not bleed into native")
+
+    // 2) Unreachable reply with only unbacked active_avg_tps preserves burst-only counter fallback for chart-only 55.
+    let burstOfflineUnbacked = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "active_avg_tps": 71.0, "checked_at": stamp(15)]),
+        previous: burstOnlyCounter, at: at(15)
+    )!
+    check(burstOfflineUnbacked.speedSource == .counter
+          && burstOfflineUnbacked.headline(plottedAverage: 55.0)?.value == 55.0,
+          "Unreachable reply with only unbacked active_avg_tps preserves burst-only counter fallback 55")
+
+    // 3) Source switch onto an unnamed counter reading still remembers Model A identity so Model B drops 42.
+    let unnamedCounterAfterNative = SparkStatus.updated(
+        after: raw(["reachable": true, "running": 0, "waiting": 0, "lanes_total": 4, "speed_source": "counter",
+                    "tps": 42.0, "tps_at": stamp(15), "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    let modelBCounterAfterSourceSwitch = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: unnamedCounterAfterNative, at: at(30)
+    )!
+    check(unnamedCounterAfterNative.models.isEmpty && unnamedCounterAfterNative.modelIdentity == [model]
+          && modelBCounterAfterSourceSwitch.tps == nil && modelBCounterAfterSourceSwitch.headline() == nil,
+          "Source switch onto unnamed counter reply retains Model A identity so Model B does not inherit 42")
+
+    // Regression 18 (Round 11 P2s):
+    // 1) Fresh unreachable explicit five-null counter engine reset clears retained chart so 71 does not survive.
+    let offlineResetPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { offlineResetPanel.stop() }
+    offlineResetPanel.updateSpark(llamaCounter, at: at(0))
+    let offlineCounterReset = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "speed_source": "counter", "tps": NSNull(),
+                    "active_avg_tps": NSNull(), "active_samples": 0, "last_active_avg_tps": NSNull(),
+                    "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull(), "checked_at": stamp(15)]),
+        previous: llamaCounter, at: at(15)
+    )!
+    offlineResetPanel.updateSpark(offlineCounterReset, at: at(15))
+    offlineResetPanel.checkCard.now = at(15)
+    check(offlineCounterReset.isExplicitTelemetryReset(at: at(15))
+          && offlineCounterReset.headline() == nil
+          && offlineResetPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Fresh unreachable five-null counter engine reset clears prior chart and drops 71")
+
+    // 2) Explicit speed_source=native with running=1 and plain tps=42 (no active-decode keys) does not plot or average 42.
+    let explicitNativePlainTps = raw(["reachable": true, "models": [model], "running": 1, "waiting": 0,
+                                      "lanes_total": 4, "speed_source": "native", "tps": 42.0,
+                                      "tps_at": stamp(0), "checked_at": stamp(0)])
+    check(explicitNativePlainTps.hasActiveDecodeFields && explicitNativePlainTps.chartPoint(at: at(0)) == nil
+          && explicitNativePlainTps.headline(plottedAverage: 42.0) == nil,
+          "Explicit speed_source=native with plain tps=42 is treated as current contract and never plots or averages 42")
+
+    let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { delayPanel.stop() }
+    delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),
+                                     "speed_source": "counter"]), at: at(30))
+    delayPanel.updateSpark(idle(20, ["decode_at": stamp(20), "speed_source": "counter",
+                                     "recent_decode_tps": 50.0, "recent_at": stamp(15)]), at: at(45))
+    delayPanel.checkCard.now = at(45)
+    let delayed = delayPanel.checkCard.sparkSamples
+    check(delayed.map { $0.value?.decode } == [50, nil, 80] && delayed.map(\.at) == [at(15), at(20), at(30)],
+          "Delayed idle reading at 20 with burst at 15 inserts trailing break chronologically before live decode at 30: \(delayed.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // Regression 9 (Round 2 P2 #4): Explicit speed_source=legacy with idle phase clears native chart speeds.
+    let legacySwitchPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { legacySwitchPanel.stop() }
+    legacySwitchPanel.updateSpark(idle(0, ["running": 1, "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0),
+                                           "speed_source": "native"]), at: at(0))
+    let legacyReply = idle(15, ["speed_source": "legacy", "phase": "idle", "tps": 21.0, "tps_at": stamp(15),
+                                "decode_tps": NSNull(), "active_avg_tps": NSNull(), "last_active_avg_tps": NSNull(),
+                                "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()])
+    legacySwitchPanel.updateSpark(legacyReply, at: at(15))
+    legacySwitchPanel.checkCard.now = at(15)
+    let legacyPlot = legacySwitchPanel.checkCard.sparkSamples.compactMap { $0.value?.decode }
+    check(legacyReply.measurement(at: at(15)) == .legacy && legacyPlot.isEmpty
+          && legacyReply.headline()?.value == 21 && legacyReply.headline()?.source == .lastReading,
+          "Explicit speed_source=legacy with idle phase classifies as legacy, clears native chart, and shows 21: \(legacyPlot)")
+}
+
+@MainActor
 private func renderStates(_ states: [(String, SparkStatus, Date)], in directory: URL) throws {
     for (dark, scheme) in [(true, "dark"), (false, "light")] {
         var bubbles: [NSBitmapImageRep] = []
@@ -2975,6 +3730,7 @@ private struct SparkCellCheck {
         try checkActiveDecodeContract(in: directory)
         try await checkSourcesAndRedraws(url: url, session: session, in: directory)
         try await checkResetsNullsAndCounts(url: url, session: session, in: directory)
+        try checkAdaptiveSpark(in: directory)
         if failures > 0 { exit(1) }
         print("Spark cell checks passed")
     }

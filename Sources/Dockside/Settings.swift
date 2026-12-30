@@ -96,10 +96,10 @@ struct DocksideSettings {
 
     static let themeKey = "DocksideTheme"
     static let alignmentKey = "DocksideAlignment"
-    /// 0 follows the lanes the Spark reports (Auto); 1...12 shows that many.
+    /// 0 follows the lanes the Spark reports (Auto); 1...16 shows that many.
     static let sparkLanesKey = "DocksideSparkLanes"
     static let sparkHistoryKey = "DocksideSparkHistoryMinutes"
-    static let sparkLaneRange = 1...12
+    static let sparkLaneRange = 1...16
     static let sparkHistoryRange = 15...120
     static let sparkHistoryStep = 15
     static let sparkHistoryDefault = 15

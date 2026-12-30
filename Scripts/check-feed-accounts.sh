@@ -2673,7 +2673,7 @@ struct FeedAccountsCheck {
         assert(wildSpark.tps == nil && wildSpark.running == 100_000 && wildSpark.waiting == 100_000
                && wildSpark.lanesTotal == 100_000 && wildSpark.lanesOurs == 0, "Spark counts clamp and an absurd speed drops")
         let wildLanes = SparkLanes(wildSpark, setting: 0, running: Int.max)
-        assert(wildLanes.lit == 12 && wildLanes.extraWaiting == 100_000 + 99_988, "Lane math cannot overflow: \(wildLanes)")
+        assert(wildLanes.lit == 16 && wildLanes.extraWaiting == 100_000 + 99_984, "Lane math cannot overflow: \(wildLanes)")
         let staleSpark = try! JSONDecoder().decode(SparkStatus.self, from: Data("""
             {"reachable":true,"models":["m"],"tps":30,"checked_at":"\(UsageDate.format(Date().addingTimeInterval(-400)))",
              "running":3,"waiting":5,"lanes_total":6}

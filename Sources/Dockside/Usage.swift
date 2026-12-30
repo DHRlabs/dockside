@@ -649,8 +649,17 @@ struct SparkStatus: Codable, Equatable {
     private(set) var lastCleanAvgTps: Double?
     private(set) var lastCleanAt: Date?
     private(set) var waitingPromptTokens: Int?
-    /// True when the reply carried any active-decode key, even as an explicit null: that Ladder is the authority on
-    /// averages, so Dockside computes none. Only an older Ladder, which sends none of the keys, is averaged here.
+    /// How Ladder measured its speeds. Nil is a Ladder that predates the field, read as native.
+    enum SpeedSource: String { case native, counter, legacy }
+    private(set) var speedSource: SpeedSource?
+    /// The last completed burst, which may have started and ended between two polls. Never carried offline.
+    private(set) var recentDecodeTps: Double?
+    private(set) var recentPrefillTps: Double?
+    private(set) var recentAt: Date?
+    /// True when the reply carries any current-contract field (active-decode keys, even as null, or an explicit
+    /// `speed_source`). A native Ladder (`speed_source` omitted or `native`) never falls back to client-side averages;
+    /// `counter` and `legacy` fall back when all four averages are empty. Only an older Ladder, which sends none of
+    /// those keys, is averaged here unconditionally.
     private(set) var hasActiveDecodeFields = false
     /// The endpoint this reading was fetched from. Kept in memory only, so the chart never joins two sources.
     var source: String?
@@ -660,6 +669,8 @@ struct SparkStatus: Codable, Equatable {
     private var speedKind: Measurement?
     /// The speed keys a reply carried, even as null. What it answered is never filled in from an earlier reply.
     private var declared: Set<CodingKeys> = []
+    /// Speed fields whose JSON value was explicitly `null` (distinct from invalid/unbacked values dropped on decode).
+    private var explicitNulls: Set<CodingKeys> = []
     private(set) var speedTimes = SpeedTimes()
 
     /// What an older Ladder's speed times have shown. It travels with the status and the feed cache, so hiding Spark
@@ -680,6 +691,10 @@ struct SparkStatus: Codable, Equatable {
     private(set) var running: Int
     private(set) var waiting: Int
     private var reportedLanesTotal: Int?
+    /// Model identity remembered across unnamed intermediate replies, written only to the feed cache.
+    private var carriedModels: [String] = []
+    /// Speed source provenance remembered across intermediate replies that omit `speed_source`, written only to cache.
+    private var carriedSpeedSource: SpeedSource?
     private var reportedLanesOurs: Int?
     let checkedAt: Date?
     private(set) var idleSince: Date?
@@ -728,9 +743,12 @@ struct SparkStatus: Codable, Equatable {
         case prefillSamples = "prefill_samples", prefillSharePct = "prefill_share_pct"
         case lastCleanAvgTps = "last_clean_avg_tps", lastCleanAt = "last_clean_at"
         case waitingPromptTokens = "waiting_prompt_tokens"
+        case speedSource = "speed_source", recentDecodeTps = "recent_decode_tps"
+        case recentPrefillTps = "recent_prefill_tps", recentAt = "recent_at"
         // Dockside's own, written only to the feed cache.
         case usageStale = "dockside_usage_stale", speedKind = "dockside_speed_kind"
         case carriedAllMixed = "dockside_all_mixed", speedTimes = "dockside_speed_times"
+        case carriedModels = "dockside_carried_models", carriedSpeedSource = "dockside_carried_speed_source"
     }
 
     init(from decoder: Decoder) throws {
@@ -775,8 +793,15 @@ struct SparkStatus: Codable, Equatable {
         waitingPromptTokens = (try? container.decodeIfPresent(Double.self, forKey: .waitingPromptTokens)).flatMap {
             Self.tokenBounds.contains($0) ? Int($0.rounded()) : nil
         }
-        hasActiveDecodeFields = [.decodeTps, .prefillTps, .phase, .decodeAt, .laneTps, .activeAvgTps, .activeSamples,
-                                 .lastActiveAvgTps, .lastActiveAt, .cleanAvgTps, .lastCleanAvgTps]
+        speedSource = (try? container.decodeIfPresent(String.self, forKey: .speedSource)).flatMap {
+            SpeedSource(rawValue: $0.lowercased())
+        }
+        recentDecodeTps = Self.speed(container, .recentDecodeTps, positiveOnly: true)
+        recentPrefillTps = Self.speed(container, .recentPrefillTps, positiveOnly: true)
+        recentAt = UsageDate.parse(try? container.decodeIfPresent(String.self, forKey: .recentAt))
+        hasActiveDecodeFields = speedSource != nil
+            || [.decodeTps, .prefillTps, .phase, .decodeAt, .laneTps, .activeAvgTps, .activeSamples,
+                .lastActiveAvgTps, .lastActiveAt, .cleanAvgTps, .lastCleanAvgTps]
             .contains { container.contains($0) }
         // A window average stands on a positive sample count; without one it is never shown, kept or restored.
         if (activeSamples ?? 0) == 0 { (activeAvgTps, activeAvgLaneTps) = (nil, nil) }
@@ -787,16 +812,25 @@ struct SparkStatus: Codable, Equatable {
         speedKind = (try? container.decodeIfPresent(String.self, forKey: .speedKind)).flatMap { Measurement(rawValue: $0) }
         carriedAllMixed = (try? container.decodeIfPresent(Bool.self, forKey: .carriedAllMixed)) ?? false
         speedTimes = (try? container.decodeIfPresent(SpeedTimes.self, forKey: .speedTimes)) ?? SpeedTimes()
-        declared = Set([.tps, .lastCleanAvgTps, .lastActiveAvgTps].filter { container.contains($0) })
+        carriedModels = (try? container.decodeIfPresent([String].self, forKey: .carriedModels)) ?? []
+        carriedSpeedSource = (try? container.decodeIfPresent(String.self, forKey: .carriedSpeedSource))
+            .flatMap { SpeedSource(rawValue: $0.lowercased()) }
+        declared = Set([.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps]
+            .filter { container.contains($0) })
+        explicitNulls = Set([.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps]
+            .filter { (try? container.decodeNil(forKey: $0)) == true })
+        if speedSource == nil, carriedSpeedSource == nil, hasAffirmativeNativeTelemetry {
+            carriedSpeedSource = .native
+        }
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(reachable, forKey: .reachable)
         try container.encode(models, forKey: .models)
-        // A speed answered with null stays answered through the cache.
+        // A speed answered with JSON null stays answered through the cache; dropped unbacked values do not become null.
         func encodeSpeed(_ value: Double?, _ key: CodingKeys) throws {
-            if value != nil || declared.contains(key) { try container.encode(value, forKey: key) }
+            if value != nil || explicitNulls.contains(key) { try container.encode(value, forKey: key) }
         }
         try encodeSpeed(tps, .tps)
         try container.encodeIfPresent(tpsAt.map(UsageDate.format), forKey: .tpsAt)
@@ -806,14 +840,14 @@ struct SparkStatus: Codable, Equatable {
         try container.encodeIfPresent(phase?.rawValue, forKey: .phase)
         try container.encodeIfPresent(decodeAt.map(UsageDate.format), forKey: .decodeAt)
         try container.encodeIfPresent(laneTps, forKey: .laneTps)
-        try container.encodeIfPresent(activeAvgTps, forKey: .activeAvgTps)
+        try encodeSpeed(activeAvgTps, .activeAvgTps)
         try container.encodeIfPresent(activeAvgLaneTps, forKey: .activeAvgLaneTps)
         try container.encodeIfPresent(activeSamples, forKey: .activeSamples)
         try container.encodeIfPresent(activeWindowSeconds, forKey: .activeWindowSeconds)
         try encodeSpeed(lastActiveAvgTps, .lastActiveAvgTps)
         try container.encodeIfPresent(lastActiveAvgLaneTps, forKey: .lastActiveAvgLaneTps)
         try container.encodeIfPresent(lastActiveAt.map(UsageDate.format), forKey: .lastActiveAt)
-        try container.encodeIfPresent(cleanAvgTps, forKey: .cleanAvgTps)
+        try encodeSpeed(cleanAvgTps, .cleanAvgTps)
         try container.encodeIfPresent(cleanAvgLaneTps, forKey: .cleanAvgLaneTps)
         try container.encodeIfPresent(cleanSamples, forKey: .cleanSamples)
         try container.encodeIfPresent(mixedAvgTps, forKey: .mixedAvgTps)
@@ -826,6 +860,10 @@ struct SparkStatus: Codable, Equatable {
         try encodeSpeed(lastCleanAvgTps, .lastCleanAvgTps)
         try container.encodeIfPresent(lastCleanAt.map(UsageDate.format), forKey: .lastCleanAt)
         try container.encodeIfPresent(waitingPromptTokens, forKey: .waitingPromptTokens)
+        try container.encodeIfPresent(speedSource?.rawValue, forKey: .speedSource)
+        try container.encodeIfPresent(recentDecodeTps, forKey: .recentDecodeTps)
+        try container.encodeIfPresent(recentPrefillTps, forKey: .recentPrefillTps)
+        try container.encodeIfPresent(recentAt.map(UsageDate.format), forKey: .recentAt)
         try container.encode(running, forKey: .running)
         try container.encode(waiting, forKey: .waiting)
         try container.encodeIfPresent(reportedLanesTotal, forKey: .lanesTotal)
@@ -835,10 +873,17 @@ struct SparkStatus: Codable, Equatable {
         try container.encodeIfPresent(speedKind?.rawValue, forKey: .speedKind)
         if carriedAllMixed { try container.encode(true, forKey: .carriedAllMixed) }
         if speedTimes != SpeedTimes() { try container.encode(speedTimes, forKey: .speedTimes) }
+        if !carriedModels.isEmpty { try container.encode(carriedModels, forKey: .carriedModels) }
+        try container.encodeIfPresent(carriedSpeedSource?.rawValue, forKey: .carriedSpeedSource)
     }
 
-    /// Takes over the speed times of a status that was dropped from the same endpoint.
-    mutating func recall(_ times: SpeedTimes) { speedTimes.merge(times) }
+    /// Takes over the speed times (and carried model identity when unnamed) of a status dropped from the same endpoint.
+    mutating func recall(_ times: SpeedTimes, models savedModels: [String] = []) {
+        speedTimes.merge(times)
+        if normalizedModels.isEmpty, carriedModels.isEmpty, !savedModels.isEmpty {
+            carriedModels = savedModels
+        }
+    }
 
     /// The number shown as Spark's speed, where it came from and when its newest sample was taken.
     struct Headline: Equatable {
@@ -868,8 +913,9 @@ struct SparkStatus: Codable, Equatable {
     /// Average tok/s while actually decoding, never 0. A native Ladder is the authority: its clean average (decode
     /// with no prefill beside it), else its all-decode average, else the last of each in the same order, else
     /// nothing. Older Ladders and legacy health average nothing, so Dockside's own plotted samples stand in, then
-    /// the last positive `tps` reading.
-    func headline(plottedAverage: Double? = nil) -> Headline? {
+    /// the last positive `tps` reading. A Ladder that says its speed is counter-backed or legacy, and has no average
+    /// yet, gets the same stand-ins.
+    func headline(plottedAverage: Double? = nil, plottedAt: Date? = nil) -> Headline? {
         func positive(_ value: Double?) -> Double? { value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } }
         if hasActiveDecodeFields {
             if let samples = cleanSamples, samples > 0, let value = positive(cleanAvgTps) {
@@ -882,13 +928,16 @@ struct SparkStatus: Codable, Equatable {
             if let value = positive(lastCleanAvgTps) {
                 return Headline(value: value, source: .lastCleanAverage, at: lastCleanAt)
             }
-            return positive(lastActiveAvgTps).map {
-                Headline(value: $0, source: .lastAverage, at: lastActiveAt, allMixed: carriedAllMixed)
+            if let value = positive(lastActiveAvgTps) {
+                return Headline(value: value, source: .lastAverage, at: lastActiveAt, allMixed: carriedAllMixed)
             }
+            guard speedSource == .counter || speedSource == .legacy,
+                  [cleanAvgTps, activeAvgTps, lastCleanAvgTps, lastActiveAvgTps].allSatisfy({ $0 == nil })
+            else { return nil }
         }
         // The plotted average is as old as its newest accepted sample, not as whatever speed was read since.
         if let value = positive(plottedAverage) {
-            return Headline(value: value, source: .plottedAverage, at: speedTimes.decoded ?? tpsAt)
+            return Headline(value: value, source: .plottedAverage, at: plottedAt ?? speedTimes.decoded ?? tpsAt)
         }
         return positive(tps).map { Headline(value: $0, source: .lastReading, at: tpsAt) }
     }
@@ -944,6 +993,17 @@ struct SparkStatus: Codable, Equatable {
         guard decode != nil || prefill != nil else { return nil }
         return SparkPoint(decode: decode ?? 0, prefill: prefill ?? 0,
                           prefillImpact: estimatedDecodeCost(forPrefill: prefill ?? 0))
+    }
+
+    /// The last completed burst, while this reply is fresh, idle, and the burst under a minute old. It is history for
+    /// the chart only: it lights no lane and is never the live speed.
+    func recentChartPoint(at now: Date) -> (point: SparkPoint, at: Date)? {
+        guard reachable, !isStale(at: now), reportsIdle, let at = recentAt,
+              Self.speedSampleAge.contains(now.timeIntervalSince(at)),
+              recentDecodeTps != nil || recentPrefillTps != nil else { return nil }
+        let prefill = recentPrefillTps ?? 0
+        return (SparkPoint(decode: recentDecodeTps ?? 0, prefill: prefill,
+                           prefillImpact: estimatedDecodeCost(forPrefill: prefill)), at)
     }
 
     /// The prefill rate while prefill is running now.
@@ -1101,25 +1161,47 @@ struct SparkStatus: Codable, Equatable {
     /// A live native rate or a native average: a Ladder between live readings still holds its averages, while legacy
     /// health sends them all as null.
     private var hasNativeSpeed: Bool {
-        decodeTps != nil || prefillTps != nil || phase != nil
+        speedSource == .native || speedSource == .counter || decodeTps != nil || prefillTps != nil || phase != nil
             || [activeAvgTps, lastActiveAvgTps, cleanAvgTps, lastCleanAvgTps, mixedAvgTps, prefillAvgTps]
                 .contains { $0 != nil }
     }
 
-    /// The kind this reply's own fields describe, however old it is.
-    private var declaredMeasurement: Measurement { hasNativeSpeed ? .native : .legacy }
+    /// The kind this reply's own fields describe, however old it is. An explicit legacy source wins over idle phase.
+    private var declaredMeasurement: Measurement {
+        if speedSource == .legacy { return .legacy }
+        return hasNativeSpeed ? .native : .legacy
+    }
 
     func measurement(at now: Date) -> Measurement? {
-        reachable && !isStale(at: now) ? declaredMeasurement : nil
+        if let speedSource { return speedSource == .legacy ? .legacy : .native }
+        guard reachable, !isStale(at: now) else { return nil }
+        // A partial current-contract reply with no speed_source, no native fields and no legacy tps proves no switch.
+        if hasActiveDecodeFields, !hasNativeSpeed, tps == nil { return nil }
+        return declaredMeasurement
     }
 
     var speedText: String? { headline().map { Self.speedString($0.value) } }
 
-    /// The model's name without its brand prefix and build suffix, for tight rows.
+    /// Trailing name parts that describe a build rather than the model.
+    private static let buildWords: Set<String> = [
+        "derisked", "ablit", "abliterated", "obliterated", "fp8", "fp4", "mxfp4", "int4", "int8", "bf16", "fp16",
+        "exl3", "exl2", "gguf", "awq", "gptq", "fitq", "fitq2", "instruct", "chat", "base", "preview", "latest"
+    ]
+
+    /// The model's name without its repository and build suffixes, at most three words, for tight rows.
     var shortModel: String? {
         guard let model = models.first else { return nil }
-        let parts = model.split(separator: "-").map(String.init)
-        return parts.count > 2 ? parts[1..<3].joined(separator: " ") : model
+        let name = model.split(separator: "/").last.map(String.init) ?? model
+        var parts = name.split(whereSeparator: { $0 == "-" || $0 == "_" }).map(String.init)
+        func matches(_ part: String, _ pattern: String) -> Bool {
+            part.range(of: "^(?:\(pattern))$", options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        while parts.count > 1, let last = parts.last,
+              Self.buildWords.contains(last.lowercased()) || matches(last, #"\d{4}|\d{8}|\d+(\.\d+)?bpw"#)
+                || (parts.count > 3 && matches(last, #"a\d+b"#)) {
+            parts.removeLast()
+        }
+        return parts.isEmpty ? model : parts.prefix(3).joined(separator: " ")
     }
 
     func stateText(at now: Date) -> String {
@@ -1140,15 +1222,16 @@ struct SparkStatus: Codable, Equatable {
 
     /// Short status text for tight bubble rows: the phase word on the native contract, with the average's age when
     /// it is old news, and `stateText(at:)` for older feeds or an unknown phase. `short` abbreviates long words.
-    func bubbleStateText(at now: Date, short: Bool = false) -> String {
+    func bubbleStateText(at now: Date, short: Bool = false, headline chosenHeadline: Headline? = nil) -> String {
+        let activeHeadline = chosenHeadline ?? headline()
         guard reachable, !isStale(at: now) else {
-            guard let at = headline()?.at else { return downWord(at: now) }
+            guard let at = activeHeadline?.at else { return downWord(at: now) }
             return "\(downWord(at: now)) · \(Self.shortAge(of: at, at: now))"
         }
         if lanesTotal == 0 { return "no lanes" }
         guard hasActiveDecodeFields, let phase = effectivePhase(at: now) else {
             let state = stateText(at: now)
-            guard hasActiveDecodeFields, let headline = headline(), let date = ageDate(of: headline, at: now) else {
+            guard hasActiveDecodeFields, let activeHeadline, let date = ageDate(of: activeHeadline, at: now) else {
                 return state
             }
             // The average's age replaces the idle duration, so the row never carries two times.
@@ -1163,19 +1246,89 @@ struct SparkStatus: Codable, Equatable {
             case .idle: break
             }
         }
-        if let headline = headline() {
-            if let date = ageDate(of: headline, at: now) { return "\(word) · \(Self.shortAge(of: date, at: now))" }
+        if let activeHeadline {
+            if let date = ageDate(of: activeHeadline, at: now) { return "\(word) · \(Self.shortAge(of: date, at: now))" }
         } else if phase == .idle, let idleSince, now.timeIntervalSince(idleSince) >= 60 {
             return "\(word) · \(Int(now.timeIntervalSince(idleSince) / 60))m"
         }
         return word
     }
 
+    /// Trimmed, non-empty model names, for comparing whether two replies describe the same loaded model set.
+    var normalizedModels: Set<String> {
+        Set(models.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
+
+    /// Effective model identity, falling back to models carried across unnamed intermediate replies.
+    var modelIdentity: Set<String> {
+        let own = normalizedModels
+        if !own.isEmpty { return own }
+        return Set(carriedModels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
+
+    /// Raw model names to remember as identity when an intermediate reply omits `models`.
+    var identityModels: [String] { normalizedModels.isEmpty ? carriedModels : models }
+
+    /// True when this reply names models that differ from `earlier`'s model identity (including carried identity).
+    private func switchedModels(from earlier: SparkStatus?) -> Bool {
+        guard let earlier else { return false }
+        let current = normalizedModels, prior = earlier.modelIdentity
+        return !current.isEmpty && !prior.isEmpty && current != prior
+    }
+
+    /// Affirmative native telemetry (positive live rate or server average, not bare idle zeros), so an older native
+    /// feed without `speed_source` establishes native provenance without misclassifying an omitted-source idle poll.
+    private var hasAffirmativeNativeTelemetry: Bool {
+        (decodeTps ?? 0) > 0 || (prefillTps ?? 0) > 0 || hasServerAverage
+            || mixedAvgTps != nil || prefillAvgTps != nil
+    }
+
+    /// Effective speed source provenance: explicit source, else carried/inferred provenance resolved at decode time
+    /// (so averages filled in later during offline carry never masquerade as fresh native evidence).
+    var speedSourceIdentity: SpeedSource? { speedSource ?? carriedSpeedSource }
+
+    /// True when this reply's own source evidence differs from `earlier`'s provenance.
+    private func switchedSpeedSource(from earlier: SparkStatus?) -> Bool {
+        guard let current = speedSourceIdentity, let prior = earlier?.speedSourceIdentity else { return false }
+        return current != prior
+    }
+
+    /// True when Ladder reports a non-nil server-computed speed average on this status.
+    var hasServerAverage: Bool {
+        activeAvgTps != nil || lastActiveAvgTps != nil || cleanAvgTps != nil || lastCleanAvgTps != nil
+    }
+
+    /// True when a fresh reply (reachable or unreachable) explicitly resets every server decode speed and average to
+    /// JSON null (e.g., same-mode counter engine switch on the same model, even if `/v1/models` failed or the first
+    /// new reading is prefill-only).
+    func isExplicitTelemetryReset(at now: Date) -> Bool {
+        !usageStale && !isStale(at: now)
+            && explicitNulls.isSuperset(of: [.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
+            && tps == nil && !hasServerAverage
+            && recentDecodeTps == nil && liveDecodeSpeed(at: now) == nil
+    }
+
+    /// True when this reply omits `speed_source` and explicitly declares JSON null native averages.
+    private var declaresExplicitNullAverages: Bool {
+        speedSource == nil
+            && !explicitNulls.isDisjoint(with: [.activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
+            && [activeAvgTps, lastActiveAvgTps, cleanAvgTps, lastCleanAvgTps].allSatisfy { $0 == nil }
+    }
+
     /// The status a poll result leaves on screen. A reading whose own `checkedAt` has gone stale stops
     /// showing live activity, and a partial offline reading keeps the models, lanes and last active average known.
     static func updated(after next: SparkStatus?, previous: SparkStatus?, at now: Date = Date()) -> SparkStatus? {
-        // Nothing carries over from another endpoint.
-        let previous = next != nil && previous?.source != next?.source ? nil : previous
+        // Nothing carries over from another endpoint, a different loaded model set, or a different engine source.
+        // Same-endpoint model identity still carries across a source switch onto an unnamed reply.
+        let sameEndpoint = next.map { previous?.source == $0.source } ?? true
+        let priorModels = sameEndpoint && !(next?.switchedModels(from: previous) ?? false)
+            ? (previous?.identityModels ?? []) : []
+        let previous: SparkStatus? = if let next {
+            sameEndpoint && !next.switchedModels(from: previous)
+                && !next.switchedSpeedSource(from: previous) ? previous : nil
+        } else {
+            previous
+        }
         var next = next
         if let previous { next?.speedTimes.merge(previous.speedTimes) }
         // Read from the reply's own time, before any speed is carried into it.
@@ -1185,28 +1338,39 @@ struct SparkStatus: Codable, Equatable {
             next?.speedTimes.merge(SpeedTimes(idle: at))
         }
         if var next, next.reachable, !next.isStale(at: now) {
+            if next.normalizedModels.isEmpty, !priorModels.isEmpty { next.carriedModels = priorModels }
+            if next.speedSource == nil, next.carriedSpeedSource == nil, let prior = previous {
+                next.carriedSpeedSource = prior.speedSourceIdentity
+            }
             next.idleSince = next.reportsIdle ? previous?.idleSince ?? next.checkedAt ?? now : nil
             let kind = next.declaredMeasurement
             let sameKind = previous?.speedKind == nil || previous?.speedKind == kind
+            if !sameKind { next.speedTimes.decoded = nil }
             next.speedKind = kind
             // An idle reply that leaves the speed out keeps the last one on screen, never one measured another way.
             // A current Ladder's null is its answer.
             if next.running == 0, next.tps == nil, sameKind,
-               !(next.hasActiveDecodeFields && next.declared.contains(.tps)) {
+               !((next.hasActiveDecodeFields || next.speedSource != nil) && next.declared.contains(.tps)),
+               !next.declaresExplicitNullAverages {
                 next.tps = previous?.tps
                 next.tpsAt = previous?.tpsAt
             }
-            if !next.hasActiveDecodeFields, next.isLiveDecoding(at: now) {
-                next.speedTimes.merge(SpeedTimes(decoded: next.tpsAt))
+            if !next.hasActiveDecodeFields || next.speedSource == .counter || next.speedSource == .legacy {
+                if next.liveDecodeSpeed(at: now) != nil {
+                    next.speedTimes.merge(SpeedTimes(decoded: next.hasActiveDecodeFields ? next.readAt : next.tpsAt))
+                } else if let recent = next.recentChartPoint(at: now), recent.point.decode > 0 {
+                    next.speedTimes.merge(SpeedTimes(decoded: min(now, recent.at)))
+                }
             }
             return next
         }
         // Ladder can provide its cached reading even before this Dockside process sees a live response.
         if var next, !next.models.isEmpty || next.tps != nil || next.hasActiveDecodeFields
-            || next.running > 0 || next.waiting > 0
+            || next.speedSource != nil || next.running > 0 || next.waiting > 0
             || next.reportedLanesTotal != nil || next.reportedLanesOurs != nil {
             next.idleSince = next.running == 0 ? previous?.idleSince : nil
             var status = next.offline(keeping: previous)
+            if status.normalizedModels.isEmpty, !priorModels.isEmpty { status.carriedModels = priorModels }
             status.usageStale = next.usageStale || next.isStale(at: now)
             return status
         }
@@ -1241,19 +1405,25 @@ struct SparkStatus: Codable, Equatable {
     /// current Ladder's null, and none measured another way.
     private func fillableSpeeds(from known: SparkStatus) -> SparkStatus {
         var earlier = known
-        let otherKind = hasNativeSpeed && known.speedKind == .legacy
+        let otherKind = (declaredMeasurement == .native && known.speedKind == .legacy)
+            || (speedSource == .legacy && known.speedKind == .native)
         if otherKind || declared.contains(.lastCleanAvgTps) {
             (earlier.cleanAvgTps, earlier.lastCleanAvgTps, earlier.lastCleanAt) = (nil, nil, nil)
         }
         if otherKind || declared.contains(.lastActiveAvgTps) {
             (earlier.activeAvgTps, earlier.lastActiveAvgTps, earlier.lastActiveAt) = (nil, nil, nil)
         }
-        if otherKind || (hasActiveDecodeFields && declared.contains(.tps)) { (earlier.tps, earlier.tpsAt) = (nil, nil) }
+        if otherKind || ((hasActiveDecodeFields || speedSource != nil) && declared.contains(.tps))
+            || (declaresExplicitNullAverages && (known.speedSource == .counter || known.speedSource == .legacy)) {
+            (earlier.tps, earlier.tpsAt) = (nil, nil)
+        }
         return earlier
     }
 
     /// This status as offline: no live activity, models, lanes and last average filled in from `known` where missing.
     private func offline(keeping known: SparkStatus?) -> SparkStatus {
+        let ownSourceIdentity = speedSourceIdentity
+        let known = (switchedModels(from: known) || switchedSpeedSource(from: known)) ? nil : known
         let earlier = known.map(fillableSpeeds)
         // Chosen before the window's figures are cleared, so going offline never swaps the number on screen. An
         // empty window already shows the last clean average first.
@@ -1266,12 +1436,18 @@ struct SparkStatus: Codable, Equatable {
         status.prefillTps = nil
         status.phase = nil
         status.laneTps = nil
+        status.recentDecodeTps = nil
+        status.recentPrefillTps = nil
+        status.recentAt = nil
+        var carriedSpeed = false
         // Offline, any average is a last one: keep it, with its time, to be shown dimmed with its age. The window's
         // prefill figures describe a window that is gone, so they are dropped.
         if status.lastCleanAvgTps == nil { status.lastCleanAvgTps = cleanAvgTps }
-        if status.lastCleanAvgTps == nil, let earlier {
-            status.lastCleanAvgTps = earlier.cleanAvgTps ?? earlier.lastCleanAvgTps
+        if status.lastCleanAvgTps == nil, let earlier,
+           let carried = earlier.cleanAvgTps ?? earlier.lastCleanAvgTps {
+            status.lastCleanAvgTps = carried
             status.lastCleanAt = earlier.lastCleanAt
+            carriedSpeed = true
         }
         status.cleanAvgTps = nil
         status.cleanAvgLaneTps = nil
@@ -1288,10 +1464,12 @@ struct SparkStatus: Codable, Equatable {
             status.lastActiveAvgTps = activeAvgTps
             status.lastActiveAvgLaneTps = activeAvgLaneTps
         }
-        if status.lastActiveAvgTps == nil, let earlier {
-            status.lastActiveAvgTps = earlier.activeAvgTps ?? earlier.lastActiveAvgTps
+        if status.lastActiveAvgTps == nil, let earlier,
+           let carried = earlier.activeAvgTps ?? earlier.lastActiveAvgTps {
+            status.lastActiveAvgTps = carried
             status.lastActiveAvgLaneTps = earlier.activeAvgLaneTps ?? earlier.lastActiveAvgLaneTps
             status.lastActiveAt = earlier.lastActiveAt
+            carriedSpeed = true
         }
         status.activeAvgTps = nil
         status.activeAvgLaneTps = nil
@@ -1315,13 +1493,19 @@ struct SparkStatus: Codable, Equatable {
         }
         status.hasActiveDecodeFields = hasActiveDecodeFields || known?.hasActiveDecodeFields == true
         // A current Ladder's unreachable reply says nothing about how its speeds are measured.
-        status.speedKind = hasNativeSpeed ? .native
+        status.speedKind = speedSource == .legacy ? .legacy : hasNativeSpeed ? .native
             : known?.speedKind ?? speedKind ?? (hasActiveDecodeFields ? nil : .legacy)
         if status.models.isEmpty, let known { status.models = known.models }
-        if status.tps == nil {
-            status.tps = earlier?.tps
-            status.tpsAt = earlier?.tpsAt
+        if status.normalizedModels.isEmpty, let known { status.carriedModels = known.identityModels }
+        if status.tps == nil, let earlier, let carried = earlier.tps {
+            status.tps = carried
+            status.tpsAt = earlier.tpsAt
+            carriedSpeed = true
         }
+        status.speedSource = speedSource
+            ?? ((carriedSpeed || !hasAffirmativeNativeTelemetry) && !declaresExplicitNullAverages
+                ? known?.speedSource : nil)
+        if status.speedSource == nil { status.carriedSpeedSource = ownSourceIdentity ?? known?.speedSourceIdentity }
         status.activeWindowSeconds = status.activeWindowSeconds ?? known?.activeWindowSeconds
         status.reportedLanesTotal = reportedLanesTotal ?? known?.reportedLanesTotal
         status.reportedLanesOurs = reportedLanesOurs ?? known?.reportedLanesOurs
@@ -1339,8 +1523,9 @@ final class SparkPoller {
     private var task: Task<Void, Never>?
     private var lastURL: URL?
     private var status: SparkStatus?
-    /// The speed times of the status a stop dropped, so showing Spark again cannot accept a speed first seen idle.
-    private var remembered: (url: URL, times: SparkStatus.SpeedTimes)?
+    /// The speed times and model identity of the status a stop dropped, so showing Spark again cannot accept a speed
+    /// first seen idle or leak an earlier model's speed across an unnamed reply.
+    private var remembered: (url: URL, models: [String], identity: Set<String>, times: SparkStatus.SpeedTimes)?
 
     init(defaults: UserDefaults = .standard, session: URLSession? = nil, now: @escaping () -> Date = Date.init,
          onStatus: @escaping (SparkStatus?) -> Void) {
@@ -1360,7 +1545,9 @@ final class SparkPoller {
         timer = nil
         task?.cancel()
         task = nil
-        if let lastURL, let status { remembered = (lastURL, status.speedTimes) }
+        if let lastURL, let status {
+            remembered = (lastURL, status.identityModels, status.modelIdentity, status.speedTimes)
+        }
         lastURL = nil
         status = nil
     }
@@ -1375,11 +1562,19 @@ final class SparkPoller {
         task = Task { [weak self, session] in
             var next = await UsageClient.fetchSpark(from: url, session: session)
             guard let self, !Task.isCancelled else { return }
-            if let remembered, remembered.url == url { next?.recall(remembered.times) }
+            if let saved = remembered, saved.url == url, let incoming = next {
+                if !saved.identity.isEmpty, !incoming.normalizedModels.isEmpty, saved.identity != incoming.normalizedModels {
+                    remembered = nil
+                } else {
+                    next?.recall(saved.times, models: saved.models)
+                }
+            }
             task = nil
             guard UsageClient.independentSparkURL(in: defaults) == url else { fetch(); return }
             schedule()
-            publish(SparkStatus.updated(after: next, previous: status, at: now()))
+            let merged = SparkStatus.updated(after: next, previous: status, at: now())
+            if merged != nil { remembered = nil }
+            publish(merged)
         }
     }
 

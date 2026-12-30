@@ -19,6 +19,33 @@ struct MinuteSamples<Value> {
 
     var last: Sample? { count == 0 ? nil : storage[(next + storage.count - 1) % storage.count] }
 
+    func sample(at date: Date) -> Sample? {
+        let start = (next + storage.count - count) % storage.count
+        for offset in 0..<count {
+            if let entry = storage[(start + offset) % storage.count], entry.at == date { return entry }
+        }
+        return nil
+    }
+
+    func nextSample(after date: Date) -> Sample? {
+        let start = (next + storage.count - count) % storage.count
+        for offset in 0..<count {
+            if let entry = storage[(start + offset) % storage.count], entry.at > date { return entry }
+        }
+        return nil
+    }
+
+    func previousSample(before date: Date) -> Sample? {
+        let start = (next + storage.count - count) % storage.count
+        var prior: Sample?
+        for offset in 0..<count {
+            guard let entry = storage[(start + offset) % storage.count] else { continue }
+            if entry.at >= date { break }
+            prior = entry
+        }
+        return prior
+    }
+
     /// False when the sample is not newer than the last one and did not replace it.
     @discardableResult
     mutating func append(_ value: Value, at date: Date, replacingLast: Bool = true) -> Bool {
@@ -30,6 +57,45 @@ struct MinuteSamples<Value> {
         storage[next] = Sample(at: date, value: value)
         next = (next + 1) % storage.count
         count = min(count + 1, storage.count)
+        return true
+    }
+
+    /// Inserts a sample at its chronological position. Returns false if an entry already sits at `date`
+    /// (unless `replacingEqual` accepts that entry) or if `date` is older than the oldest retained sample in a full buffer.
+    @discardableResult
+    mutating func insert(_ value: Value, at date: Date, replacingEqual: (Value) -> Bool = { _ in false }) -> Bool {
+        if count == 0 || date > last!.at {
+            return append(value, at: date, replacingLast: false)
+        }
+        let capacity = storage.count
+        let start = (next + capacity - count) % capacity
+        var pos = count
+        while pos > 0 {
+            let entry = storage[(start + pos - 1) % capacity]!
+            if entry.at == date {
+                guard replacingEqual(entry.value) else { return false }
+                storage[(start + pos - 1) % capacity] = Sample(at: date, value: value)
+                return true
+            }
+            if entry.at < date { break }
+            pos -= 1
+        }
+        if pos == 0 && count == capacity { return false }
+        if count < capacity {
+            var index = count
+            while index > pos {
+                storage[(start + index) % capacity] = storage[(start + index - 1) % capacity]
+                index -= 1
+            }
+            storage[(start + pos) % capacity] = Sample(at: date, value: value)
+            next = (next + 1) % capacity
+            count += 1
+        } else {
+            for index in 0..<(pos - 1) {
+                storage[(start + index) % capacity] = storage[(start + index + 1) % capacity]
+            }
+            storage[(start + pos - 1) % capacity] = Sample(at: date, value: value)
+        }
         return true
     }
 
