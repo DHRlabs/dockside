@@ -95,7 +95,7 @@ enum SparkDrawing {
 
     /// The Spark cell at the approved geometry (points at a 50-point Dock): bolt top left, the active average
     /// speed top right, the lane row on the same baseline as every account's weekly bar, and the phase/state text
-    /// with "tok/s" below. While prefill runs, that text moves up to make a second row for the two live rates.
+    /// with "tok/s" below.
     static func normal(_ status: SparkStatus, lanes setting: Int = 0, averageSpeed: Double? = nil,
                        averageAt: Date? = nil, in cell: NSRect,
                        scale s: CGFloat, theme: DocksideTheme, palette: DocksidePalette, icon: NSImage?, at now: Date) {
@@ -134,11 +134,8 @@ enum SparkDrawing {
         drawLaneRow(status, lanes: lanes, in: NSRect(x: cell.minX, y: top - 31 * s, width: cell.width, height: 8 * s),
                     gap: laneGap, rounded: theme == .glass || theme == .ticks, palette: palette)
         let unit = "tok/s"
-        let rates = status.prefillForms(at: now)
-        let prefilling = !rates.isEmpty
-        let font = NSFont.systemFont(ofSize: (prefilling ? 7.5 : 8.5) * s, weight: .medium)
-        let row = prefilling ? NSRect(x: cell.minX, y: top - 40.5 * s, width: cell.width, height: 9.5 * s)
-            : NSRect(x: cell.minX, y: top - 47.5 * s, width: cell.width, height: 11.5 * s)
+        let font = NSFont.systemFont(ofSize: 8.5 * s, weight: .medium)
+        let row = NSRect(x: cell.minX, y: top - 47.5 * s, width: cell.width, height: 11.5 * s)
         let unitWidth = ceil(textSize(unit, font: font).width)
         var showsUnit = status.reachable || headline != nil
         var stateWidth = showsUnit ? row.width - unitWidth - 4 * s : row.width
@@ -161,12 +158,6 @@ enum SparkDrawing {
         let (shownState, stateFont) = fitted([state], width: stateWidth, font: font)
         drawText(shownState, in: NSRect(x: row.minX, y: row.minY, width: max(0, stateWidth), height: row.height),
                  font: stateFont, color: palette.secondary)
-        if prefilling {
-            let (text, rateFont) = fitted(rates, width: cell.width,
-                                          font: .monospacedDigitSystemFont(ofSize: 7.5 * s, weight: .medium))
-            drawText(text, in: NSRect(x: cell.minX, y: top - 49.5 * s, width: cell.width, height: 9.5 * s),
-                     font: rateFont, color: palette.primary)
-        }
     }
 
     /// One block per lane, all the same width with the same gap: running lanes lit, idle lanes ghosted.
@@ -278,7 +269,6 @@ enum SparkDrawing {
             parts.append("\(rate(live)) live decode")
             if status.hasActiveDecodeFields, let lane = status.laneTps { parts.append(perLane(lane)) }
         }
-        if let prefill = status.livePrefill(at: now) { parts.append("prefill \(rate(prefill)) live") }
         guard let headline = status.headline(plottedAverage: averageSpeed, plottedAt: averageAt),
               live == nil || headline.source != .lastReading else { return parts }
         var average = rate(headline.value) + (live == nil ? " last" : "")
@@ -287,10 +277,10 @@ enum SparkDrawing {
             average += " reading"
         case .plottedAverage:
             average += ", \(headline.label.lowercased()) over the last \(DocksideSettings.historySpoken(historyMinutes))"
-        case .cleanAverage, .activeAverage:
+        case .activeAverage:
             average += ", \(headline.label.lowercased())"
             if let window = status.activeWindowSeconds { average += " over the last \(SparkStatus.windowSpoken(window))" }
-        case .lastCleanAverage, .lastAverage:
+        case .lastAverage:
             average += ", \(headline.label.lowercased())"
         }
         parts.append(average)

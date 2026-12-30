@@ -446,7 +446,7 @@ private func checkRendering(busy: SparkStatus, eight: SparkStatus, offline: Spar
 
         let hover = HoverCardPanel()
         let samples = (0..<5).map {
-            SparkSample(at: now.addingTimeInterval(Double($0 - 4) * 12), value: SparkPoint(decode: Double($0 + 9)))
+            SparkSample(at: now.addingTimeInterval(Double($0 - 4) * 12), value: Double($0 + 9))
         }
         hover.card.now = now
         hover.update([readings[3]], spark: eight, sparkSamples: samples)
@@ -490,11 +490,18 @@ extension BubblePanel {
 private func amberCount(_ image: NSBitmapImageRep, _ color: NSColor, in region: NSRect) -> Int {
     let expected = color.usingColorSpace(.sRGB)!
     var count = 0
-    for y in Int(region.minY * 4)..<Int(region.maxY * 4) {
+    // Whole sheets are scanned, so each distinct pixel value is converted once.
+    var matches: [UInt32: Bool] = [:]
+    let data = image.bitmapData!
+    for y in Int(region.minY * 4)..<min(image.pixelsHigh, Int(region.maxY * 4)) {
         for x in Int(region.minX * 4)..<min(image.pixelsWide, Int(region.maxX * 4)) {
-            let c = image.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
-            if abs(c.redComponent - expected.redComponent) + abs(c.greenComponent - expected.greenComponent)
-                + abs(c.blueComponent - expected.blueComponent) < 0.12 { count += 1 }
+            let pixel = UnsafeRawPointer(data + y * image.bytesPerRow + x * 4).loadUnaligned(as: UInt32.self)
+            if matches[pixel] == nil {
+                let c = image.colorAt(x: x, y: y)!.usingColorSpace(.sRGB)!
+                matches[pixel] = abs(c.redComponent - expected.redComponent)
+                    + abs(c.greenComponent - expected.greenComponent) + abs(c.blueComponent - expected.blueComponent) < 0.12
+            }
+            if matches[pixel]! { count += 1 }
         }
     }
     return count
@@ -547,7 +554,7 @@ private func checkSourcesAndRedraws(url: URL, session: URLSession?, in directory
         status = SparkStatus.updated(after: await UsageClient.fetchSpark(from: url, session: session), previous: status)
         panel.updateSpark(status)
     }
-    var plotted: [Double] { panel.checkCard.sparkSamples.compactMap { $0.value?.decode } }
+    var plotted: [Double] { panel.checkCard.sparkSamples.compactMap { $0.value } }
 
     for offset in [0.0, 1, 2] { await poll(explicitNulls(at: offset)) }
     check(plotted.isEmpty && status?.headline(plottedAverage: 40) == nil,
@@ -588,7 +595,7 @@ private func checkSourcesAndRedraws(url: URL, session: URLSession?, in directory
         SparkFixture.reply = older(40, tpsAt: nil, at: offset)
         untimed.updateSpark(await UsageClient.fetchSpark(from: url, session: session))
     }
-    check(untimed.checkCard.sparkSamples.compactMap { $0.value?.decode }.isEmpty,
+    check(untimed.checkCard.sparkSamples.compactMap { $0.value }.isEmpty,
           "A speed with no timestamp of its own is never averaged")
 
     // Native decoding, then an older Ladder's idle reply with no speed: nothing measured the other way comes along.
@@ -655,7 +662,7 @@ private func checkSourcesAndRedraws(url: URL, session: URLSession?, in directory
                 try? await Task.sleep(for: .milliseconds(10))
             }
         }
-        var samples: [Double] { switching.checkCard.sparkSamples.compactMap { $0.value?.decode } }
+        var samples: [Double] { switching.checkCard.sparkSamples.compactMap { $0.value } }
         SparkFixture.reply = native(66, at: 0)
         poller.start()
         await wait(for: url)
@@ -750,8 +757,8 @@ private func checkResetsNullsAndCounts(url: URL, session: URLSession?, in direct
         reply(["reachable": true, "models": [model], "tps": tps, "tps_at": stamp(tpsAt), "running": running,
                "waiting": 0, "lanes_total": 4, "lanes_ours": 2, "checked_at": stamp(offset)])
     }
-    func samples(_ panel: BubblePanel) -> [Double?] { panel.checkCard.sparkSamples.map { $0.value?.decode } }
-    func plotted(_ panel: BubblePanel) -> [Double] { panel.checkCard.sparkSamples.compactMap { $0.value?.decode } }
+    func samples(_ panel: BubblePanel) -> [Double?] { panel.checkCard.sparkSamples.map { $0.value } }
+    func plotted(_ panel: BubblePanel) -> [Double] { panel.checkCard.sparkSamples.compactMap { $0.value } }
     func words(_ panel: BubblePanel) -> [String] {
         [panel.contentView!.accessibilityValue() as? String ?? "", panel.checkCard.accessibilityValue() as? String ?? ""]
     }
@@ -961,7 +968,7 @@ private func checkResetsNullsAndCounts(url: URL, session: URLSession?, in direct
         await poll(reply(spark), into: panel)
         let zoom = try zoomLanes(panel, name: name)
         check(unknownCounts(panel) && zoom.lit == 0 && !zoom.queued && status?.stateText(at: Date()) == "-- of 4 busy"
-              && status?.prefillDetails.contains { $0.label == "Waiting prompt" } == false,
+              && words(panel).allSatisfy { !$0.localizedCaseInsensitiveContains("prefill") },
               "An undated reply lights no lane and queues nothing (\(name)): \(words(panel))")
     }
 
@@ -1003,7 +1010,7 @@ private func checkResetsNullsAndCounts(url: URL, session: URLSession?, in direct
     }
 }
 
-/// Pixels of each stacked layer in one column, as points from the top of the image.
+/// Green and amber pixels in one column, as points from the top of the image.
 private func layerRows(_ image: NSBitmapImageRep, column: CGFloat, in rows: ClosedRange<CGFloat>)
     -> (amber: [CGFloat], green: [CGFloat]) {
     let scale = CGFloat(image.pixelsWide) / image.size.width
@@ -1023,24 +1030,8 @@ private func layerRows(_ image: NSBitmapImageRep, column: CGFloat, in rows: Clos
     return (amber, green)
 }
 
-/// Columns of an image where a green run sits directly on a tall amber one, with green's share of the two.
-private func stackedColumns(_ image: NSBitmapImageRep) -> [Double] {
-    stride(from: 2, to: image.size.width - 2, by: 3).compactMap { x in
-        let layers = layerRows(image, column: x, in: 0...(image.size.height - 1))
-        // The end of the unbroken run of rows from `start`, so lane blocks and dots elsewhere are not counted.
-        func runEnd(_ rows: [CGFloat], from start: CGFloat) -> CGFloat {
-            rows.reduce(start) { end, row in row > end && row - end <= 1.5 ? row : end }
-        }
-        guard let ceiling = layers.green.first, let join = layers.amber.first(where: { $0 > ceiling }) else { return nil }
-        let floor = runEnd(layers.amber, from: join)
-        guard floor - join > 12, join - ceiling > 6,
-              join - runEnd(layers.green.filter({ $0 < join }), from: ceiling) <= 2.5 else { return nil }
-        return Double((join - ceiling) / (floor - ceiling))
-    }
-}
-
 @MainActor
-private func checkStackedChart(
+private func checkDecodeChart(
     native: (TimeInterval, Int, Int, Double?, Double?, Double?, String?, Double?, Double?, TimeInterval?, [String: Any])
         -> SparkStatus,
     split: (Double?, Double?, Double?, Int?, Double?, TimeInterval, Int?) -> [String: Any],
@@ -1053,23 +1044,7 @@ private func checkStackedChart(
     let measured = split(108.7, 29.9, 675.6, 35, 108.7, 0, nil)
     func near(_ value: Double, _ expected: Double, _ slack: Double = 0.001) -> Bool { abs(value - expected) <= slack }
 
-    // The factor: measured dip, then clean over prefill, then one eighth, always within 0.05...0.35.
-    func factor(_ values: [String: Any]) -> Double {
-        reading(0, decode: 10, prefill: 5, phase: "mixed", split: values).prefillDecodeCostFactor
-    }
-    let primary = reading(0, decode: 29.9, prefill: 675.6, phase: "mixed", split: measured)
-    check(near(primary.estimatedDecodeCost(forPrefill: 675.6), 78.8),
-          "108.7 clean, 29.9 throttled at 675.6 prefill plots as 78.8: \(primary.estimatedDecodeCost(forPrefill: 675.6))")
-    let ratio = split(71, nil, nil, nil, 71, 0, nil).merging(["prefill_avg_tps": 620.0, "prefill_samples": 18]) { _, new in new }
-    check(near(factor(ratio), 71.0 / 620), "Without a mixed window the factor is clean over prefill: \(factor(ratio))")
-    check(near(factor(split(71, 80, 640, 35, 71, 0, nil)), 71.0 / 620), "A mixed rate above clean falls back too")
-    check(factor([:]) == 0.125, "With no window figures the factor is one eighth")
-    check(factor(split(500, 1, 100, 35, 500, 0, nil)) == 0.35 && factor(split(10, 9.9, 1000, 35, 10, 0, nil)) == 0.05,
-          "The factor is clamped to 0.05...0.35")
-    check(primary.estimatedDecodeCost(forPrefill: 0) == 0 && primary.estimatedDecodeCost(forPrefill: -5) == 0
-          && primary.estimatedDecodeCost(forPrefill: .nan) == 0, "No prefill costs nothing")
-
-    // Buffering: clean, mixed and prefill-only are points; idle, offline and a new source break the line.
+    // Buffering: decoding is a point; busy, idle, offline and a new source break the line.
     let buffer = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { buffer.stop() }
     buffer.checkCard.now = at(0)
@@ -1081,121 +1056,31 @@ private func checkStackedChart(
     buffer.updateSpark(last, at: at(-10))
     buffer.updateSpark(SparkStatus.updated(after: nil, previous: last, at: at(0)), at: at(0))
     let points = buffer.checkCard.sparkSamples.map(\.value)
-    check(points.map { $0?.decode } == [108.7, 29.9, 0, nil, 100, nil]
-          && points.map { $0?.prefill } == [0, 675.6, 675.6, nil, 0, nil]
-          && near(points[1]?.total ?? 0, 108.7) && near(points[2]?.total ?? 0, 78.8) && points[0]?.prefillImpact == 0,
-          "Decode, mixed and prefill-only are buffered; idle and offline are gaps: \(points)")
-    var moved = reading(0, decode: 0, prefill: 675.6, phase: "prefilling", split: measured)
+    check(points == [108.7, 29.9, nil, nil, 100, nil],
+          "Decoding and mixed are buffered at their decode speed; busy, idle and offline are gaps: \(points)")
+    var moved = reading(0, decode: 40, prefill: 675.6, phase: "mixed", split: measured)
     moved.source = "http://elsewhere.invalid"
     buffer.updateSpark(moved, at: at(1))
-    check(buffer.checkCard.sparkSamples.map { $0.value?.decode } == [0], "A new source starts the chart over")
+    check(buffer.checkCard.sparkSamples.map(\.value) == [40], "A new source starts the chart over")
 
-    // An older Ladder has no prefill, so nothing is stacked.
     for dark in [true, false] {
         let scheme = dark ? "dark" : "light"
-        func card(_ values: [SparkPoint], status: SparkStatus) -> HoverCardPanel {
-            let hover = HoverCardPanel()
-            hover.card.now = at(0)
-            hover.update([], spark: status, sparkSamples: values.enumerated().map {
-                SparkSample(at: at(Double($0.offset - values.count + 1) * 60), value: $0.element)
-            })
-            _ = hover.size(maxWidth: 800, maxHeight: 700)
-            return hover
+        let palette = DocksidePalette(dark: dark)
+        let directory = URL(fileURLWithPath: CommandLine.arguments[1])
+        func pixel(_ image: NSBitmapImageRep, _ x: CGFloat, _ y: CGFloat) -> NSColor {
+            let scale = CGFloat(image.pixelsWide) / image.size.width
+            return image.colorAt(x: Int(x * scale), y: Int(y * scale))!.usingColorSpace(.sRGB)!
+        }
+        func isGreen(_ color: NSColor) -> Bool { color.greenComponent > color.redComponent + 0.1 }
+        func amber(_ image: NSBitmapImageRep) -> Int {
+            let whole = NSRect(origin: .zero, size: image.size)
+            return amberCount(image, palette.amber, in: whole) + amberCount(image, palette.legible(palette.amber), in: whole)
         }
         func zoom(_ hover: HoverCardPanel) -> (image: NSBitmapImageRep, chart: NSRect) {
             hover.card.zoomTo(.spark)
             hover.card.frame.size = hover.card.fit(maxWidth: 644)
             return (render(hover.card, dark: dark), hover.card.zoomChart(.spark))
         }
-        let now = reading(0, decode: 29.9, prefill: 675.6, phase: "mixed", split: measured)
-        let point = SparkPoint(decode: 29.9, prefill: 675.6, prefillImpact: now.estimatedDecodeCost(forPrefill: 675.6))
-        let steady = card(Array(repeating: point, count: 20), status: now)
-
-        let tile = stackedColumns(render(steady.card, dark: dark))
-        check(tile.count > 20 && tile.allSatisfy { near($0, 29.9 / 108.7, 0.06) },
-              "The tile stacks green on amber, unclipped (\(scheme)): \(tile.count) columns, \(tile.first ?? -1)")
-
-        let (image, chart) = zoom(steady)
-        try write(image, name: "stack-mixed-\(scheme)", to: URL(fileURLWithPath: CommandLine.arguments[1]))
-        // The plot inside the chart: 34 left, 10 right, 16 above, 20 below; 140 tok/s tall here.
-        let x0 = chart.minX + 34, x1 = chart.maxX - 10, y0 = chart.minY + 16, y1 = chart.maxY - 20
-        func y(_ value: Double, top: Double = 140) -> CGFloat { y1 - (y1 - y0) * CGFloat(value / top) }
-        check(near(steady.card.sparkStackPeak(now: at(0)), 108.7), "The ceiling covers the stacked total")
-        let column = layerRows(image, column: x1 - 100, in: y0...(y1 - 1))
-        check(column.amber.count > 100 && column.green.count > 40
-              && abs((column.green.min() ?? 0) - y(108.7)) < 2 && abs((column.amber.max() ?? 0) - y1) < 2
-              && column.green.max()! < column.amber.dropFirst(8).first!,
-              "The zoom puts amber on zero and green on top up to 108.7 (\(scheme)): \(column.green.min() ?? 0) \(y(108.7))")
-        check(abs((column.amber.min() ?? 0) - y(78.8)) < 2, "Amber ends at the prefill impact on the axis (\(scheme))")
-        let share = ((column.amber.min() ?? 0) - (column.green.min() ?? 0)) / (y1 - (column.green.min() ?? 0))
-        check(near(Double(share), 29.9 / 108.7, 0.03), "Green's share of the zoom stack is decode's (\(scheme)): \(share)")
-
-        let figures = steady.card.sparkFigures(now: at(0))
-        check(figures?.peak == 29.9 && figures?.low == 29.9 && figures?.last == 29.9,
-              "Peak, low and last report decode speed, not the stacked total")
-        func pixel(_ image: NSBitmapImageRep, _ x: CGFloat, _ y: CGFloat) -> NSColor {
-            let scale = CGFloat(image.pixelsWide) / image.size.width
-            return image.colorAt(x: Int(x * scale), y: Int(y * scale))!.usingColorSpace(.sRGB)!
-        }
-        let dot = pixel(image, x1, y(108.7))
-        check(dot.greenComponent > dot.redComponent + 0.1, "The latest dot sits on the green top edge (\(scheme)): \(dot)")
-
-        // Prefill alone still draws its chart, with no empty-window message behind it.
-        let lone = reading(0, decode: 0, prefill: 30, phase: "prefilling", split: measured)
-        let loneImage = zoom(card(Array(repeating: SparkPoint(decode: 0, prefill: 30,
-                                                              prefillImpact: lone.estimatedDecodeCost(forPrefill: 30)),
-                                        count: 20), status: lone))
-        let empty = zoom(card([], status: lone))
-        try write(loneImage.image, name: "stack-prefill-\(scheme)", to: URL(fileURLWithPath: CommandLine.arguments[1]))
-        func ink(_ image: NSBitmapImageRep) -> Int {
-            let paper = pixel(image, x0 + 20, y0 + (y1 - y0) * 0.375)
-            var count = 0
-            for dy in stride(from: CGFloat(-6), through: -2, by: 0.25) {
-                for x in stride(from: x0 + 20, to: x1 - 20, by: 0.5) {
-                    let c = pixel(image, x, (y0 + y1) / 2 + dy)
-                    if abs(c.redComponent - paper.redComponent) + abs(c.greenComponent - paper.greenComponent) > 0.06 {
-                        count += 1
-                    }
-                }
-            }
-            return count
-        }
-        let loneColumn = layerRows(loneImage.image, column: x1 - 100, in: y0...(y1 - 1))
-        check(loneColumn.amber.count > 8 && loneColumn.green.isEmpty && ink(loneImage.image) == 0 && ink(empty.image) > 40,
-              "A prefill-only window draws amber from zero instead of the empty text (\(scheme)): "
-              + "\(loneColumn.amber.count) \(ink(loneImage.image)) \(ink(empty.image))")
-        let impact = lone.estimatedDecodeCost(forPrefill: 30)
-        let amberDot = pixel(loneImage.image, x1, y(impact, top: 20))
-        check(amberDot.redComponent > amberDot.greenComponent + 0.1,
-              "A prefill-only latest sample has an amber dot (\(scheme)): \(amberDot)")
-
-        // The legend starts well clear of the axis unit, with the longest "last decode" label beside it.
-        let idleAfter = reading(0, decode: 0, prefill: 675.6, phase: "prefilling", split: measured)
-        let crowdedCard = card([SparkPoint(decode: 108.7), point, SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)],
-                               status: idleAfter)
-        let crowded = zoom(crowdedCard)
-        try write(crowded.image, name: "stack-legend-\(scheme)", to: URL(fileURLWithPath: CommandLine.arguments[1]))
-        let paper = pixel(crowded.image, x0 + 60, y0 - 7)
-        let firstLegend = stride(from: x0 + 40, to: x1, by: 0.25).first { x in
-            stride(from: y0 - 11, to: y0 - 3, by: 0.25).contains { y in
-                abs(pixel(crowded.image, x, y).redComponent - paper.redComponent) > 0.1
-            }
-        }
-        check((firstLegend ?? 0) > x0 + 60, "The legend clears the tok/s label (\(scheme)): \(firstLegend ?? 0) \(x0)")
-        let prefillLegend = crowdedCard.card.sparkLastLegend(idleAfter,
-                                                             last: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8),
-                                                             figures: crowdedCard.card.sparkFigures(now: at(0)),
-                                                             live: false, now: at(0))
-        let decodeIdle = reading(0, decode: 0, prefill: 0, phase: "idle", split: measured)
-        let decodeLegend = crowdedCard.card.sparkLastLegend(decodeIdle, last: SparkPoint(decode: 29.9),
-                                                            figures: crowdedCard.card.sparkFigures(now: at(0)),
-                                                            live: false, now: at(0))
-        check(prefillLegend?.hasPrefix("last decode 29.9") == true && decodeLegend?.hasPrefix("last 29.9") == true,
-              "A prefill-only latest dot labels the legend last decode, while a decode dot keeps last (\(scheme)): "
-              + "\(prefillLegend ?? "nil") / \(decodeLegend ?? "nil")")
-
-        // Transition boundaries: butt caps keep narrow clean and pure-prefill runs unbridged on both 3-column
-        // 30-minute overview and 2-hour zoom.
         func sampleHover(_ samples: [SparkSample], status: SparkStatus, minutes: Int = 30,
                          threeColumn: Bool = false) -> HoverCardPanel {
             let hover = HoverCardPanel()
@@ -1215,206 +1100,90 @@ private func checkStackedChart(
             let tile = hover.card.layout(width: hover.card.bounds.width, at: at(0)).tiles.last!
             return NSRect(x: tile.minX + 10, y: tile.minY + 50, width: tile.width - 20, height: 60)
         }
-        // Anchor the peak ring and latest dot away from -622.5s so neither overlaps the 2-hour transition column.
-        let mixedCleanSamples = [
-            SparkSample(at: at(-1200), value: SparkPoint(decode: 120)),
-            SparkSample(at: at(-1000), value: nil),
-            SparkSample(at: at(-645), value: point),
-            SparkSample(at: at(-630), value: SparkPoint(decode: 100)),
-            SparkSample(at: at(-615), value: SparkPoint(decode: 100)),
-            SparkSample(at: at(-600), value: point),
-            SparkSample(at: at(-300), value: nil),
-            SparkSample(at: at(0), value: SparkPoint(decode: 100))
-        ]
-        let decodePrefillSamples = [
-            SparkSample(at: at(-1200), value: SparkPoint(decode: 120)),
-            SparkSample(at: at(-1000), value: nil),
-            SparkSample(at: at(-645), value: SparkPoint(decode: 100)),
-            SparkSample(at: at(-630), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-            SparkSample(at: at(-615), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-            SparkSample(at: at(-600), value: SparkPoint(decode: 100)),
-            SparkSample(at: at(-300), value: nil),
-            SparkSample(at: at(0), value: SparkPoint(decode: 100))
-        ]
-        // 3-column 30-minute overview
-        do {
-            let cleanHover = sampleHover(mixedCleanSamples, status: now, minutes: 30, threeColumn: true)
-            let cleanPlot = overviewPlot(cleanHover)
-            let cleanImage = render(cleanHover.card, dark: dark)
-            let midX = cleanPlot.maxX - cleanPlot.width * 622.5 / 1800
-            let cleanMid = layerRows(cleanImage, column: midX, in: (cleanPlot.minY - 2)...(cleanPlot.maxY + 2))
-            check(cleanMid.amber.isEmpty && !cleanMid.green.isEmpty,
-                  "3-col 30m overview has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
-                  + "amber=\(cleanMid.amber.count) green=\(cleanMid.green.count)")
 
-            let prefillHover = sampleHover(decodePrefillSamples, status: now, minutes: 30, threeColumn: true)
-            let prefillPlot = overviewPlot(prefillHover)
-            let prefillImage = render(prefillHover.card, dark: dark)
-            let pMidX = prefillPlot.maxX - prefillPlot.width * 622.5 / 1800
-            let prefillMid = layerRows(prefillImage, column: pMidX, in: (prefillPlot.minY - 2)...(prefillPlot.maxY + 2))
-            check(prefillMid.green.isEmpty && !prefillMid.amber.isEmpty,
-                  "3-col 30m overview has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
-                  + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
-        }
-        // 2-hour zoom at 2x Retina across multiple fractional device-pixel offsets
-        do {
-            for shift in [0.0, -3.0, -6.0, -9.0, -12.0] {
-                let shiftedClean = mixedCleanSamples.map { SparkSample(at: $0.at.addingTimeInterval(shift), value: $0.value) }
-                let cleanHover = sampleHover(shiftedClean, status: now, minutes: 120)
-                cleanHover.card.zoomTo(.spark)
-                cleanHover.card.frame.size = cleanHover.card.fit(maxWidth: 644)
-                let cleanChart = cleanHover.card.zoomChart(.spark)
-                let cleanImage = render(cleanHover.card, dark: dark, scale: 2)
-                let cx0 = cleanChart.minX + 34, cx1 = cleanChart.maxX - 10
-                let cy0 = cleanChart.minY + 16, cy1 = cleanChart.maxY - 20
-                let midX = cx1 - (cx1 - cx0) * (622.5 - shift) / 7200
-                let cleanMid = layerRows(cleanImage, column: midX, in: (cy0 - 2)...(cy1 + 2))
-                check(cleanMid.amber.isEmpty && !cleanMid.green.isEmpty,
-                      "2h zoom at 2x (shift \(shift)s) has no amber bridging mixed->clean->clean->mixed (\(scheme)): "
-                      + "amber=\(cleanMid.amber.count) green=\(cleanMid.green.count)")
+        // Mixed traffic: one green decode series, no amber on the tile or the zoomed card.
+        let now = reading(0, decode: 29.9, prefill: 675.6, phase: "mixed", split: measured)
+        let steady = sampleHover((0..<20).map { SparkSample(at: at(Double($0 - 19) * 60), value: 29.9) }, status: now)
+        let tileImage = render(steady.card, dark: dark)
+        let (image, chart) = zoom(steady)
+        try write(image, name: "chart-mixed-\(scheme)", to: directory)
+        check(amber(tileImage) == 0 && amber(image) == 0,
+              "Mixed traffic draws no amber on the tile or zoom (\(scheme)): \(amber(tileImage)) \(amber(image))")
+        // The plot inside the chart: 34 left, 10 right, 16 above, 20 below; 40 tok/s tall here.
+        let x0 = chart.minX + 34, x1 = chart.maxX - 10, y0 = chart.minY + 16, y1 = chart.maxY - 20
+        func y(_ value: Double) -> CGFloat { y1 - (y1 - y0) * CGFloat(value / 40) }
+        check(near(steady.card.sparkPeak(now: at(0)), 29.9), "The ceiling covers the decode peak")
+        let column = layerRows(image, column: x1 - 100, in: y0...(y1 - 1))
+        check(column.green.count > 40 && column.amber.isEmpty && abs((column.green.min() ?? 0) - y(29.9)) < 2
+              && abs((column.green.max() ?? 0) - y1) < 2,
+              "The zoom fills green from zero up to the decode speed (\(scheme)): \(column.green.min() ?? 0) \(y(29.9))")
+        let figures = steady.card.sparkFigures(now: at(0))
+        check(figures?.peak == 29.9 && figures?.low == 29.9 && figures?.last == 29.9, "Peak, low and last are decode speed")
+        check(isGreen(pixel(image, x1, y(29.9))), "The latest dot sits on the decode line in green (\(scheme))")
 
-                let shiftedPrefill = decodePrefillSamples.map { SparkSample(at: $0.at.addingTimeInterval(shift), value: $0.value) }
-                let prefillHover = sampleHover(shiftedPrefill, status: now, minutes: 120)
-                prefillHover.card.zoomTo(.spark)
-                prefillHover.card.frame.size = prefillHover.card.fit(maxWidth: 644)
-                let prefillChart = prefillHover.card.zoomChart(.spark)
-                let prefillImage = render(prefillHover.card, dark: dark, scale: 2)
-                let px0 = prefillChart.minX + 34, px1 = prefillChart.maxX - 10
-                let py0 = prefillChart.minY + 16, py1 = prefillChart.maxY - 20
-                let pMidX = px1 - (px1 - px0) * (622.5 - shift) / 7200
-                let prefillMid = layerRows(prefillImage, column: pMidX, in: (py0 - 2)...(py1 + 2))
-                check(prefillMid.green.isEmpty && !prefillMid.amber.isEmpty,
-                      "2h zoom at 2x (shift \(shift)s) has no green baseline across decode->prefill->prefill->decode (\(scheme)): "
-                      + "amber=\(prefillMid.amber.count) green=\(prefillMid.green.count)")
-            }
-
-            // Isolated middle reading on 3-col 2-hour overview at 2x Retina is never erased by inward pixel snapping.
-            let isolatedMixed = [
-                SparkSample(at: at(-630), value: SparkPoint(decode: 90)),
-                SparkSample(at: at(-615), value: SparkPoint(decode: 90)),
-                SparkSample(at: at(-600), value: SparkPoint(decode: 40, prefill: 675.6, prefillImpact: 78.8)),
-                SparkSample(at: at(-585), value: SparkPoint(decode: 90)),
-                SparkSample(at: at(-570), value: SparkPoint(decode: 90))
-            ]
-            let isoMixedHover = sampleHover(isolatedMixed, status: now, minutes: 120, threeColumn: true)
-            let isoMixedPlot = overviewPlot(isoMixedHover)
-            let isoMixedImg = render(isoMixedHover.card, dark: dark, scale: 2)
-            let isoMixedX = isoMixedPlot.maxX - isoMixedPlot.width * 600 / 7200
-            let isoMixedAmber = stride(from: isoMixedX - 1, through: isoMixedX + 1, by: 0.5).reduce(0) { total, x in
-                total + layerRows(isoMixedImg, column: x, in: (isoMixedPlot.minY - 2)...(isoMixedPlot.maxY + 2)).amber.count
-            }
-            check(isoMixedAmber > 0,
-                  "3-col 2h overview at 2x preserves isolated middle mixed reading (\(scheme)): amber=\(isoMixedAmber)")
-
-            // Isolated middle 40 tok/s decode surrounded by 78.8 prefill at 15s spacing on 3-col 2h overview at 2x Retina
-            // stays clearly visible across 7 timestamp offsets (amber never paints over green).
-            for shift in [0.0, -2.0, -4.0, -6.0, -8.0, -10.0, -12.0] {
-                let isolatedDecode = [
-                    SparkSample(at: at(-630 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-615 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-600 + shift), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-585 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-570 + shift), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8))
-                ]
-                let isoDecHover = sampleHover(isolatedDecode, status: now, minutes: 120, threeColumn: true)
-                let isoDecPlot = overviewPlot(isoDecHover)
-                let isoDecImg = render(isoDecHover.card, dark: dark, scale: 2)
-                let isoDecX = isoDecPlot.maxX - isoDecPlot.width * (600 - shift) / 7200
-                let isoDecGreen = stride(from: isoDecX - 1, through: isoDecX + 1, by: 0.5).reduce(0) { total, x in
-                    total + layerRows(isoDecImg, column: x, in: (isoDecPlot.minY - 2)...(isoDecPlot.maxY + 2)).green.count
-                }
-                check(isoDecGreen > 0,
-                      "3-col 2h overview at 2x (shift \(shift)s) preserves isolated 40 tok/s decode over prefill (\(scheme)): green=\(isoDecGreen)")
+        // The legend starts well clear of the axis unit.
+        let busy = reading(0, decode: 0, prefill: 675.6, phase: "prefilling", split: measured)
+        let crowdedCard = sampleHover([SparkSample(at: at(-120), value: 108.7), SparkSample(at: at(-60), value: 29.9)],
+                                      status: busy)
+        let crowded = zoom(crowdedCard)
+        let paper = pixel(crowded.image, x0 + 60, y0 - 7)
+        let firstLegend = stride(from: x0 + 40, to: x1, by: 0.25).first { x in
+            stride(from: y0 - 11, to: y0 - 3, by: 0.25).contains { y in
+                abs(pixel(crowded.image, x, y).redComponent - paper.redComponent) > 0.1
             }
         }
+        check((firstLegend ?? 0) > x0 + 60, "The legend clears the tok/s label (\(scheme)): \(firstLegend ?? 0) \(x0)")
+        let legend = crowdedCard.card.sparkLastLegend(busy, figures: crowdedCard.card.sparkFigures(now: at(0)),
+                                                      live: false, now: at(0))
+        check(legend == "last \(SparkStatus.speedString(29.9)) · Busy", "The legend names the last decode (\(scheme)): \(legend ?? "nil")")
 
-        // Small-impact single mixed point (both historical and latest) preserves visible amber below green.
-        do {
-            let smallImpact = SparkPoint(decode: 60, prefill: 30, prefillImpact: 3.5)
-            let isolated = [
-                SparkSample(at: at(-600), value: smallImpact),
-                SparkSample(at: at(-500), value: nil),
-                SparkSample(at: at(0), value: SparkPoint(decode: 60))
-            ]
-            let singleHover = sampleHover(isolated, status: now, minutes: 30)
-            let tilePlot = overviewPlot(singleHover)
-            let tileImage = render(singleHover.card, dark: dark)
-            let tileX = tilePlot.maxX - tilePlot.width * 600 / 1800
-            let tileCol = layerRows(tileImage, column: tileX, in: (tilePlot.minY - 2)...(tilePlot.maxY + 2))
-            check(!tileCol.green.isEmpty && !tileCol.amber.isEmpty
-                  && (tileCol.amber.max() ?? 0) > (tileCol.green.max() ?? .greatestFiniteMagnitude),
-                  "Small-impact single mixed point shows amber below green on overview (\(scheme)): "
-                  + "amber=\(tileCol.amber.count) green=\(tileCol.green.count)")
-
-            let (singleZoom, singleChart) = zoom(singleHover)
-            let sx0 = singleChart.minX + 34, sx1 = singleChart.maxX - 10
-            let sy0 = singleChart.minY + 16, sy1 = singleChart.maxY - 20
-            let zoomX = sx1 - (sx1 - sx0) * 600 / 1800
-            let zoomCol = layerRows(singleZoom, column: zoomX, in: (sy0 - 2)...(sy1 + 2))
-            check(!zoomCol.green.isEmpty && !zoomCol.amber.isEmpty
-                  && (zoomCol.amber.max() ?? 0) > (zoomCol.green.max() ?? .greatestFiniteMagnitude),
-                  "Small-impact single mixed point shows amber below green on zoom (\(scheme)): "
-                  + "amber=\(zoomCol.amber.count) green=\(zoomCol.green.count)")
-
-            let latestSmall = [
-                SparkSample(at: at(-600), value: SparkPoint(decode: 300)),
-                SparkSample(at: at(-500), value: nil),
-                SparkSample(at: at(0), value: smallImpact)
-            ]
-            let latestHover = sampleHover(latestSmall, status: now, minutes: 30)
-            latestHover.card.zoomTo(.spark)
-            latestHover.card.frame.size = latestHover.card.fit(maxWidth: 644)
-            let latestChart = latestHover.card.zoomChart(.spark)
-            let latestZoom = render(latestHover.card, dark: dark, scale: 2)
-            let lx1 = latestChart.maxX - 10
-            let ly0 = latestChart.minY + 16, ly1 = latestChart.maxY - 20
-            let latestY = ly1 - (ly1 - ly0) * CGFloat(smallImpact.total / 360.0)
-            func latest(_ image: NSBitmapImageRep, around y: CGFloat) -> (amber: Int, green: Int) {
-                stride(from: lx1 - 10, through: lx1 + 2, by: 0.5).reduce((0, 0)) { total, x in
-                    let rows = layerRows(image, column: x, in: (y - 6)...(y + 1))
-                    return (total.0 + rows.amber.count, total.1 + rows.green.count)
-                }
-            }
-            let dotRows = latest(latestZoom, around: latestY + 3), baseRows = latest(latestZoom, around: ly1)
-            check(baseRows.amber > 0 && dotRows.green > 0,
-                  "Latest mixed marker keeps amber visible on the bottom under its green dot (\(scheme)): "
-                  + "amber=\(baseRows.amber) green=\(dotRows.green)")
-
-            // A decode and impact both too small to clear the dot still show amber beside it.
-            let tiny = [latestSmall[0], latestSmall[1],
-                        SparkSample(at: at(0), value: SparkPoint(decode: 2, prefill: 30, prefillImpact: 1.5))]
-            let tinyHover = sampleHover(tiny, status: now, minutes: 30)
-            tinyHover.card.zoomTo(.spark)
-            tinyHover.card.frame.size = tinyHover.card.fit(maxWidth: 644)
-            let tinyRows = latest(render(tinyHover.card, dark: dark, scale: 2), around: ly1)
-            check(tinyRows.amber > 4,
-                  "A tiny latest mixed reading keeps an amber mark beside its dot (\(scheme)): \(tinyRows.amber)")
-
-            // A high decode with tiny impact anchors its amber mark on the bottom boundary, not floating up by the decode dot.
-            let highDecodeTinyImpact = [latestSmall[0], latestSmall[1],
-                                        SparkSample(at: at(0), value: SparkPoint(decode: 60, prefill: 12, prefillImpact: 1.5))]
-            let highTinyHover = sampleHover(highDecodeTinyImpact, status: now, minutes: 30)
-            highTinyHover.card.zoomTo(.spark)
-            highTinyHover.card.frame.size = highTinyHover.card.fit(maxWidth: 644)
-            let highTinyImg = render(highTinyHover.card, dark: dark, scale: 2)
-            let highDotY = ly1 - (ly1 - ly0) * CGFloat(61.5 / 360.0)
-            let highBaseRows = latest(highTinyImg, around: ly1)
-            let highNearDotRows = latest(highTinyImg, around: highDotY + 3)
-            check(highBaseRows.amber > 4 && highNearDotRows.amber == 0,
-                  "Tiny impact under a high latest decode anchors amber at the bottom, not beside the decode dot (\(scheme)): "
-                  + "baseAmber=\(highBaseRows.amber) nearDotAmber=\(highNearDotRows.amber)")
+        // The device column an age lands in on a 2x overview plot, and the green rows in one such column.
+        func deviceColumn(_ plot: NSRect, age: Double) -> Int {
+            Int(floor((plot.maxX - plot.width * age / 7200) * 2))
         }
+        func greenRows(_ image: NSBitmapImageRep, _ plot: NSRect, column: Int) -> [CGFloat] {
+            layerRows(image, column: (CGFloat(column) + 0.5) / 2, in: (plot.minY - 2)...(plot.maxY + 1)).green
+        }
+
+        // Two readings on one device pixel: one green bar from zero to the peak, never their sum.
+        let collapsed = sampleHover([
+            SparkSample(at: at(-615), value: nil),
+            SparkSample(at: at(-608), value: 40),
+            SparkSample(at: at(-604), value: 80),
+            SparkSample(at: at(-585), value: nil)
+        ], status: now, minutes: 120, threeColumn: true)
+        let cPlot = overviewPlot(collapsed)
+        let cImage = render(collapsed.card, dark: dark, scale: 2)
+        let cColumn = deviceColumn(cPlot, age: 608)
+        let cRows = greenRows(cImage, cPlot, column: cColumn)
+        let cSides = [cColumn - 1, cColumn + 1].map { greenRows(cImage, cPlot, column: $0).count }
+        let cTop = cPlot.maxY - cPlot.height * (80 / 92.0)
+        check(cColumn == deviceColumn(cPlot, age: 604) && cSides == [0, 0]
+              && abs((cRows.min() ?? -99) - cTop) <= 1.5 && abs((cRows.max() ?? -99) - cPlot.maxY) <= 1.5,
+              "A collapsed column is one green peak bar (\(scheme)): \(cRows.min() ?? -1)...\(cRows.max() ?? -1) "
+              + "\(cTop) sides=\(cSides)")
+
+        // Readings closer than a stroke keep their own heights: the line never paints a low column up to its neighbor.
+        let denseSamples = (0...8).map { SparkSample(at: at(Double($0) * 15 - 610), value: $0 % 2 == 0 ? 70 : 10) }
+        let dense = sampleHover(denseSamples, status: now, minutes: 120, threeColumn: true)
+        let dPlot = overviewPlot(dense)
+        let dImage = render(dense.card, dark: dark, scale: 2)
+        let dColumns = Dictionary(grouping: denseSamples) { deviceColumn(dPlot, age: at(0).timeIntervalSince($0.at)) }
+        let lowColumns = dColumns.filter { $0.value.allSatisfy { $0.value == 10 } }.keys.sorted()
+        let lowTops = lowColumns.map { greenRows(dImage, dPlot, column: $0).min() ?? -99 }
+        let lowTop = dPlot.maxY - dPlot.height * (10 / 80.5)
+        check(!lowColumns.isEmpty && lowTops.allSatisfy { abs($0 - lowTop) <= 1.5 },
+              "Dense 70/10 readings leave the 10 tok/s columns at 10 (\(scheme)): \(lowTops) \(lowTop)")
 
         // Sharp zero ramps: only against a break, never at an open end, and never in the figures or tooltip.
         do {
-            let palette = DocksidePalette(dark: dark)
             func plotColumn(_ hover: HoverCardPanel, age: Double, minutes: Double) -> [CGFloat] {
                 let plot = overviewPlot(hover)
                 let x = plot.maxX - plot.width * age / (minutes * 60)
                 return layerRows(render(hover.card, dark: dark), column: x, in: (plot.minY - 2)...(plot.maxY + 2)).green
             }
             func run(_ ages: [Double], then tail: [Double] = [], status: SparkStatus) -> HoverCardPanel {
-                let samples = ages.map { SparkSample(at: at(-$0), value: SparkPoint(decode: 80)) }
+                let samples = ages.map { SparkSample(at: at(-$0), value: 80) }
                     + tail.map { SparkSample(at: at(-$0), value: nil) }
                 return sampleHover(samples, status: status, minutes: 15)
             }
@@ -1427,48 +1196,14 @@ private func checkStackedChart(
                   "A live run does not drop to zero; an ended or offline one does (\(scheme)): "
                   + "\(open.count) \(ended.count) \(offline.count)")
 
-            // Fresh live prefill-only samples (aged 30s and 15s) do NOT falsely ramp down to zero on overview or zoom.
-            let livePrefillStatus = reading(0, decode: 0, prefill: 675.6, phase: "prefilling", split: measured)
-            let prefillRun = [
-                SparkSample(at: at(-30), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                SparkSample(at: at(-15), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8))
-            ]
-            let livePrefillHover = sampleHover(prefillRun, status: livePrefillStatus, minutes: 15)
-            let lpPlot = overviewPlot(livePrefillHover)
-            let lpX = lpPlot.maxX - lpPlot.width * 11 / 900
-            let lpOverviewAmber = layerRows(render(livePrefillHover.card, dark: dark, scale: 2),
-                                            column: lpX, in: (lpPlot.minY - 2)...(lpPlot.maxY + 2)).amber
-            let (lpZoomImg, lpZoomChart) = zoom(livePrefillHover)
-            let lpzx0 = lpZoomChart.minX + 34, lpzx1 = lpZoomChart.maxX - 10
-            let lpzy0 = lpZoomChart.minY + 16, lpzy1 = lpZoomChart.maxY - 20
-            // Scan below the 8pt latest amber dot (at 78.8/100 height) down to baseline so the dot itself is excluded.
-            let lpDotY = lpzy1 - (lpzy1 - lpzy0) * CGFloat(78.8 / 100.0)
-            let lpZoomAmber = layerRows(lpZoomImg, column: lpzx1 - (lpzx1 - lpzx0) * 11 / 900,
-                                        in: (lpDotY + 10)...(lpzy1 - 1)).amber
-            let idlePrefillHover = sampleHover(prefillRun + [SparkSample(at: at(-5), value: nil)],
-                                               status: livePrefillStatus, minutes: 15)
-            let ipPlot = overviewPlot(idlePrefillHover)
-            let ipX = ipPlot.maxX - ipPlot.width * 11 / 900
-            let ipOverviewAmber = layerRows(render(idlePrefillHover.card, dark: dark, scale: 2),
-                                            column: ipX, in: (ipPlot.minY - 2)...(ipPlot.maxY + 2)).amber
-            let (ipZoomImg, ipZoomChart) = zoom(idlePrefillHover)
-            let ipzx0 = ipZoomChart.minX + 34, ipzx1 = ipZoomChart.maxX - 10
-            let ipzy0 = ipZoomChart.minY + 16, ipzy1 = ipZoomChart.maxY - 20
-            let ipDotY = ipzy1 - (ipzy1 - ipzy0) * CGFloat(78.8 / 100.0)
-            let ipZoomAmber = layerRows(ipZoomImg, column: ipzx1 - (ipzx1 - ipzx0) * 11 / 900,
-                                        in: (ipDotY + 10)...(ipzy1 - 1)).amber
-            check(lpOverviewAmber.isEmpty && lpZoomAmber.isEmpty && !ipOverviewAmber.isEmpty && !ipZoomAmber.isEmpty,
-                  "Live prefill-only run (30s, 15s) does not ramp to zero; an ended prefill run does (\(scheme)): "
-                  + "overview=\(lpOverviewAmber.count) zoom=\(lpZoomAmber.count) "
-                  + "endedOverview=\(ipOverviewAmber.count) endedZoom=\(ipZoomAmber.count)")
 
             // Two-hour 2x Retina chart with 80 tok/s readings aged 650, 591, 500, 420s (91s gap):
             // zero green/amber pixels at the gap midpoint AND zero pixels painted below baseline.
             let twoHourBreaks = [
-                SparkSample(at: at(-650), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-591), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-500), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-420), value: SparkPoint(decode: 80))
+                SparkSample(at: at(-650), value: 80),
+                SparkSample(at: at(-591), value: 80),
+                SparkSample(at: at(-500), value: 80),
+                SparkSample(at: at(-420), value: 80)
             ]
             for threeColumn in [true, false] {
                 let thHover = sampleHover(twoHourBreaks, status: now, minutes: 120, threeColumn: threeColumn)
@@ -1503,8 +1238,8 @@ private func checkStackedChart(
             // Explicit idle/nil timestamps 3s away from decode are never crossed by rising or falling ramps.
             let risingExplicit = sampleHover([
                 SparkSample(at: at(-890), value: nil),
-                SparkSample(at: at(-887), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-872), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-887), value: 80),
+                SparkSample(at: at(-872), value: 80),
                 SparkSample(at: at(-700), value: nil)
             ], status: now, minutes: 15)
             let rePlot = overviewPlot(risingExplicit)
@@ -1522,8 +1257,8 @@ private func checkStackedChart(
                   + "atGap=\(reAtGap.count) pastGap=\(rePastGap.count) edge=\(reEdge.count) decode=\(reDecode.count)")
 
             let fallingExplicit = sampleHover([
-                SparkSample(at: at(-315), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-300), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-315), value: 80),
+                SparkSample(at: at(-300), value: 80),
                 SparkSample(at: at(-297), value: nil)
             ], status: now, minutes: 15)
             let fePlot = overviewPlot(fallingExplicit)
@@ -1547,12 +1282,12 @@ private func checkStackedChart(
                   "A run already going at the left edge does not ramp there (\(scheme)): \(edge.min() ?? 0) \(plateau)")
 
             let breaks = sampleHover([
-                SparkSample(at: at(-700), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-591), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-650), value: SparkPoint(decode: 80))
+                SparkSample(at: at(-700), value: 80),
+                SparkSample(at: at(-591), value: 80),
+                SparkSample(at: at(-650), value: 80)
             ].sorted { $0.at < $1.at } + [
-                SparkSample(at: at(-500), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-420), value: SparkPoint(decode: 80))
+                SparkSample(at: at(-500), value: 80),
+                SparkSample(at: at(-420), value: 80)
             ], status: now, minutes: 30)
             let (breakImage, breakChart) = zoom(breaks)
             try write(breakImage, name: "ramps-\(scheme)", to: URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -1571,9 +1306,9 @@ private func checkStackedChart(
             check(breaks.card.sparkFigures(now: at(0))?.low == 80, "Zero ramps never reach the low (\(scheme))")
 
             let idle = sampleHover([
-                SparkSample(at: at(-700), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-700), value: 80),
                 SparkSample(at: at(-600), value: nil),
-                SparkSample(at: at(-500), value: SparkPoint(decode: 80))
+                SparkSample(at: at(-500), value: 80)
             ], status: now, minutes: 30)
             let (_, idleChart) = zoom(idle)
             let ix0 = idleChart.minX + 34, ix1 = idleChart.maxX - 10
@@ -1583,115 +1318,19 @@ private func checkStackedChart(
             check(tip?.lines.contains { $0.text == "No speed reading" } == true && tip?.dots.isEmpty == true,
                   "Hovering an idle break reports no speed (\(scheme))")
 
-            // Blocker 1 R2: explicit idle gaps 15s on each side of a single reading on 3-col 2h overview at 2x
-            // never erase decode, prefill-only, or mixed readings.
-            for (kind, sample, wantGreen, wantAmber) in [
-                ("decode", SparkPoint(decode: 40), true, false),
-                ("prefill", SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8), false, true),
-                ("mixed", SparkPoint(decode: 40, prefill: 675.6, prefillImpact: 78.8), true, true)
-            ] {
-                let boxed = sampleHover([
-                    SparkSample(at: at(-615), value: nil),
-                    SparkSample(at: at(-600), value: sample),
-                    SparkSample(at: at(-585), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let boxPlot = overviewPlot(boxed)
-                let boxImg = render(boxed.card, dark: dark, scale: 2)
-                let boxX = boxPlot.maxX - boxPlot.width * 600 / 7200
-                var gCount = 0, aCount = 0
-                for x in stride(from: boxX - 1.5, through: boxX + 1.5, by: 0.5) {
-                    let cols = layerRows(boxImg, column: x, in: (boxPlot.minY - 2)...(boxPlot.maxY + 1))
-                    gCount += cols.green.count
-                    aCount += cols.amber.count
-                }
-                check((!wantGreen || gCount > 0) && (!wantAmber || aCount > 0),
-                      "3-col 2h overview at 2x preserves idle-bracketed \(kind) reading (\(scheme)): "
-                      + "green=\(gCount) amber=\(aCount)")
+            // An idle gap on each side of a single reading on the 2-hour overview never erases it.
+            let boxed = sampleHover([
+                SparkSample(at: at(-615), value: nil),
+                SparkSample(at: at(-600), value: 40),
+                SparkSample(at: at(-585), value: nil)
+            ], status: now, minutes: 120, threeColumn: true)
+            let boxPlot = overviewPlot(boxed)
+            let boxImg = render(boxed.card, dark: dark, scale: 2)
+            let boxX = boxPlot.maxX - boxPlot.width * 600 / 7200
+            let boxGreen = stride(from: boxX - 1.5, through: boxX + 1.5, by: 0.5).reduce(0) { total, x in
+                total + layerRows(boxImg, column: x, in: (boxPlot.minY - 2)...(boxPlot.maxY + 1)).green.count
             }
-
-            // Adjacent isolated readings: colliding sub-pixel readings aggregate at their true timestamp without
-            // overwriting either color, while readings >= 2 device pixels apart keep a real empty separator column.
-            for (label, firstPt, secondPt) in [
-                ("decode-then-prefill", SparkPoint(decode: 40), SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                ("prefill-then-decode", SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8), SparkPoint(decode: 40))
-            ] {
-                let adj = sampleHover([
-                    SparkSample(at: at(-615), value: nil),
-                    SparkSample(at: at(-600), value: firstPt),
-                    SparkSample(at: at(-592.5), value: nil),
-                    SparkSample(at: at(-585), value: secondPt),
-                    SparkSample(at: at(-570), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let adjPlot = overviewPlot(adj)
-                let adjImg = render(adj.card, dark: dark, scale: 2)
-                let baseX = adjPlot.maxX - adjPlot.width * 600 / 7200
-                var gCols: [CGFloat] = [], aCols: [CGFloat] = []
-                for x in stride(from: baseX - 1.0, through: baseX + 2.0, by: 0.5) {
-                    let cols = layerRows(adjImg, column: x, in: (adjPlot.minY - 2)...(adjPlot.maxY + 1))
-                    if !cols.green.isEmpty { gCols.append(x) }
-                    if !cols.amber.isEmpty { aCols.append(x) }
-                }
-                check(!gCols.isEmpty && !aCols.isEmpty,
-                      "3-col 2h overview at 2x preserves both adjacent collapsed \(label) readings (\(scheme)): "
-                      + "greenCols=\(gCols) amberCols=\(aCols)")
-
-                let sepHover = sampleHover([
-                    SparkSample(at: at(-645), value: nil),
-                    SparkSample(at: at(-630), value: firstPt),
-                    SparkSample(at: at(-600), value: nil),
-                    SparkSample(at: at(-570), value: secondPt),
-                    SparkSample(at: at(-555), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let sepPlot = overviewPlot(sepHover)
-                let sepImg = render(sepHover.card, dark: dark, scale: 2)
-                let s0 = sepPlot.maxX - sepPlot.width * 630 / 7200
-                var sgCols: [CGFloat] = [], saCols: [CGFloat] = []
-                var emptyBetween = false
-                for x in stride(from: s0 - 1.0, through: s0 + 4.0, by: 0.5) {
-                    let cols = layerRows(sepImg, column: x, in: (sepPlot.minY - 2)...(sepPlot.maxY + 1))
-                    if !cols.green.isEmpty { sgCols.append(x) }
-                    if !cols.amber.isEmpty { saCols.append(x) }
-                }
-                if let gMax = sgCols.max(), let gMin = sgCols.min(), let aMax = saCols.max(), let aMin = saCols.min() {
-                    let lo = min(gMax, aMax), hi = max(gMin, aMin)
-                    for x in stride(from: lo + 0.5, through: hi - 0.5, by: 0.5) {
-                        let cols = layerRows(sepImg, column: x, in: (sepPlot.minY - 2)...(sepPlot.maxY + 1))
-                        if cols.green.isEmpty && cols.amber.isEmpty { emptyBetween = true }
-                    }
-                }
-                check(!sgCols.isEmpty && !saCols.isEmpty && emptyBetween,
-                      "3-col 2h overview at 2x keeps an empty separator column between separated \(label) (\(scheme)): "
-                      + "greenCols=\(sgCols) amberCols=\(saCols) empty=\(emptyBetween)")
-            }
-
-            // Blocker 1 R4 + R5 + R6: seven alternating isolated readings near the right edge preserve all 7 ordered
-            // columns at their true timestamps without erasing earlier history.
-            for (label, withInitialIdle, ages) in [
-                ("with-initial-idle", true, [210.0, 180, 150, 120, 90, 60, 30]),
-                ("no-initial-idle", false, [195.0, 165, 135, 105, 75, 45, 15])
-            ] {
-                var group: [SparkSample] = []
-                if withInitialIdle { group.append(SparkSample(at: at(-(ages[0] + 15)), value: nil)) }
-                for (i, age) in ages.enumerated() {
-                    let pt = (i % 2 == 0) ? SparkPoint(decode: 40) : SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)
-                    group.append(SparkSample(at: at(-age), value: pt))
-                    group.append(SparkSample(at: at(-(age - 15)), value: nil))
-                }
-                let rgHover = sampleHover(group, status: now, minutes: 120, threeColumn: true)
-                let rgPlot = overviewPlot(rgHover)
-                let rgImg = render(rgHover.card, dark: dark, scale: 2)
-                var runs: [(kind: String, x: CGFloat)] = []
-                var lastKind = "empty"
-                for x in stride(from: rgPlot.maxX - 18, through: rgPlot.maxX, by: 0.5) {
-                    let cols = layerRows(rgImg, column: x, in: (rgPlot.minY - 2)...(rgPlot.maxY + 1))
-                    let kind = !cols.green.isEmpty ? "G" : (!cols.amber.isEmpty ? "A" : "empty")
-                    if kind != "empty" && kind != lastKind { runs.append((kind, x)) }
-                    lastKind = kind
-                }
-                let expectedOrder = ["G", "A", "G", "A", "G", "A", "G"]
-                check(runs.map(\.kind) == expectedOrder,
-                      "Right-edge crowded readings (\(label)) preserve all 7 ordered alternating columns (\(scheme)): \(runs)")
-            }
+            check(boxGreen > 0, "3-col 2h overview at 2x preserves an idle-bracketed reading (\(scheme)): \(boxGreen)")
 
             // Blocker 1 R6: nearly two hours of continuous decode followed by right-edge alternating idle/decode
             // preserves the full two-hour curve across the plot instead of collapsing it to one column.
@@ -1699,15 +1338,15 @@ private func checkStackedChart(
                 var longHist: [SparkSample] = []
                 var age: Double = 7200
                 while age >= 90 {
-                    longHist.append(SparkSample(at: at(-age), value: SparkPoint(decode: 55)))
+                    longHist.append(SparkSample(at: at(-age), value: 55))
                     age -= 15
                 }
                 longHist.append(SparkSample(at: at(-75), value: nil))
-                longHist.append(SparkSample(at: at(-60), value: SparkPoint(decode: 55)))
+                longHist.append(SparkSample(at: at(-60), value: 55))
                 longHist.append(SparkSample(at: at(-45), value: nil))
-                longHist.append(SparkSample(at: at(-30), value: SparkPoint(decode: 55)))
+                longHist.append(SparkSample(at: at(-30), value: 55))
                 longHist.append(SparkSample(at: at(-15), value: nil))
-                longHist.append(SparkSample(at: at(0), value: SparkPoint(decode: 55)))
+                longHist.append(SparkSample(at: at(0), value: 55))
                 let lhHover = sampleHover(longHist, status: now, minutes: 120, threeColumn: true)
                 let lhPlot = overviewPlot(lhHover)
                 let lhImg = render(lhHover.card, dark: dark, scale: 2)
@@ -1723,50 +1362,16 @@ private func checkStackedChart(
                       + "painted=\(paintedCols)/\(totalCols)")
             }
 
-            // Blocker 2 R6 + R5: final color transitions survive at both 1x and 2x in both transition directions.
-            for scale in [1, 2] {
-                let step: CGFloat = 1.0 / CGFloat(scale)
-                for (label, leadPt, tailPt) in [
-                    ("prefill-to-decode", SparkPoint(decode: 0, prefill: 400, prefillImpact: 40), SparkPoint(decode: 40)),
-                    ("decode-to-prefill", SparkPoint(decode: 40), SparkPoint(decode: 0, prefill: 400, prefillImpact: 40))
-                ] {
-                    let edgeHover = sampleHover([
-                        SparkSample(at: at(-645), value: nil),
-                        SparkSample(at: at(-630), value: leadPt),
-                        SparkSample(at: at(-615), value: leadPt),
-                        SparkSample(at: at(-600), value: leadPt),
-                        SparkSample(at: at(-585), value: leadPt),
-                        SparkSample(at: at(-570), value: leadPt),
-                        SparkSample(at: at(-555), value: leadPt),
-                        SparkSample(at: at(-540), value: tailPt),
-                        SparkSample(at: at(-525), value: nil)
-                    ], status: now, minutes: 120, threeColumn: true)
-                    let ePlot = overviewPlot(edgeHover)
-                    let eImg = render(edgeHover.card, dark: dark, scale: scale)
-                    let xStart = ePlot.maxX - ePlot.width * 630 / 7200
-                    let xEnd = ePlot.maxX - ePlot.width * 525 / 7200
-                    var amberTotal = 0, greenTotal = 0
-                    for x in stride(from: xStart - 1, through: xEnd + 1, by: step) {
-                        let cols = layerRows(eImg, column: x, in: (ePlot.minY - 2)...(ePlot.maxY + 1))
-                        amberTotal += cols.amber.count
-                        greenTotal += cols.green.count
-                    }
-                    check(amberTotal > 0 && greenTotal > 0,
-                          "Final transition (\(label)) stays visible at \(scale)x (\(scheme)): "
-                          + "amber=\(amberTotal) green=\(greenTotal)")
-                }
-            }
-
             // Blocker 3 R6: 60 alternating isolated readings over 30m never drift into the following idle interval
             // on 1x zoom or 2x overview.
             do {
                 var dense: [SparkSample] = []
                 for idx in 0..<60 {
                     let age = 3600.0 - Double(idx) * 30.0
-                    dense.append(SparkSample(at: at(-age), value: SparkPoint(decode: 50)))
+                    dense.append(SparkSample(at: at(-age), value: 50))
                     dense.append(SparkSample(at: at(-(age - 15.0)), value: nil))
                 }
-                dense.append(SparkSample(at: at(0), value: SparkPoint(decode: 50)))
+                dense.append(SparkSample(at: at(0), value: 50))
                 let dZoom = sampleHover(dense, status: now, minutes: 120)
                 dZoom.card.zoomTo(.spark)
                 dZoom.card.frame.size = dZoom.card.fit(maxWidth: 644)
@@ -1814,67 +1419,20 @@ private func checkStackedChart(
                       + "expected=\(expectedOvCols.count) missing=\(missingOvCols.count) leaks=\(ovLeaks)")
             }
 
-            // Blocker 1 R7: 1x alternating decode 80 / impact 40 gives each column one drawing owner so collapsed
-            // green never erases amber in a shared column.
-            do {
-                let alt1x = sampleHover([
-                    SparkSample(at: at(-625), value: nil),
-                    SparkSample(at: at(-610), value: SparkPoint(decode: 80)),
-                    SparkSample(at: at(-595), value: SparkPoint(decode: 0, prefill: 400, prefillImpact: 40)),
-                    SparkSample(at: at(-580), value: SparkPoint(decode: 80)),
-                    SparkSample(at: at(-565), value: SparkPoint(decode: 0, prefill: 400, prefillImpact: 40)),
-                    SparkSample(at: at(-550), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let a1Plot = overviewPlot(alt1x)
-                let a1Img = render(alt1x.card, dark: dark, scale: 1)
-                let col580 = floor(a1Plot.maxX - a1Plot.width * 580 / 7200)
-                let cols580 = layerRows(a1Img, column: col580, in: (a1Plot.minY - 2)...(a1Plot.maxY + 1))
-                check(!cols580.amber.isEmpty && !cols580.green.isEmpty
-                      && (cols580.amber.max() ?? 0) > (cols580.green.min() ?? 0),
-                      "1x alternating decode/impact keeps both amber bottom and green top in shared column (\(scheme)): "
-                      + "amber=\(cols580.amber.count) green=\(cols580.green.count)")
-            }
-
-            // Blocker 2 R7 + P3 R8: pure prefill 78.8 + mixed (decode 10, impact 60) in one column keeps amber on
-            // bottom (0..60), green in its measured [60..70] band, and amber peak above (70..78.8).
-            do {
-                let mixCol = sampleHover([
-                    SparkSample(at: at(-555), value: nil),
-                    SparkSample(at: at(-540), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-525), value: SparkPoint(decode: 10, prefill: 500, prefillImpact: 60)),
-                    SparkSample(at: at(-510), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let mcPlot = overviewPlot(mixCol)
-                let mcImg = render(mixCol.card, dark: dark, scale: 2)
-                let exactCol = floor((mcPlot.maxX - mcPlot.width * 540 / 7200) * 2) / 2
-                let mcCols = layerRows(mcImg, column: exactCol, in: (mcPlot.minY - 2)...(mcPlot.maxY + 1))
-                let topScale = 78.8 * 1.15
-                let expGreenTop = mcPlot.maxY - mcPlot.height * (70.0 / topScale)
-                let expGreenBottom = mcPlot.maxY - mcPlot.height * (60.0 / topScale)
-                check(!mcCols.green.isEmpty && !mcCols.amber.isEmpty
-                      && abs((mcCols.green.min() ?? -99) - expGreenTop) <= 1.5
-                      && abs((mcCols.green.max() ?? -99) - expGreenBottom) <= 1.5
-                      && (mcCols.amber.max() ?? 0) > (mcCols.green.max() ?? 0)
-                      && (mcCols.amber.min() ?? 9999) < (mcCols.green.min() ?? 0),
-                      "Collapsed pure-prefill 78.8 + mixed 60/10 keeps measured green band [60..70] (\(scheme)): "
-                      + "green=\(mcCols.green.min() ?? -1)...\(mcCols.green.max() ?? -1) "
-                      + "exp=\(expGreenTop)...\(expGreenBottom)")
-            }
-
             // Blocker 1 R8: multi-sample explicit idle stretch (660..615s) keeps every explicit idle column empty
             // so the following segment's rising ramp never paints over idle readings.
             do {
                 let multiIdle = sampleHover([
-                    SparkSample(at: at(-690), value: SparkPoint(decode: 80)),
-                    SparkSample(at: at(-675), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-690), value: 80),
+                    SparkSample(at: at(-675), value: 80),
                     SparkSample(at: at(-660), value: nil),
                     SparkSample(at: at(-645), value: nil),
                     SparkSample(at: at(-630), value: nil),
                     SparkSample(at: at(-615), value: nil),
-                    SparkSample(at: at(-600), value: SparkPoint(decode: 80)),
-                    SparkSample(at: at(-585), value: SparkPoint(decode: 80)),
-                    SparkSample(at: at(-570), value: SparkPoint(decode: 80)),
-                    SparkSample(at: at(-555), value: SparkPoint(decode: 80)),
+                    SparkSample(at: at(-600), value: 80),
+                    SparkSample(at: at(-585), value: 80),
+                    SparkSample(at: at(-570), value: 80),
+                    SparkSample(at: at(-555), value: 80),
                     SparkSample(at: at(-540), value: nil)
                 ], status: now, minutes: 120, threeColumn: true)
                 let miPlot = overviewPlot(multiIdle)
@@ -1894,196 +1452,12 @@ private func checkStackedChart(
                       + "idlePaint=\(idlePaint) leftGreen=\(leftSegGreen) rightGreen=\(rightSegGreen)")
             }
 
-            // Blocker 1 R9: single mixed transition (550s decode 70/impact 10 -> 535..490s decode 10/impact 70)
-            // preserves exact measured green intervals at both endpoint columns without amber stroke bleed.
-            do {
-                let singleStep = sampleHover([
-                    SparkSample(at: at(-565), value: nil),
-                    SparkSample(at: at(-550), value: SparkPoint(decode: 70, prefill: 200, prefillImpact: 10)),
-                    SparkSample(at: at(-535), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
-                    SparkSample(at: at(-520), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
-                    SparkSample(at: at(-505), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
-                    SparkSample(at: at(-490), value: SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)),
-                    SparkSample(at: at(-475), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let ssPlot = overviewPlot(singleStep)
-                let ssImg = render(singleStep.card, dark: dark, scale: 2)
-                let topScale = 80.0 * 1.15
-                let expTop80 = ssPlot.maxY - ssPlot.height * (80.0 / topScale)
-                let exp10 = ssPlot.maxY - ssPlot.height * (10.0 / topScale)
-                let exp70 = ssPlot.maxY - ssPlot.height * (70.0 / topScale)
-                let col550 = floor((ssPlot.maxX - ssPlot.width * 550 / 7200) * 2) / 2
-                let col535 = floor((ssPlot.maxX - ssPlot.width * 535 / 7200) * 2) / 2
-                let c550 = layerRows(ssImg, column: col550, in: (ssPlot.minY - 2)...(ssPlot.maxY + 1))
-                let c535 = layerRows(ssImg, column: col535, in: (ssPlot.minY - 2)...(ssPlot.maxY + 1))
-                check(!c550.green.isEmpty && !c550.amber.isEmpty
-                      && abs((c550.green.min() ?? -99) - expTop80) <= 1.5
-                      && abs((c550.green.max() ?? -99) - exp10) <= 1.5
-                      && !c535.green.isEmpty && !c535.amber.isEmpty
-                      && abs((c535.green.min() ?? -99) - expTop80) <= 1.5
-                      && abs((c535.green.max() ?? -99) - exp70) <= 1.5,
-                      "Single mixed transition keeps exact [10..80] and [70..80] green bands at both endpoints (\(scheme)): "
-                      + "c550=\(c550.green.min() ?? -1)...\(c550.green.max() ?? -1) "
-                      + "c535=\(c535.green.min() ?? -1)...\(c535.green.max() ?? -1)")
-            }
-
-            // Blocker 2 R8: dense alternating mixed readings A(decode 70, impact 10) / B(decode 10, impact 70)
-            // every 15s (610..490s) preserve the full [10..80] green interval at the exact 550s column.
-            do {
-                var denseMix: [SparkSample] = [SparkSample(at: at(-625), value: nil)]
-                var idx = 0
-                var age: Double = 610
-                while age >= 490 {
-                    let pt = (idx % 2 == 0)
-                        ? SparkPoint(decode: 70, prefill: 200, prefillImpact: 10)
-                        : SparkPoint(decode: 10, prefill: 700, prefillImpact: 70)
-                    denseMix.append(SparkSample(at: at(-age), value: pt))
-                    age -= 15
-                    idx += 1
-                }
-                denseMix.append(SparkSample(at: at(-475), value: nil))
-                let dmHover = sampleHover(denseMix, status: now, minutes: 120, threeColumn: true)
-                let dmPlot = overviewPlot(dmHover)
-                let dmImg = render(dmHover.card, dark: dark, scale: 2)
-                let col550 = floor((dmPlot.maxX - dmPlot.width * 550 / 7200) * 2) / 2
-                let c550 = layerRows(dmImg, column: col550, in: (dmPlot.minY - 2)...(dmPlot.maxY + 1))
-                let topScale = 80.0 * 1.15
-                let expGreenTop = dmPlot.maxY - dmPlot.height * (80.0 / topScale)
-                let expGreenBottom = dmPlot.maxY - dmPlot.height * (10.0 / topScale)
-                check(!c550.green.isEmpty && !c550.amber.isEmpty
-                      && abs((c550.green.min() ?? -99) - expGreenTop) <= 1.5
-                      && abs((c550.green.max() ?? -99) - expGreenBottom) <= 1.5
-                      && (c550.amber.max() ?? 0) > (c550.green.max() ?? 0),
-                      "Dense alternating mixed readings preserve full [10..80] green interval at 550s (\(scheme)): "
-                      + "green=\(c550.green.min() ?? -1)...\(c550.green.max() ?? -1) "
-                      + "exp=\(expGreenTop)...\(expGreenBottom)")
-            }
-
-            // Blocker 3 R7: dense alternating pure decode 40 / pure prefill 78.8 every 15s (610..310s) at 2x
-            // aggregates per column so 1.65pt amber strokes never hide interior decode columns (including 550s).
-            do {
-                var denseAlt: [SparkSample] = [SparkSample(at: at(-625), value: nil)]
-                var idx = 0
-                var age: Double = 610
-                while age >= 310 {
-                    let pt = (idx % 2 == 0)
-                        ? SparkPoint(decode: 40)
-                        : SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)
-                    denseAlt.append(SparkSample(at: at(-age), value: pt))
-                    age -= 15
-                    idx += 1
-                }
-                denseAlt.append(SparkSample(at: at(-295), value: nil))
-                let daHover = sampleHover(denseAlt, status: now, minutes: 120, threeColumn: true)
-                let daPlot = overviewPlot(daHover)
-                let daImg = render(daHover.card, dark: dark, scale: 2)
-                let col550 = floor((daPlot.maxX - daPlot.width * 550 / 7200) * 2) / 2
-                let c550 = layerRows(daImg, column: col550, in: (daPlot.minY - 2)...(daPlot.maxY + 1))
-                var interiorGreenCols = 0, interiorAmberCols = 0
-                let x610 = floor((daPlot.maxX - daPlot.width * 610 / 7200) * 2) / 2
-                let x310 = floor((daPlot.maxX - daPlot.width * 310 / 7200) * 2) / 2
-                for x in stride(from: x610, through: x310, by: 0.5) {
-                    let cols = layerRows(daImg, column: x, in: (daPlot.minY - 2)...(daPlot.maxY + 1))
-                    if !cols.green.isEmpty { interiorGreenCols += 1 }
-                    if !cols.amber.isEmpty { interiorAmberCols += 1 }
-                }
-                check(!c550.green.isEmpty && interiorGreenCols >= 8 && interiorAmberCols >= 8,
-                      "Dense alternating 15s decode/prefill preserves interior decode including 550s column (\(scheme)): "
-                      + "col550Green=\(c550.green.count) greenCols=\(interiorGreenCols) amberCols=\(interiorAmberCols)")
-            }
-
-            // Blocker 3 R4 + Blocker 4 R5 + P3 R6/R7: collapsed heterogeneous readings respect true heights in the
-            // exact target column alone without summing maxima or inflating tiny decode to another reading's tall peak.
-            do {
-                let noSum = sampleHover([
-                    SparkSample(at: at(-615), value: nil),
-                    SparkSample(at: at(-600), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-585), value: nil),
-                    SparkSample(at: at(-570), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-555), value: nil),
-                    SparkSample(at: at(-540), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-525), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-510), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let nsPlot = overviewPlot(noSum)
-                let nsImg = render(noSum.card, dark: dark, scale: 2)
-                let xTarget = floor((nsPlot.maxX - nsPlot.width * 540 / 7200) * 2) / 2
-                let expectedTop = nsPlot.maxY - nsPlot.height * (78.8 / (78.8 * 1.15))
-                let cols = layerRows(nsImg, column: xTarget, in: (nsPlot.minY - 1)...(nsPlot.maxY + 1))
-                let allTarget = cols.amber + cols.green
-                check(!cols.amber.isEmpty && !cols.green.isEmpty && (allTarget.min() ?? 0) >= expectedTop - 1.5,
-                      "Collapsed heterogeneous exact target column shows both layers within true peak ceiling (\(scheme)): "
-                      + "amber=\(cols.amber.count) green=\(cols.green.count) minY=\(allTarget.min() ?? -1) expectedTop=\(expectedTop)")
-
-                // 540s pure prefill 78.8 + 525s mixed (decode 1, impact 1) keeps amber dominant, not 102px green.
-                let dominated = sampleHover([
-                    SparkSample(at: at(-555), value: nil),
-                    SparkSample(at: at(-540), value: SparkPoint(decode: 0, prefill: 675.6, prefillImpact: 78.8)),
-                    SparkSample(at: at(-525), value: SparkPoint(decode: 1, prefill: 20, prefillImpact: 1)),
-                    SparkSample(at: at(-510), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let domPlot = overviewPlot(dominated)
-                let domImg = render(dominated.card, dark: dark, scale: 2)
-                let dx0 = domPlot.maxX - domPlot.width * 540 / 7200
-                var domAmber = 0, domGreen = 0
-                for x in stride(from: dx0 - 1, through: dx0 + 3, by: 0.5) {
-                    let cols = layerRows(domImg, column: x, in: (domPlot.minY - 1)...(domPlot.maxY + 1))
-                    domAmber += cols.amber.count
-                    domGreen += cols.green.count
-                }
-                check(domAmber > domGreen * 4 && domGreen > 0,
-                      "Collapsed 78.8 prefill + 1/1 mixed keeps amber dominant and green tiny (\(scheme)): "
-                      + "amber=\(domAmber) green=\(domGreen)")
-
-                // Separate pure prefill 1 and pure decode 1 on a 40-scaled chart both stay visible.
-                let equalTiny = sampleHover([
-                    SparkSample(at: at(-700), value: SparkPoint(decode: 40)),
-                    SparkSample(at: at(-555), value: nil),
-                    SparkSample(at: at(-540), value: SparkPoint(decode: 0, prefill: 20, prefillImpact: 1)),
-                    SparkSample(at: at(-525), value: SparkPoint(decode: 1)),
-                    SparkSample(at: at(-510), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let eqPlot = overviewPlot(equalTiny)
-                let eqImg = render(equalTiny.card, dark: dark, scale: 2)
-                let ex0 = eqPlot.maxX - eqPlot.width * 540 / 7200
-                var eqAmber = 0, eqGreen = 0
-                for x in stride(from: ex0 - 1, through: ex0 + 3, by: 0.5) {
-                    let cols = layerRows(eqImg, column: x, in: (eqPlot.minY - 1)...(eqPlot.maxY + 1))
-                    eqAmber += cols.amber.count
-                    eqGreen += cols.green.count
-                }
-                check(eqAmber > 0 && eqGreen > 0,
-                      "Collapsed equal tiny pure prefill 1 + pure decode 1 both remain visible (\(scheme)): "
-                      + "amber=\(eqAmber) green=\(eqGreen)")
-            }
-
-            // P3 R4: collapsed mixed reading with decode 80 and prefill 1 preserves visible amber below green.
-            do {
-                let tinyMix = sampleHover([
-                    SparkSample(at: at(-615), value: nil),
-                    SparkSample(at: at(-600), value: SparkPoint(decode: 80, prefill: 20, prefillImpact: 1)),
-                    SparkSample(at: at(-585), value: nil)
-                ], status: now, minutes: 120, threeColumn: true)
-                let tmPlot = overviewPlot(tinyMix)
-                let tmImg = render(tinyMix.card, dark: dark, scale: 2)
-                let x0 = tmPlot.maxX - tmPlot.width * 600 / 7200
-                var amberPx = 0, greenPx = 0
-                for x in stride(from: x0 - 1, through: x0 + 1, by: 0.5) {
-                    let cols = layerRows(tmImg, column: x, in: (tmPlot.minY - 2)...(tmPlot.maxY + 1))
-                    amberPx += cols.amber.count
-                    greenPx += cols.green.count
-                }
-                check(amberPx > 0 && greenPx > 0,
-                      "Collapsed mixed decode 80 / prefill 1 preserves visible amber below green (\(scheme)): "
-                      + "amber=\(amberPx) green=\(greenPx)")
-            }
-
             // Blocker 2 R2: a cached live reading at age 30s stays live through SparkStatus.speedSampleAge (60s)
             // and does not falsely close with a ramp down to zero.
             let fresh30 = reading(-30, decode: 80, prefill: 0, phase: "decoding", split: measured)
             let fresh30Hover = sampleHover([
-                SparkSample(at: at(-60), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-30), value: SparkPoint(decode: 80))
+                SparkSample(at: at(-60), value: 80),
+                SparkSample(at: at(-30), value: 80)
             ], status: fresh30, minutes: 15)
             let f30Plot = overviewPlot(fresh30Hover)
             let f30Overview = render(fresh30Hover.card, dark: dark, scale: 2)
@@ -2098,52 +1472,16 @@ private func checkStackedChart(
                                         in: (fy0 + (fy1 - fy0) * 0.45)...(fy1 + 1)).green
             check(after30Zoom.isEmpty,
                   "Live reading at 30s stays open on zoom without a false closing ramp (\(scheme)): after=\(after30Zoom.count)")
-
-            // Blocker 3 R2: scrubbing a low-decode mixed reading keeps both green and amber dots visibly distinct
-            // and outside the tooltip bounds.
-            let lowMix = SparkPoint(decode: 1, prefill: 675.6, prefillImpact: 78.8)
-            let lowHover = sampleHover([
-                SparkSample(at: at(-600), value: SparkPoint(decode: 160)),
-                SparkSample(at: at(-300), value: lowMix)
-            ], status: now, minutes: 15)
-            lowHover.card.zoomTo(.spark)
-            lowHover.card.frame.size = lowHover.card.fit(maxWidth: 644)
-            let lowChart = lowHover.card.zoomChart(.spark)
-            let lx0 = lowChart.minX + 34, lx1 = lowChart.maxX - 10
-            let lowPt = NSPoint(x: lx1 - (lx1 - lx0) * 300 / 900, y: lowChart.midY)
-            let lowTip = lowHover.card.sparkScrub(now, figures: lowHover.card.sparkFigures(now: at(0)),
-                                                  in: lowChart, at: lowPt, now: at(0), palette: palette)
-            check(lowTip != nil && lowTip!.dots.count == 2, "Low-decode mixed scrub returns both dots (\(scheme))")
-            if let lowTip {
-                let sep = hypot(lowTip.dots[0].point.x - lowTip.dots[1].point.x,
-                                lowTip.dots[0].point.y - lowTip.dots[1].point.y)
-                check(sep >= 6.5, "Low-decode mixed scrub dots stay separated (\(scheme)): sep=\(sep)")
-                let tipFrame = chartTooltipFrame(lowTip.lines, at: lowTip.x,
-                                                 avoiding: lowHover.card.scrubAvoidRange(lowTip),
-                                                 avoidingY: lowHover.card.scrubAvoidYRange(lowTip), in: lowChart)
-                for dot in lowTip.dots {
-                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
-                    check(!tipFrame.intersects(dotRect),
-                          "Low-decode mixed tooltip \(tipFrame) clears separated dot \(dotRect) (\(scheme))")
-                }
-                lowHover.card.scrub = lowPt
-                let lowRendered = render(lowHover.card, dark: dark, scale: 2)
-                let gColor = pixel(lowRendered, lowTip.dots[0].point.x, lowTip.dots[0].point.y)
-                let aColor = pixel(lowRendered, lowTip.dots[1].point.x, lowTip.dots[1].point.y)
-                check(gColor.greenComponent > gColor.redComponent + 0.1
-                      && aColor.redComponent > aColor.greenComponent + 0.1,
-                      "Low-decode mixed scrub keeps both dot centers visible (\(scheme)): green=\(gColor) amber=\(aColor)")
-            }
         }
 
         // 90-second segment boundary (gapAfter = 90): 90s stays connected, 91s breaks cleanly.
         do {
             let boundary = [
-                SparkSample(at: at(-990), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-900), value: SparkPoint(decode: 80)),
+                SparkSample(at: at(-990), value: 80),
+                SparkSample(at: at(-900), value: 80),
                 SparkSample(at: at(-700), value: nil),
-                SparkSample(at: at(-591), value: SparkPoint(decode: 80)),
-                SparkSample(at: at(-500), value: SparkPoint(decode: 80))
+                SparkSample(at: at(-591), value: 80),
+                SparkSample(at: at(-500), value: 80)
             ]
             let gapHover = sampleHover(boundary, status: now, minutes: 30)
             let (gapImage, gapChart) = zoom(gapHover)
@@ -2158,124 +1496,35 @@ private func checkStackedChart(
                   + "90s=\(connectedCol.green.count) 91s=\(brokenCol.green.count)")
         }
 
-        // Rendered scrub at 16m30s ago keeps both the amber and green dots uncovered by the tooltip.
-        do {
-            let scrubSamples = [
-                SparkSample(at: at(-1740), value: point),
-                SparkSample(at: at(-990), value: point),
-                SparkSample(at: at(-900), value: point),
-                SparkSample(at: at(-60), value: point),
-                SparkSample(at: at(0), value: point)
-            ]
-            let scrubHover = sampleHover(scrubSamples, status: now, minutes: 30)
-            scrubHover.card.zoomTo(.spark)
-            scrubHover.card.frame.size = scrubHover.card.fit(maxWidth: 644)
-            let scrubChart = scrubHover.card.zoomChart(.spark)
-            let sx0 = scrubChart.minX + 34, sx1 = scrubChart.maxX - 10
-            let palette = DocksidePalette(dark: dark)
-            let figures = scrubHover.card.sparkFigures(now: at(0))
-            for age in [1740.0, 990.0, 900.0, 60.0, 0.0] {
-                let hoverPt = NSPoint(x: sx1 - (sx1 - sx0) * CGFloat(age / 1800), y: scrubChart.midY)
-                let tip = scrubHover.card.sparkScrub(now, figures: figures, in: scrubChart, at: hoverPt,
-                                                     now: at(0), palette: palette)
-                check(tip != nil && tip!.dots.count == 2, "Mixed scrub at age \(age) produces both dots")
-                if let tip {
-                    let frame = chartTooltipFrame(tip.lines, at: tip.x,
-                                                  avoiding: scrubHover.card.scrubAvoidRange(tip), in: scrubChart)
-                    for dot in tip.dots {
-                        let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
-                        check(!frame.intersects(dotRect),
-                              "Tooltip frame \(frame) clears scrub dot \(dotRect) at age \(age) (\(scheme))")
-                    }
-                    if age == 990 {
-                        scrubHover.card.scrub = hoverPt
-                        let rendered = render(scrubHover.card, dark: dark)
-                        let greenDot = pixel(rendered, tip.dots[0].point.x, tip.dots[0].point.y)
-                        let amberDot = pixel(rendered, tip.dots[1].point.x, tip.dots[1].point.y)
-                        check(greenDot.greenComponent > greenDot.redComponent + 0.1
-                              && amberDot.redComponent > amberDot.greenComponent + 0.1,
-                              "Rendered tooltip at 16m30s leaves green and amber dots visible (\(scheme)): "
-                              + "green=\(greenDot) amber=\(amberDot)")
-                    }
-                }
-            }
-            // Offset pointer on the narrowest (15m) window still clears offset scrub dots.
-            scrubHover.card.sparkMinutes = 15
-            let narrowHover = NSPoint(x: sx1 - (sx1 - sx0) * CGFloat(40.0 / 900), y: scrubChart.midY)
-            let narrowTip = scrubHover.card.sparkScrub(now, figures: scrubHover.card.sparkFigures(now: at(0)),
-                                                       in: scrubChart, at: narrowHover, now: at(0), palette: palette)
-            check(narrowTip != nil && narrowTip!.dots.count == 2,
-                  "15m offset scrub returns a nonempty tooltip with both dots (\(scheme))")
-            if let narrowTip {
-                let frame = chartTooltipFrame(narrowTip.lines, at: narrowTip.x,
-                                              avoiding: scrubHover.card.scrubAvoidRange(narrowTip),
-                                              avoidingY: scrubHover.card.scrubAvoidYRange(narrowTip), in: scrubChart)
-                for dot in narrowTip.dots {
-                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
-                    check(!frame.intersects(dotRect),
-                          "15m offset scrub tooltip \(frame) clears dot \(dotRect) (\(scheme))")
-                }
-            }
-            // Oversized 7-digit prefill/impact numbers with a 23s pointer offset still clear both dots.
-            let huge = SparkPoint(decode: 120_000, prefill: 762_000, prefillImpact: 266_700)
-            let hugeHover = sampleHover([SparkSample(at: at(-900), value: huge)], status: now, minutes: 30)
-            hugeHover.card.zoomTo(.spark)
-            hugeHover.card.frame.size = hugeHover.card.fit(maxWidth: 644)
-            let hugeChart = hugeHover.card.zoomChart(.spark)
-            let hx0 = hugeChart.minX + 34, hx1 = hugeChart.maxX - 10
-            let hugePt = NSPoint(x: hx1 - (hx1 - hx0) * CGFloat(877.0 / 1800), y: hugeChart.midY)
-            let hugeTip = hugeHover.card.sparkScrub(now, figures: hugeHover.card.sparkFigures(now: at(0)),
-                                                    in: hugeChart, at: hugePt, now: at(0), palette: palette)
-            check(hugeTip != nil && hugeTip!.dots.count == 2, "Huge-rate offset scrub produces both dots (\(scheme))")
-            if let hugeTip {
-                let frame = chartTooltipFrame(hugeTip.lines, at: hugeTip.x,
-                                              avoiding: hugeHover.card.scrubAvoidRange(hugeTip),
-                                              avoidingY: hugeHover.card.scrubAvoidYRange(hugeTip), in: hugeChart)
-                for dot in hugeTip.dots {
-                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
-                    check(!frame.intersects(dotRect),
-                          "Oversized tooltip \(frame) clears scrub dot \(dotRect) (\(scheme))")
-                }
-            }
-            // Extreme 1M rates on a 15m chart scrubbed at age 482s with a 9-row tooltip still clear both scrub dots.
-            let extremeStatus = reading(0, decode: 1_000_000, prefill: 1_000_000, phase: "mixed",
-                                        split: split(1_000_000, 1_000_000, 1_000_000, 35, 1_000_000, -10, 182_400))
-            let extremePoint = SparkPoint(decode: 1_000_000, prefill: 1_000_000, prefillImpact: 350_000)
-            let extremeHover = sampleHover([SparkSample(at: at(-482), value: extremePoint)],
-                                           status: extremeStatus, minutes: 15)
-            extremeHover.card.zoomTo(.spark)
-            extremeHover.card.frame.size = extremeHover.card.fit(maxWidth: 644)
-            let extremeChart = extremeHover.card.zoomChart(.spark)
-            let ex0 = extremeChart.minX + 34, ex1 = extremeChart.maxX - 10
-            let extremePt = NSPoint(x: ex1 - (ex1 - ex0) * CGFloat(482.0 / 900), y: extremeChart.midY)
-            let extremeTip = extremeHover.card.sparkScrub(extremeStatus,
-                                                          figures: extremeHover.card.sparkFigures(now: at(0)),
-                                                          in: extremeChart, at: extremePt, now: at(0), palette: palette)
-            check(extremeTip != nil && extremeTip!.dots.count == 2 && extremeTip!.lines.count >= 9,
-                  "1M-rate 15m scrub produces 9+ row tooltip with both dots (\(scheme)): "
-                  + "lines=\(extremeTip?.lines.count ?? 0) dots=\(extremeTip?.dots.count ?? 0)")
-            if let extremeTip {
-                let frame = chartTooltipFrame(extremeTip.lines, at: extremeTip.x,
-                                              avoiding: extremeHover.card.scrubAvoidRange(extremeTip),
-                                              avoidingY: extremeHover.card.scrubAvoidYRange(extremeTip), in: extremeChart)
-                for dot in extremeTip.dots {
-                    let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
-                    check(!frame.intersects(dotRect),
-                          "1M-rate 9-row tooltip \(frame) clears scrub dot \(dotRect) at age 482s (\(scheme))")
-                }
-                extremeHover.card.scrub = extremePt
-                let extremeRendered = render(extremeHover.card, dark: dark)
-                let exGreen = pixel(extremeRendered, extremeTip.dots[0].point.x, extremeTip.dots[0].point.y)
-                let exAmber = pixel(extremeRendered, extremeTip.dots[1].point.x, extremeTip.dots[1].point.y)
-                check(exGreen.greenComponent > exGreen.redComponent + 0.1
-                      && exAmber.redComponent > exAmber.greenComponent + 0.1,
-                      "Rendered 1M-rate tooltip at 482s leaves both dots visible (\(scheme)): "
-                      + "green=\(exGreen) amber=\(exAmber)")
+        // Scrubbing gives one green dot the tooltip never covers, at ordinary and extreme speeds.
+        for (rate, ages, minutes) in [(29.9, [1740.0, 990, 900, 60, 0], 30), (1_000_000.0, [482.0], 15)] {
+            let status = reading(0, decode: rate, prefill: rate, phase: "mixed", split: measured)
+            let hover = sampleHover(ages.sorted(by: >).map { SparkSample(at: at(-$0), value: rate) }, status: status,
+                                    minutes: minutes)
+            let (_, chart) = zoom(hover)
+            let x0 = chart.minX + 34, x1 = chart.maxX - 10
+            for age in ages {
+                let point = NSPoint(x: x1 - (x1 - x0) * CGFloat(age / Double(minutes * 60)), y: chart.midY)
+                let tip = hover.card.sparkScrub(status, figures: hover.card.sparkFigures(now: at(0)), in: chart,
+                                                at: point, now: at(0), palette: palette)
+                check(tip?.dots.count == 1
+                      && tip?.lines.contains { $0.label.contains("Prefill") || $0.label.contains("Impact") } == false,
+                      "Scrub at \(age)s has one decode dot and no prefill row (\(scheme))")
+                guard let tip, let dot = tip.dots.first else { continue }
+                let frame = chartTooltipFrame(tip.lines, at: tip.x, avoiding: hover.card.scrubAvoidRange(tip),
+                                              avoidingY: hover.card.scrubAvoidYRange(tip), in: chart)
+                let dotRect = NSRect(x: dot.point.x - 3.5, y: dot.point.y - 3.5, width: 7, height: 7)
+                check(!frame.intersects(dotRect), "Tooltip \(frame) clears the scrub dot \(dotRect) (\(scheme))")
+                hover.card.scrub = point
+                let rendered = render(hover.card, dark: dark)
+                check(isGreen(pixel(rendered, dot.point.x, dot.point.y)) && amber(rendered) == 0,
+                      "The rendered scrub dot is green with no amber (\(scheme), \(age)s)")
+                hover.card.scrub = nil
             }
         }
     }
 
-    // Tooltips: clean, mixed, prefill alone, a gap, and expired samples outside the visible window.
+    // Tooltips: decoding, mixed, busy, a gap, and expired samples outside the visible window.
     let tips = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { tips.stop() }
     let card = tips.checkCard
@@ -2286,7 +1535,7 @@ private func checkStackedChart(
         tips.updateSpark(reading(offset, decode: decode, prefill: prefill, phase: phase, split: measured), at: at(offset))
     }
     // Inject an expired sample directly in the card buffer to verify sparkScrub's own visible-window filter.
-    card.sparkSamples.insert(SparkSample(at: at(-1810), value: SparkPoint(decode: 95)), at: 0)
+    card.sparkSamples.insert(SparkSample(at: at(-1810), value: 95), at: 0)
     card.sparkMinutes = 30
     card.zoomTo(.spark)
     card.frame.size = card.fit(maxWidth: 644)
@@ -2294,17 +1543,13 @@ private func checkStackedChart(
     func hover(_ age: Double) -> [String] {
         card.scrubLines(at: NSPoint(x: chart.maxX - 10 - (chart.width - 44) * age / 1800, y: chart.midY))
     }
-    let clean = hover(900), mixed = hover(600), alone = hover(300), gap = hover(120), expired = hover(1800)
-    check(clean.contains("Decode 108.7 tok/s") && !clean.contains { $0.hasPrefix("Prefill 6") },
-          "A clean sample's tooltip has decode only: \(clean)")
-    check(mixed.contains("Decode 29.9 tok/s") && mixed.contains("Prefill 675.6 tok/s")
-          && mixed.contains("Impact (est.) ~78.8 tok/s"),
-          "A mixed sample's tooltip splits prefill and estimated impact into two short rows: \(mixed)")
-    check(!alone.contains { $0.hasPrefix("Decode") } && alone.contains("Prefill 675.6 tok/s")
-          && alone.contains("Impact (est.) ~78.8 tok/s"),
-          "A prefill-only tooltip has no decode line: \(alone)")
-    check(gap.contains("No speed reading") && gap.contains { $0.hasPrefix("Avg decoding") }
-          && gap.contains { $0.hasPrefix("Prefill share") }, "A gap keeps the window lines below: \(gap)")
+    let clean = hover(900), mixed = hover(600), busy = hover(300), gap = hover(120), expired = hover(1800)
+    check(clean.contains("Decode 108.7 tok/s") && mixed.contains("Decode 29.9 tok/s"),
+          "Decoding and mixed tooltips give the decode speed: \(clean) \(mixed)")
+    check(busy.contains("No speed reading") && gap.contains("No speed reading")
+          && gap.contains { $0.hasPrefix("Avg decoding") }, "A busy or idle gap has no speed: \(busy) \(gap)")
+    check([clean, mixed, busy, gap].joined().allSatisfy { !$0.localizedCaseInsensitiveContains("prefill") },
+          "No tooltip mentions prefill")
     check(expired.contains("No speed reading"),
           "An expired sample outside the visible drawing window cannot be scrubbed: \(expired)")
 }
@@ -2391,15 +1636,14 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           "Decoding shows the active average, undimmed and without an age")
     let mixed = native(at: 15, waiting: 4, decode: 54, prefill: 742.9, phase: "mixed", average: 60, last: 60)
     check(mixed.isLiveDecoding(at: at(15)) && mixed.bubbleStateText(at: at(15)) == "Decoding"
-          && mixed.bubbleStateText(at: at(15), short: true) == "Decode" && mixed.effectivePhase(at: at(15))?.label == "Prefill-throttled",
-          "Mixed reads Decoding on the bubble, stays Prefill-throttled elsewhere and counts as decoding")
-    check(decoding.headline()?.label == "All-decode avg" && decoding.prefillDetails.isEmpty,
-          "A Ladder without the split fields labels its active average All-decode avg and adds no details")
+          && mixed.bubbleStateText(at: at(15), short: true) == "Decode" && mixed.effectivePhase(at: at(15))?.label == "Decoding",
+          "Mixed reads Decoding everywhere and counts as decoding")
+    check(decoding.headline()?.label == "Avg decoding", "The active average is labelled Avg decoding")
     let prefilling = native(at: 30, running: 2, decode: 0, prefill: 742.9, phase: "prefilling", average: 60, last: 60,
                             lastAt: 15)
-    check(!prefilling.isLiveDecoding(at: at(30)) && prefilling.bubbleStateText(at: at(30)) == "Prefilling · 15s"
+    check(!prefilling.isLiveDecoding(at: at(30)) && prefilling.bubbleStateText(at: at(30)) == "Busy · 15s"
           && prefilling.headline()?.value == 60 && prefilling.ageDate(of: prefilling.headline()!, at: at(30)) == at(15),
-          "Prefill-only is not decoding, and dates the average it keeps: \(prefilling.bubbleStateText(at: at(30)))")
+          "Busy before decode is not decoding, and dates the average it keeps: \(prefilling.bubbleStateText(at: at(30)))")
     let idle = native(at: 45, running: 0, waiting: 0, decode: 0, prefill: 0, phase: "idle", average: 60, last: 60,
                       lastAt: 15)
     check(!idle.isLiveDecoding(at: at(45)) && idle.headline()?.value == 60 && idle.bubbleStateText(at: at(45)) == "Idle · 30s",
@@ -2412,9 +1656,9 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           && carried.laneAverage == 15 && carried.bubbleStateText(at: at(4000)) == "Idle · 1h",
           "An emptied window shows the last average dimmed with its age: \(carried.bubbleStateText(at: at(4000)))")
     let carriedPrefill = native(at: 4000, decode: 0, prefill: 300, phase: "prefilling", average: nil, last: 60, lastAt: 15)
-    check(carriedPrefill.bubbleStateText(at: at(4000)) == "Prefilling · 1h"
-          && carriedPrefill.bubbleStateText(at: at(4000), short: true) == "Prefill · 1h",
-          "A carried average keeps its age while prefilling")
+    check(carriedPrefill.bubbleStateText(at: at(4000)) == "Busy · 1h"
+          && carriedPrefill.bubbleStateText(at: at(4000), short: true) == "Busy · 1h",
+          "A carried average keeps its age while busy")
     let carriedAfter = SparkStatus.updated(after: carried, previous: idle, at: at(4000))!
     check(carriedAfter.headline() == carried.headline() && carriedAfter.activeAvgTps == nil,
           "Dockside leaves a reachable native reading as Ladder sent it")
@@ -2467,59 +1711,43 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           && zeroOnly.phase == nil && zeroOnly.activeSamples == 0 && zeroOnly.headline() == nil && zeroOnly.speedText == nil,
           "Zero and out-of-range fields are dropped and never display 0")
 
-    // Pass 2. Every split field decodes, survives the feed cache's round trip, and sets the headline.
+    // Agent Ladder's split and prefill fields decode cleanly and never change what is shown.
     let throttled = native(at: 15, waiting: 4, decode: 10.4, prefill: 812, phase: "mixed", average: 55, last: 55,
                            split: split(clean: 71, mixed: 10.4, prefill: 640, share: 35, lastClean: 71, tokens: 182_400))
-    check(throttled.cleanAvgTps == 71 && throttled.cleanAvgLaneTps == 17.75 && throttled.cleanSamples == 30
-          && throttled.mixedAvgTps == 10.4 && throttled.mixedAvgLaneTps == 2.6 && throttled.mixedSamples == 12
-          && throttled.mixedAvgPrefillTps == 640 && throttled.prefillAvgTps == 620 && throttled.prefillSamples == 18
-          && throttled.prefillSharePct == 35 && throttled.lastCleanAvgTps == 71 && throttled.lastCleanAt == at(0)
-          && throttled.waitingPromptTokens == 182_400, "Every Pass 2 field decodes")
     let cached = try JSONDecoder().decode(SparkStatus.self, from: JSONEncoder().encode(throttled))
-    check(cached == throttled, "The Pass 2 fields survive the cache round trip")
-    check(throttled.headline()?.value == 71 && throttled.headline()?.label == "Avg decoding"
-          && throttled.laneAverage == 17.75 && throttled.speedText == SparkStatus.speedString(71),
-          "The headline is the clean average, never the blended one")
-    let line = "decode \(SparkStatus.speedString(10.4)) tok/s · prefill \(SparkStatus.speedString(812)) tok/s"
-    check(throttled.prefillLine(at: at(15)) == line, "Prefill shows one compact line: \(throttled.prefillLine(at: at(15)) ?? "-")")
-    check(throttled.prefillDetails.map(\.label) == ["With prefill", "Prefill avg", "Prefill share", "Waiting prompt"]
-          && throttled.prefillDetails.map(\.value).prefix(3) == ["\(SparkStatus.speedString(10.4)) tok/s",
-                                                                "\(SparkStatus.speedString(640)) tok/s", "35%"],
-          "Details give the with-prefill average, its prefill rate, the share and waiting tokens: \(throttled.prefillDetails)")
+    check(cached == throttled, "The wire fields survive the cache round trip")
+    check(throttled.headline()?.value == 55 && throttled.headline()?.label == "Avg decoding"
+          && throttled.laneAverage == 13.75 && throttled.speedText == SparkStatus.speedString(55),
+          "The headline is the decoding average, never the clean split")
     let prefillOnly = native(at: 30, running: 2, decode: 0, prefill: 742.9, phase: "prefilling", average: 55, last: 55,
                              lastAt: 15, split: split(clean: 71, mixed: nil, lastClean: 71))
-    check(prefillOnly.prefillLine(at: at(30)) == "decode -- tok/s · prefill \(SparkStatus.speedString(742.9)) tok/s"
-          && prefillOnly.headline()?.value == 71 && !prefillOnly.prefillDetails.contains { $0.label == "Waiting prompt" },
-          "Prefill-only dashes the decode rate; no waiting tokens row without the field")
+    check(prefillOnly.headline()?.value == 55 && prefillOnly.chartPoint(at: at(30)) == nil,
+          "Busy before decode keeps the decoding average and plots nothing")
     let cleanDecoding = native(at: 0, decode: 72, prefill: 0, phase: "decoding", average: 66, last: 66,
                                split: split(clean: 71, mixed: nil, share: 0, lastClean: 71))
-    check(cleanDecoding.prefillLine(at: at(0)) == nil && throttled.prefillLine(at: at(200)) == nil
-          && throttled.prefillLine(at: at(90)) == nil, "No prefill line without live prefill, or once the reading is old")
+    check(cleanDecoding.headline()?.value == 66 && cleanDecoding.chartPoint(at: at(0)) == 72,
+          "Decoding plots the live decode speed")
     let onlyMixed = native(at: 15, decode: 10.4, prefill: 812, phase: "mixed", average: 10.4, last: 10.4,
                            split: split(clean: nil, mixed: 10.4, prefill: 640, share: 100, lastClean: 71))
-    check(onlyMixed.headline()?.value == 10.4 && onlyMixed.headline()?.label == "Avg with prefill"
-          && onlyMixed.laneAverage == 2.6 && !onlyMixed.prefillDetails.contains { $0.label == "With prefill" },
-          "With no clean samples the active average is labelled Avg with prefill and not repeated")
+    check(onlyMixed.headline()?.value == 10.4 && onlyMixed.headline()?.label == "Avg decoding"
+          && onlyMixed.laneAverage == 2.6, "An all-mixed window is still Avg decoding")
     let emptied = native(at: 4000, running: 0, waiting: 0, decode: 0, prefill: 0, phase: "idle", average: nil, last: 55,
                          lastAt: 15, split: split(clean: nil, mixed: nil, lastClean: 71, lastCleanAt: 0))
-    check(emptied.headline()?.value == 71 && emptied.headline()?.source == .lastCleanAverage
-          && emptied.headline()?.label == "Avg decoding" && emptied.laneAverage == nil
-          && emptied.bubbleStateText(at: at(4000)) == "Idle · 1h",
-          "An emptied window shows the last clean average first, with its own age")
+    check(emptied.headline()?.value == 55 && emptied.headline()?.source == .lastAverage
+          && emptied.laneAverage == 13.75 && emptied.bubbleStateText(at: at(4000)) == "Idle · 1h",
+          "An emptied window shows the last decoding average with its own age")
     let gone = SparkStatus.updated(after: nil, previous: throttled, at: at(4000))!
-    check(!gone.reachable && gone.headline()?.value == 71 && gone.headline()?.source == .lastCleanAverage
-          && gone.bubbleStateText(at: at(4000)) == "stale · 1h" && gone.prefillDetails.isEmpty
-          && gone.prefillLine(at: at(4000)) == nil, "Offline keeps the last clean average and drops the window's figures")
+    check(!gone.reachable && gone.headline()?.value == 55 && gone.headline()?.source == .lastAverage
+          && gone.bubbleStateText(at: at(4000)) == "stale · 1h", "Offline keeps the last decoding average")
     let goneSpoken = SparkDrawing.accessibilityText(gone, at: at(4000))
-    check(goneSpoken.contains("71.0 tokens per second last, avg decoding")
-          && goneSpoken.contains("last average 1 h ago"),
+    check(goneSpoken.contains("55.0 tokens per second last, avg decoding")
+          && goneSpoken.contains("last average 1 h ago") && !goneSpoken.localizedCaseInsensitiveContains("prefill"),
           "VoiceOver gives the offline bubble's last average: \(goneSpoken)")
     let hostile = native(at: 0, decode: 10, prefill: 5, phase: "mixed", average: nil, last: nil, split: [
         "clean_avg_tps": 0, "mixed_avg_tps": -3, "prefill_share_pct": 140, "last_clean_avg_tps": 0,
         "waiting_prompt_tokens": 1e30, "prefill_avg_tps": 0, "clean_samples": 4
     ])
-    check(hostile.headline() == nil && hostile.prefillDetails.isEmpty && hostile.prefillSharePct == nil
-          && hostile.waitingPromptTokens == nil, "Zero and out-of-range Pass 2 values are dropped")
+    check(hostile.headline() == nil && !hostile.hasServerAverage, "Zero and out-of-range split values are dropped")
 
     // The Dock bubble draws a carried average offline, and a dash only without one.
     func bubble(_ status: SparkStatus, available: CGFloat) -> Data? {
@@ -2542,7 +1770,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
               "Offline \(name) bubble draws the last average where one exists")
     }
 
-    // 6. The chart plots decoding and prefill polls, and breaks on idle or unknown phases.
+    // 6. The chart plots decoding polls, and breaks on busy, idle or unknown phases.
     let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { panel.stop() }
     let card = panel.checkCard
@@ -2550,14 +1778,12 @@ private func checkActiveDecodeContract(in directory: URL) throws {
         card.now = at(offset)
         panel.updateSpark(status, at: at(offset))
     }
-    let plotted: [Double?] = card.sparkSamples.map { $0.value?.decode }
-    check(plotted == [66, 54, 0, nil, nil],
-          "Decoding and prefill polls are plotted; idle and unknown-phase polls mark gaps and repeats add nothing: \(plotted)")
-    check(card.sparkSamples.map { $0.value?.prefill } == [0, 742.9, 742.9, nil, nil],
-          "Each plotted sample carries its own prefill rate")
+    let plotted: [Double?] = card.sparkSamples.map { $0.value }
+    check(plotted == [66, 54, nil, nil, nil],
+          "Decoding polls are plotted; busy, idle and unknown-phase polls mark gaps and repeats add nothing: \(plotted)")
     let figures = card.sparkFigures(now: at(45))
     check(figures?.peak == 66 && figures?.average == 60 && figures?.low == 54,
-          "Peak, average and low cover only decoding samples, never prefill-only ones")
+          "Peak, average and low cover only decoding samples")
 
     // 7. The zoom tooltip and VoiceOver. The hovered reading is newer than every one before it, so it is plotted.
     let hovered = native(at: 75, waiting: 4, decode: 10.4, prefill: 812, phase: "mixed", average: 55, last: 55,
@@ -2569,26 +1795,23 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     let chart = card.zoomChart(.spark)
     // The plot ends 10 points inside the chart, at "now", where the mixed sample sits.
     let scrub = card.scrubLines(at: NSPoint(x: chart.maxX - 10, y: chart.midY))
-    check(["Decode", "Avg decoding", "Per lane", "With prefill", "Prefill avg", "Prefill share 35%",
-           "Waiting prompt"].allSatisfy { word in scrub.contains { $0.contains(word) } },
-          "Spark zoom tooltip reports the clean average and the prefill details: \(scrub)")
-    check(scrub.contains("Decode 10.4 tok/s") && !scrub.contains { $0.contains("54.0 tok/s") }
-          && scrub.contains("Prefill 812.0 tok/s")
-          && scrub.contains { $0.hasPrefix("Impact (est.) ~") && $0.hasSuffix(" tok/s") },
-          "The tooltip gives the hovered reading's own rates: \(scrub)")
+    check(["Decode 10.4 tok/s", "Avg decoding", "Per lane"].allSatisfy { word in scrub.contains { $0.contains(word) } }
+          && !scrub.contains { $0.contains("54.0 tok/s") },
+          "Spark zoom tooltip reports the hovered decode speed and the average: \(scrub)")
     check(!scrub.contains { $0.contains("30 min avg") || $0.contains("chart avg") },
           "A native Ladder's tooltip carries no second, chart-only average")
     let throttledSpoken = card.accessibilityValue() as? String ?? ""
-    check(["Prefill-throttled", "10.4 tokens per second live decode", "prefill 812.0 tokens per second live",
-           "71.0 tokens per second, avg decoding over the last 1 hour", "average 17.8 per lane", "prefill share 35%",
+    check(["Decoding", "10.4 tokens per second live decode",
+           "55.0 tokens per second, avg decoding over the last 1 hour", "average \(SparkStatus.speedString(13.75)) per lane",
            "chart of the last 15 minutes"].allSatisfy { throttledSpoken.contains($0) }
-          && !throttledSpoken.contains("71.0 tokens per second live"),
-          "VoiceOver says the live rates apart from the average, its interval and its lane figure: \(throttledSpoken)")
+          && !throttledSpoken.localizedCaseInsensitiveContains("prefill") && !throttledSpoken.contains("throttled")
+          && !throttledSpoken.contains("55.0 tokens per second live"),
+          "VoiceOver says the live decode apart from the average, its interval and its lane figure: \(throttledSpoken)")
     card.exitZoom()
     card.now = at(4000)
     panel.updateSpark(carried, at: at(4000))
     let carriedSpoken = card.accessibilityValue() as? String ?? ""
-    check(carriedSpoken.contains("60.0 tokens per second last, all-decode avg")
+    check(carriedSpoken.contains("60.0 tokens per second last, avg decoding")
           && carriedSpoken.contains("last average 1 h ago"), "VoiceOver gives the carried average and its age: \(carriedSpoken)")
 
     // 8. Older Ladder fallback averages only Dockside's plotted samples.
@@ -2613,7 +1836,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           && legacySpoken.contains("50.0 tokens per second last"),
           "Older Ladder without active-decode fields averages only its plotted samples: \(legacySpoken)")
 
-    // 9. Going offline keeps the number on screen; the historical clean average stands in only for an empty window.
+    // 9. Going offline keeps the number on screen.
     let mixedOnly = native(at: 15, decode: 10.4, prefill: 812, phase: "mixed", average: 10.4, last: 10.4,
                            split: split(clean: nil, mixed: 10.4, prefill: 640, share: 100, lastClean: 71))
     let lostMixed = SparkStatus.updated(after: nil, previous: mixedOnly, at: at(20))!
@@ -2621,18 +1844,18 @@ private func checkActiveDecodeContract(in directory: URL) throws {
                                         at: at(30))!
     let reloaded = try JSONDecoder().decode(SparkStatus.self, from: JSONEncoder().encode(lostMixed))
     for status in [lostMixed, lostAgain, reloaded, mixedOnly.normalized(at: at(400))] {
-        check(status.headline()?.value == 10.4 && status.headline()?.label == "Avg with prefill"
+        check(status.headline()?.value == 10.4 && status.headline()?.label == "Avg decoding"
               && status.headline()?.at == at(15),
               "Offline keeps the headline that was on screen: \(String(describing: status.headline()))")
     }
-    check(SparkStatus.updated(after: nil, previous: emptied, at: at(4000))!.headline()?.value == 71,
-          "An already empty window still shows the last clean average offline")
+    check(SparkStatus.updated(after: nil, previous: emptied, at: at(4000))!.headline()?.value == 55,
+          "An already empty window still shows the last decoding average offline")
 
-    // 10. A clean headline needs a positive clean count; durations and sample totals are not lane counts.
+    // 10. The clean split is never the headline; durations and sample totals are not lane counts.
     for count in [NSNull(), 0 as Any] {
         let unbacked = native(at: 0, decode: 10, prefill: 0, phase: "decoding", average: 40, last: 40,
                               split: ["clean_avg_tps": 71.0, "clean_samples": count])
-        check(unbacked.headline()?.value == 40, "A clean average without a positive clean count is not the headline")
+        check(unbacked.headline()?.value == 40, "A clean average is not the headline")
     }
     let long = native(at: 0, decode: 60, prefill: 0, phase: "decoding", average: 60, last: 60,
                       split: ["active_window_s": 172_800, "active_samples": 1_080_000])
@@ -2649,26 +1872,25 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     check(SparkLanes(oldDecoding, setting: 0, at: at(0)).lit == 1 && SparkLanes(oldDecoding, setting: 0, at: at(61)).lit == 0
           && oldDecoding.effectivePhase(at: at(61)) == nil && oldDecoding.liveDecodeSpeed(at: at(61)) == nil,
           "A stale decoding reading with nothing running lights no lane")
-    check(prefillOnly.effectivePhase(at: at(91)) == nil && prefillOnly.prefillLine(at: at(91)) == nil
-          && !prefillOnly.bubbleStateText(at: at(91)).contains("Prefill")
-          && !SparkDrawing.accessibilityText(prefillOnly, at: at(91)).contains("Prefill"),
-          "A 61-second-old prefill reading is not called Prefilling: \(prefillOnly.bubbleStateText(at: at(91)))")
+    check(prefillOnly.effectivePhase(at: at(91)) == nil && !prefillOnly.bubbleStateText(at: at(91)).contains("Busy")
+          && !SparkDrawing.accessibilityText(prefillOnly, at: at(91)).contains("Busy"),
+          "A 61-second-old busy reading is not called Busy: \(prefillOnly.bubbleStateText(at: at(91)))")
     check(idle.bubbleStateText(at: at(120)) == "idle · 1m",
           "An old idle reading keeps the average's age: \(idle.bubbleStateText(at: at(120)))")
 
-    // 12. Prefilling with nothing running is not idle.
+    // 12. Busy with nothing running is not idle.
     let lonePrefill = native(at: 30, running: 0, waiting: 0, decode: 0, prefill: 743, phase: "prefilling", average: 60,
                              last: 60, lastAt: 15)
     let started = SparkStatus.updated(after: lonePrefill, previous: nil, at: at(30))!
     let lonePrefillSpoken = SparkDrawing.accessibilityText(started, at: at(30))
     check(started.idleSince == nil && started.stateText(at: at(200)) == "0 of 4 busy"
-          && lonePrefillSpoken.hasPrefix("Spark 0 of 4 busy, Prefilling") && !lonePrefillSpoken.contains("idle"),
-          "Prefilling starts no idle clock and is never announced as idle: \(lonePrefillSpoken)")
+          && lonePrefillSpoken.hasPrefix("Spark 0 of 4 busy, Busy") && !lonePrefillSpoken.contains("idle"),
+          "Busy starts no idle clock and is never announced as idle: \(lonePrefillSpoken)")
     let settled = SparkStatus.updated(after: idle, previous: started, at: at(45))!
     check(settled.idleSince == at(45) && settled.stateText(at: at(45)) == "idle",
           "The idle clock starts with the first idle phase")
 
-    // 13. Prefill-only polls plot at decode 0, idle polls break the line, and the tooltip does not reach across gaps.
+    // 13. Busy and idle polls break the line, and the tooltip does not reach across gaps.
     let gapPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { gapPanel.stop() }
     let gapCard = gapPanel.checkCard
@@ -2678,8 +1900,8 @@ private func checkActiveDecodeContract(in directory: URL) throws {
         gapPanel.updateSpark(native(at: offset, decode: decode, prefill: phase == "prefilling" ? 500 : 0, phase: phase,
                                     average: 68, last: 68), at: at(offset))
     }
-    let broken: [Double?] = gapCard.sparkSamples.map { $0.value?.decode }
-    check(broken == [66, 0, nil, 70], "A prefill poll is a point and an idle one a gap: \(broken)")
+    let broken: [Double?] = gapCard.sparkSamples.map { $0.value }
+    check(broken == [66, nil, nil, 70], "A busy poll and an idle one are gaps: \(broken)")
     gapCard.sparkMinutes = 30
     gapCard.zoomTo(.spark)
     gapCard.frame.size = gapCard.fit(maxWidth: 644)
@@ -2688,36 +1910,18 @@ private func checkActiveDecodeContract(in directory: URL) throws {
         let left = gapChart.minX + 34, right = gapChart.maxX - 10
         return gapCard.scrubLines(at: NSPoint(x: right - (right - left) * age / 1800, y: gapChart.midY))
     }
-    check(hover(age: 15).contains("Prefill 500.0 tok/s")
-          && hover(age: 15).contains { $0.hasPrefix("Impact (est.) ~") && $0.hasSuffix(" tok/s") }
-          && !hover(age: 15).contains { $0.hasPrefix("Decode") },
-          "Hovering a prefill-only moment shows its prefill and no decode speed: \(hover(age: 15))")
+    check(hover(age: 15).contains("No speed reading") && !hover(age: 15).contains { $0.hasPrefix("Decode") },
+          "Hovering a busy moment shows no decode speed: \(hover(age: 15))")
     check(hover(age: 30).contains("Decode 66.0 tok/s") && hover(age: 0).contains("Decode 70.0 tok/s"),
           "Hovering a decoding sample still shows its speed")
 
-    // 14. Decode cost of prefill, buffering, the stacked chart and its tooltip.
-    try checkStackedChart(native: native, split: split, at: at)
-
-    // 15. A long model name gives way to the live rates on the zoomed card.
-    func zoomRates(_ prefill: Double) -> Data {
-        let hover = HoverCardPanel()
-        hover.card.now = at(0)
-        hover.update([], spark: native(at: 0, decode: 10.4, prefill: prefill, phase: "mixed", average: 60, last: 60,
-                                       split: ["models": [String(repeating: "extremelylongmodelname", count: 8)]]),
-                     sparkSamples: [])
-        _ = hover.size(maxWidth: 800, maxHeight: 700)
-        hover.card.zoomTo(.spark)
-        hover.card.frame.size = hover.card.fit(maxWidth: 644)
-        let image = render(hover.card, dark: true)
-        let band = image.cgImage!.cropping(to: CGRect(x: 0, y: 42 * 4, width: image.pixelsWide, height: 16 * 4))!
-        return NSBitmapImageRep(cgImage: band).tiffRepresentation!
-    }
-    check(zoomRates(812) != zoomRates(345), "The zoomed live rates stay visible beside a long model name")
+    // 14. The decode chart and its tooltip.
+    try checkDecodeChart(native: native, split: split, at: at)
 
     // 16. An older Ladder's speed counts only with a running lane and a time no idle reply has shown.
     let idlePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { idlePanel.stop() }
-    var idleValues: [Double] { idlePanel.checkCard.sparkSamples.compactMap { $0.value?.decode } }
+    var idleValues: [Double] { idlePanel.checkCard.sparkSamples.compactMap { $0.value } }
     var idleStatus: SparkStatus?
     func idlePoll(_ next: SparkStatus, at offset: TimeInterval) {
         idleStatus = SparkStatus.updated(after: next, previous: idleStatus, at: at(offset))
@@ -2750,7 +1954,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     let firstChart = firstCard.zoomChart(.spark)
     let initialGap = firstCard.scrubLines(at: NSPoint(x: firstChart.maxX - 10 - (firstChart.width - 44) * 20 / 1800,
                                                       y: firstChart.midY))
-    check(firstCard.sparkSamples.map { $0.value?.decode } == [nil, 70] && initialGap.contains("No speed reading"),
+    check(firstCard.sparkSamples.map { $0.value } == [nil, 70] && initialGap.contains("No speed reading"),
           "An idle poll seen before any decoding is a gap too: \(initialGap)")
 
     // 18. A failed poll's gap does not swallow a reading taken just before it was noticed.
@@ -2763,12 +1967,11 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     gapsPanel.updateSpark(recovered, at: at(15))
     gapsPanel.updateSpark(recovered, at: at(16))
     let mended = gapsPanel.checkCard.sparkSamples
-    check(mended.map { $0.value?.decode } == [66, nil, 70] && mended.last?.at == at(-5) && mended[1].at < at(-5)
-          && mended.last?.value?.prefill == 500,
-          "The recovered reading is plotted after the break, once, with its prefill: \(mended.map(\.value))")
+    check(mended.map { $0.value } == [66, nil, 70] && mended.last?.at == at(-5) && mended[1].at < at(-5),
+          "The recovered reading is plotted after the break, once: \(mended.map(\.value))")
     gapsPanel.updateSpark(SparkStatus.updated(after: nil, previous: recovered, at: at(20)), at: at(20))
     gapsPanel.updateSpark(native(at: -10, decode: 90, prefill: 500, phase: "mixed", average: 68, last: 68), at: at(30))
-    check(gapsPanel.checkCard.sparkSamples.map { $0.value?.decode } == [66, nil, 70, nil],
+    check(gapsPanel.checkCard.sparkSamples.map { $0.value } == [66, nil, 70, nil],
           "A reading older than the last sample adds no point")
 
     // 19. A reading with no time of its own claims nothing instantaneous.
@@ -2776,7 +1979,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
                               "prefill_tps": 500.0, "phase": "mixed"])
     let undatedOlder = decodeJSON(["reachable": true, "models": [model], "tps": 40.0, "running": 2])
     let undatedIdle = decodeJSON(["reachable": true, "models": [model], "running": 0])
-    check(!undated.isFresh(at: at(0)) && undated.effectivePhase(at: at(0)) == nil && undated.prefillLine(at: at(0)) == nil
+    check(!undated.isFresh(at: at(0)) && undated.effectivePhase(at: at(0)) == nil && undated.chartPoint(at: at(0)) == nil
           && undated.liveDecodeSpeed(at: at(0)) == nil && SparkLanes(undated, setting: 0, at: at(0)).lit == 0
           && !undatedOlder.isLiveDecoding(at: at(0)) && undatedOlder.effectivePhase(at: at(0)) == nil
           && undatedIdle.effectivePhase(at: at(0)) == nil,
@@ -2808,19 +2011,9 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           && SparkStatus.windowSpoken(0.04) == "\(0.04.formatted()) seconds",
           "A 0.04 s window does not read 0 s: \(SparkStatus.windowShort(0.04))")
 
-    // 23. A dimmed average shows its age while prefill alone runs.
-    check(prefillOnly.ageDate(of: prefillOnly.headline()!, at: at(30)) == at(0),
-          "A clean average dimmed by prefill is dated from its own newest sample")
-
-    // 24. "Avg with prefill" only for a window verified all-mixed.
-    let partlyMixed = native(at: 15, decode: 10.4, prefill: 812, phase: "mixed", average: 10.4, last: 10.4,
-                             split: split(clean: nil, mixed: 10.4, lastClean: nil).merging(["mixed_samples": 6]) { _, new in new })
-    let allMixed = native(at: 15, decode: 10.4, prefill: 812, phase: "mixed", average: 10.4, last: 10.4,
-                          split: split(clean: nil, mixed: 10.4, lastClean: nil))
-    check(partlyMixed.headline()?.label == "All-decode avg" && allMixed.headline()?.label == "Avg with prefill"
-          && partlyMixed.prefillDetails.map(\.label) == ["With prefill"]
-          && SparkStatus.updated(after: nil, previous: partlyMixed, at: at(20))!.headline()?.label == "All-decode avg",
-          "Only an all-mixed window is labelled Avg with prefill")
+    // 23. A dimmed average shows its age while busy.
+    check(prefillOnly.ageDate(of: prefillOnly.headline()!, at: at(30)) == at(15),
+          "An average dimmed while busy is dated from its last decoding sample")
 
     // 25. Mixed traffic puts no amber on the Dock bubble, and the compact cell draws it exactly as it draws decoding.
     for dark in [true, false] {
@@ -2848,10 +2041,10 @@ private func checkActiveDecodeContract(in directory: URL) throws {
             let decoding = native(at: 0, decode: 10.4, prefill: 0, phase: "decoding", average: speed, last: speed)
             let normal = try bubble(mixed, .normal, height: 50, name: "mixed-normal-\(Int(speed))")
             check(amber(normal, height: 50) == 0, "The normal bubble draws no amber while mixed (\(scheme), \(speed))")
-            // The phase word sits left of "tok/s", 31 to 40.5 points below the top of a 50-point cell.
+            // The phase word sits left of "tok/s", 36 to 47.5 points below the top of a 50-point cell.
             let layout = BubblePanel.normalLayout(height: 50, count: 1)
             let word = amberCount(normal, palette.secondary,
-                                  in: NSRect(x: layout.inset, y: 31, width: layout.columnWidth / 2, height: 9.5))
+                                  in: NSRect(x: layout.inset, y: 36, width: layout.columnWidth / 2, height: 11.5))
             check(word > 10, "The normal bubble draws the phase word in secondary gray while mixed (\(scheme), \(speed)): \(word) pixels")
             let compact = try bubble(mixed, .compact, height: 100, name: "mixed-compact-\(Int(speed))")
             let plain = try bubble(decoding, .compact, height: 100, name: "decoding-compact-\(Int(speed))")
@@ -2867,7 +2060,7 @@ private func checkActiveDecodeContract(in directory: URL) throws {
     let oldLadder = native(at: 0, decode: 66, prefill: 0, phase: "decoding", average: 62.4, last: 62.4)
     let preContract = legacy(0, tps: 41.8, running: 2)
     try renderStates([
-        ("clean", cleanDecoding, at(0)), ("throttled", throttled, at(15)), ("prefilling", prefillOnly, at(30)),
+        ("clean", cleanDecoding, at(0)), ("throttled", throttled, at(15)), ("busy", prefillOnly, at(30)),
         ("idle", native(at: 45, running: 0, waiting: 0, decode: 0, prefill: 0, phase: "idle", average: 55, last: 55,
                         lastAt: 15, split: split(clean: 71, mixed: 10.4, prefill: 640, share: 35, lastClean: 71)),
          at(345)),
@@ -2878,12 +2071,11 @@ private func checkActiveDecodeContract(in directory: URL) throws {
                               split: split(clean: 71, mixed: 10.4, prefill: 640, share: 35, lastClean: 71)
                                   .merging(["models": [String(repeating: "extremelylongmodelname", count: 5)],
                                             "active_window_s": 5400]) { _, new in new }), at(15)),
-        ("throttled-now", throttled, at(15)), ("lone-prefill", started, at(30)), ("stale", prefillOnly, at(120)),
+        ("throttled-now", throttled, at(15)), ("lone-busy", started, at(30)), ("stale", prefillOnly, at(120)),
         ("offline-mixed", lostMixed, at(4000)), ("offline-15m", gone, at(900)),
         ("old-offline", SparkStatus.updated(after: nil, previous: preContract, at: at(900))!, at(900)),
         ("unreachable", SparkStatus.updated(after: decodeJSON(["reachable": false, "tps": 9.5]), previous: throttled,
-                                            at: at(900))!, at(900)),
-        ("all-decode", partlyMixed, at(15))
+                                            at: at(900))!, at(900))
     ], in: directory)
 }
 
@@ -2939,9 +2131,10 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                                 "recent_at": stamp(7)]
     let finished = idle(15, burst)
     let recached = try cached(finished)
-    check(recached == finished && finished.recentChartPoint(at: at(15))?.point.decode == 55
-          && finished.recentChartPoint(at: at(15))?.point.prefill == 400
+    check(recached == finished && finished.recentChartPoint(at: at(15))?.speed == 55
           && finished.recentChartPoint(at: at(15))?.at == at(7), "The burst fields decode and survive the cache")
+    check(idle(15, ["speed_source": "counter", "recent_prefill_tps": 400.0, "recent_at": stamp(7)])
+        .recentChartPoint(at: at(15)) == nil, "A prefill-only burst is never plotted")
     check(finished.recentChartPoint(at: at(68)) == nil && finished.recentChartPoint(at: at(400)) == nil,
           "An old burst is not plotted")
     let gone = SparkStatus.updated(after: nil, previous: finished, at: at(20))!
@@ -2953,7 +2146,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { panel.stop() }
     let card = panel.checkCard
-    var plotted: [Double?] { card.sparkSamples.map { $0.value?.decode } }
+    var plotted: [Double?] { card.sparkSamples.map { $0.value } }
     func poll(_ status: SparkStatus, at offset: TimeInterval) {
         card.now = at(offset)
         panel.updateSpark(status, at: at(offset))
@@ -3063,16 +2256,16 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     let lateBurst = idle(15, ["speed_source": "counter", "recent_decode_tps": 55.0, "recent_at": stamp(14)])
     latePoll(lateBurst, at: 15)
     let lateSamples = lateCard.sparkSamples
-    check(lateSamples.map { $0.value?.decode } == [nil, 55, nil, nil]
+    check(lateSamples.map { $0.value } == [nil, 55, nil, nil]
           && lateSamples.map(\.at) == [at(0), at(14), at(14.5), at(15)],
-          "Late burst at 14 inserts chronologically before real idle gap at 14.5: \(lateSamples.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+          "Late burst at 14 inserts chronologically before real idle gap at 14.5: \(lateSamples.map { ($0.at.timeIntervalSince(base), $0.value) })")
     // Verify the late burst renders on the chart.
     lateCard.frame.size = lateCard.fit(maxWidth: 644)
     _ = render(lateCard, dark: true)
     // Duplicate poll with the same recent_at does not double-plot.
     latePoll(idle(30, ["speed_source": "counter", "recent_decode_tps": 55.0, "recent_at": stamp(14)]), at: 30)
-    check(lateCard.sparkSamples.compactMap { $0.value?.decode } == [55],
-          "Duplicate poll with the same recent_at does not double-plot: \(lateCard.sparkSamples.compactMap { $0.value?.decode })")
+    check(lateCard.sparkSamples.compactMap { $0.value } == [55],
+          "Duplicate poll with the same recent_at does not double-plot: \(lateCard.sparkSamples.compactMap { $0.value })")
     // Burst stamped at recent_at == now is not shifted back by a full second and still has a trailing break.
     latePoll(idle(45, ["speed_source": "counter", "recent_decode_tps": 61.0, "recent_at": stamp(45)]), at: 45)
     let nowBurstSample = lateCard.sparkSamples.last { $0.value != nil }
@@ -3086,8 +2279,8 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     // Duplicate burst at 60 is rejected by timestamp deduplication without blocking an earlier distinct burst at 55.
     latePoll(idle(65, ["speed_source": "counter", "recent_decode_tps": 72.0, "recent_at": stamp(60)]), at: 65)
     latePoll(idle(70, ["speed_source": "counter", "recent_decode_tps": 68.0, "recent_at": stamp(55)]), at: 70)
-    check(lateCard.sparkSamples.compactMap { $0.value?.decode } == [55, 61, 68, 80],
-          "Timestamp deduplication skips colliding burst at 60 without blocking distinct burst at 55: \(lateCard.sparkSamples.compactMap { $0.value?.decode })")
+    check(lateCard.sparkSamples.compactMap { $0.value } == [55, 61, 68, 80],
+          "Timestamp deduplication skips colliding burst at 60 without blocking distinct burst at 55: \(lateCard.sparkSamples.compactMap { $0.value })")
 
     // Regression 3: Offline reply after a counter reading with omitted speed_source and explicit null averages
     // does not inherit .counter and returns headline(plottedAverage: 40) == nil.
@@ -3118,7 +2311,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     let activePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { activePanel.stop() }
     activePanel.updateSpark(activeMissingSpeed, at: at(15))
-    check(activePanel.checkCard.sparkSamples.compactMap { $0.value?.decode }.isEmpty,
+    check(activePanel.checkCard.sparkSamples.compactMap { $0.value }.isEmpty,
           "Active decoding reading with missing decode_tps plots no burst")
 
     // Regression 5: Full 2-hour window of burst + idle gap every 15s (480 bursts + 480 gaps = 960 entries)
@@ -3197,16 +2390,16 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                          at: at(30))
     gapPanel.checkCard.now = at(30)
     let afterGapCollide = gapPanel.checkCard.sparkSamples
-    check(afterGapCollide.contains(where: { $0.at == at(15) && $0.value?.decode == 52 })
+    check(afterGapCollide.contains(where: { $0.at == at(15) && $0.value == 52 })
           && afterGapCollide.contains(where: { $0.at > at(15) && $0.at < at(22) && $0.value == nil }),
-          "Burst at exact idle-gap timestamp 15 replaces gap and re-inserts break before live decode at 22: \(afterGapCollide.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+          "Burst at exact idle-gap timestamp 15 replaces gap and re-inserts break before live decode at 22: \(afterGapCollide.map { ($0.at.timeIntervalSince(base), $0.value) })")
     gapPanel.updateSpark(idle(35, ["speed_source": "counter", "recent_decode_tps": 64.0, "recent_at": stamp(25)]),
                          at: at(35))
     gapPanel.updateSpark(idle(40, ["speed_source": "counter", "recent_decode_tps": 59.0, "recent_at": stamp(20)]),
                          at: at(40))
     gapPanel.checkCard.now = at(40)
-    check(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [52, 59, 77, 64],
-          "Out-of-order burst at 20 after burst at 25 still plots chronologically: \(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
+    check(gapPanel.checkCard.sparkSamples.compactMap { $0.value } == [52, 59, 77, 64],
+          "Out-of-order burst at 20 after burst at 25 still plots chronologically: \(gapPanel.checkCard.sparkSamples.compactMap { $0.value })")
 
     // Regression 10 (Round 3 P1 & P2s):
     // 1) recall restores model identity across unnamed counter reply after poller restart.
@@ -3233,7 +2426,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     offlineLegacyPanel.updateSpark(offlineLegacyReply, at: at(15))
     offlineLegacyPanel.checkCard.now = at(15)
     check(offlineLegacyReply.measurement(at: at(15)) == .legacy
-          && offlineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty
+          && offlineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value }).isEmpty
           && offlineLegacyReply.headline()?.value == 21,
           "Offline explicit speed_source=legacy clears native chart and shows 21")
 
@@ -3248,10 +2441,10 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                                            "speed_source": "counter"]), at: at(45))
     liveCollidePanel.checkCard.now = at(45)
     let collidedSamples = liveCollidePanel.checkCard.sparkSamples
-    check(collidedSamples.contains(where: { $0.at == at(15) && $0.value?.decode == 70 })
+    check(collidedSamples.contains(where: { $0.at == at(15) && $0.value == 70 })
           && collidedSamples.contains(where: { $0.at > at(15) && $0.at < at(45) && $0.value == nil })
-          && collidedSamples.contains(where: { $0.at == at(45) && $0.value?.decode == 75 }),
-          "Live-sample collision at 15 preserves live sample and inserts idle break before 45: \(collidedSamples.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+          && collidedSamples.contains(where: { $0.at == at(45) && $0.value == 75 }),
+          "Live-sample collision at 15 preserves live sample and inserts idle break before 45: \(collidedSamples.map { ($0.at.timeIntervalSince(base), $0.value) })")
 
     // 4) Partial offline reply omitting measurement fields preserves burst-only counter headline.
     let burstOnlyCounter = SparkStatus.updated(
@@ -3290,7 +2483,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     bareOfflineLegacyPanel.updateSpark(bareOfflineLegacy, at: at(15))
     bareOfflineLegacyPanel.checkCard.now = at(15)
     check(bareOfflineLegacy.speedSource == .legacy && bareOfflineLegacy.measurement(at: at(15)) == .legacy
-          && bareOfflineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          && bareOfflineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value }).isEmpty,
           "Bare unreachable speed_source=legacy reply updates status and clears native chart")
 
     // 2) Clock-skewed live reading stamped +5s at local 0 is not double-counted as a burst stamped +5s at local 15.
@@ -3301,8 +2494,8 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     skewPanel.updateSpark(idle(15, ["speed_source": "counter", "recent_decode_tps": 60.0, "recent_at": stamp(5)]),
                           at: at(15))
     skewPanel.checkCard.now = at(15)
-    check(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [60],
-          "Clock-skewed live reading stamped +5s is not double-counted as a burst stamped +5s: \(skewPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
+    check(skewPanel.checkCard.sparkSamples.compactMap { $0.value } == [60],
+          "Clock-skewed live reading stamped +5s is not double-counted as a burst stamped +5s: \(skewPanel.checkCard.sparkSamples.compactMap { $0.value })")
 
     // Regression 12 (Round 5 P2s):
     // 1) Explicit native -> counter engine switch on the same model clears chart and drops old native speed.
@@ -3321,7 +2514,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     engineSwitchPanel.updateSpark(counterAfterNative, at: at(15))
     engineSwitchPanel.checkCard.now = at(15)
     check(counterAfterNative.tps == nil && counterAfterNative.headline() == nil
-          && engineSwitchPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          && engineSwitchPanel.checkCard.sparkSamples.compactMap({ $0.value }).isEmpty,
           "Explicit native -> counter switch on the same model clears chart and does not carry 71 tok/s")
 
     // 2) Explicit tps: null with speed_source: counter (without active-decode fields) clears stale speed reachable and offline.
@@ -3358,7 +2551,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                               "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()])
     sameModeResetPanel.updateSpark(vllmReset, at: at(15))
     sameModeResetPanel.checkCard.now = at(15)
-    check(sameModeResetPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty
+    check(sameModeResetPanel.checkCard.sparkSamples.compactMap({ $0.value }).isEmpty
           && vllmReset.headline() == nil,
           "Same-mode counter engine switch explicit telemetry reset clears prior chart so 71 does not return")
 
@@ -3394,10 +2587,10 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                             at: at(45))
     bridgePanel.checkCard.now = at(45)
     let bridged = bridgePanel.checkCard.sparkSamples
-    check(bridged.contains(where: { $0.at == at(15) && $0.value?.decode == 54 })
+    check(bridged.contains(where: { $0.at == at(15) && $0.value == 54 })
           && bridged.contains(where: { $0.at > at(15) && $0.at < at(30) && $0.value == nil })
-          && bridged.contains(where: { $0.at == at(30) && $0.value?.decode == 80 }),
-          "Delayed burst at 15 arriving at 45 inserts trailing break before live decode at 30: \(bridged.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+          && bridged.contains(where: { $0.at == at(30) && $0.value == 80 }),
+          "Delayed burst at 15 arriving at 45 inserts trailing break before live decode at 30: \(bridged.map { ($0.at.timeIntervalSince(base), $0.value) })")
 
     // Regression 14 (Round 7 P2s):
     // 1) Incomplete reply declaring only tps: null and last_active_avg_tps: null (omitting other averages) does NOT erase chart.
@@ -3409,10 +2602,10 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                                "checked_at": stamp(15)])
     partialKeepPanel.updateSpark(partialTwoNulls, at: at(15))
     partialKeepPanel.checkCard.now = at(15)
-    check(partialKeepPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+    check(partialKeepPanel.checkCard.sparkSamples.compactMap { $0.value } == [71],
           "Partial reply omitting three averages does not erase chart history")
 
-    // 2) Counter engine switch whose first new reading is prefill-only clears prior decode series before plotting prefill.
+    // 2) Counter engine switch whose first new reading is prefill-only clears the prior decode series.
     let prefillResetPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { prefillResetPanel.stop() }
     prefillResetPanel.updateSpark(llamaCounter, at: at(0))
@@ -3425,8 +2618,8 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     prefillResetPanel.updateSpark(prefillOnlyAfterSwitch, at: at(15))
     prefillResetPanel.checkCard.now = at(15)
     let prefillPoints = prefillResetPanel.checkCard.sparkSamples.compactMap(\.value)
-    check(prefillPoints.count == 1 && prefillPoints[0].decode == 0 && prefillPoints[0].prefill == 420,
-          "Prefill-only reading after counter engine switch clears prior 71 decode series before plotting prefill: \(prefillPoints)")
+    check(prefillPoints.isEmpty,
+          "Prefill-only reading after counter engine switch clears the prior 71 decode series: \(prefillPoints)")
 
     // 3) Cached provenance (omitted speed_source with carriedSpeedSource == .native) clears chart on counter idle reply.
     let provPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
@@ -3445,7 +2638,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     )!
     provPanel.updateSpark(counterIdleAfterCached, at: at(30))
     provPanel.checkCard.now = at(30)
-    check(counterIdleAfterCached.tps == nil && provPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+    check(counterIdleAfterCached.tps == nil && provPanel.checkCard.sparkSamples.compactMap({ $0.value }).isEmpty,
           "Cached native provenance clears chart when counter idle reply arrives")
 
     // 4) Two delayed bursts (10 at time 30, then 25 at time 45) stay separated by an idle break between 10 and 25.
@@ -3457,10 +2650,10 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                                 at: at(45))
     twoDelayedPanel.checkCard.now = at(45)
     let twoDelayed = twoDelayedPanel.checkCard.sparkSamples
-    check(twoDelayed.contains(where: { $0.at == at(10) && $0.value?.decode == 50 })
+    check(twoDelayed.contains(where: { $0.at == at(10) && $0.value == 50 })
           && twoDelayed.contains(where: { $0.at > at(10) && $0.at < at(25) && $0.value == nil })
-          && twoDelayed.contains(where: { $0.at == at(25) && $0.value?.decode == 62 }),
-          "Two delayed bursts at 10 and 25 stay separated by an idle break: \(twoDelayed.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+          && twoDelayed.contains(where: { $0.at == at(25) && $0.value == 62 }),
+          "Two delayed bursts at 10 and 25 stay separated by an idle break: \(twoDelayed.map { ($0.at.timeIntervalSince(base), $0.value) })")
 
     // Regression 15 (Round 8 P2s):
     // 1) Partial two-null current-contract reply WITHOUT speed_source does not classify as legacy or erase chart.
@@ -3473,7 +2666,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     partialNoSourcePanel.updateSpark(partialTwoNullsNoSource, at: at(15))
     partialNoSourcePanel.checkCard.now = at(15)
     check(partialTwoNullsNoSource.measurement(at: at(15)) == nil
-          && partialNoSourcePanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          && partialNoSourcePanel.checkCard.sparkSamples.compactMap { $0.value } == [71],
           "Partial two-null reply without speed_source preserves counter chart instead of classifying as legacy")
 
     // 2) Unbacked active_avg_tps (omitted active_samples) normalized to nil does NOT count as explicit JSON null reset,
@@ -3490,7 +2683,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     invalidAvgPanel.checkCard.now = at(15)
     check(!unbackedAvgReply.isExplicitTelemetryReset(at: at(15))
           && !cachedUnbacked.isExplicitTelemetryReset(at: at(15))
-          && invalidAvgPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          && invalidAvgPanel.checkCard.sparkSamples.compactMap { $0.value } == [71],
           "Unbacked active_avg_tps dropped on decode does not trigger a false telemetry reset, even after caching")
 
     // 3) Older native feed (no speed_source) infers native provenance and does not leak 71 into counter idle mode.
@@ -3512,7 +2705,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     olderNativePanel.checkCard.now = at(15)
     check(olderNative71.speedSourceIdentity == .native && counterAfterOlderNative.tps == nil
           && counterAfterOlderNative.headline() == nil
-          && olderNativePanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          && olderNativePanel.checkCard.sparkSamples.compactMap({ $0.value }).isEmpty,
           "Older native feed without speed_source infers native provenance and does not leak 71 into counter mode")
 
     // Regression 16 (Round 9 P2s):
@@ -3606,7 +2799,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     offlineResetPanel.checkCard.now = at(15)
     check(offlineCounterReset.isExplicitTelemetryReset(at: at(15))
           && offlineCounterReset.headline() == nil
-          && offlineResetPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          && offlineResetPanel.checkCard.sparkSamples.compactMap({ $0.value }).isEmpty,
           "Fresh unreachable five-null counter engine reset clears prior chart and drops 71")
 
     // 2) Explicit speed_source=native with running=1 and plain tps=42 (no active-decode keys) does not plot or average 42.
@@ -3625,8 +2818,8 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                                      "recent_decode_tps": 50.0, "recent_at": stamp(15)]), at: at(45))
     delayPanel.checkCard.now = at(45)
     let delayed = delayPanel.checkCard.sparkSamples
-    check(delayed.map { $0.value?.decode } == [50, nil, 80] && delayed.map(\.at) == [at(15), at(20), at(30)],
-          "Delayed idle reading at 20 with burst at 15 inserts trailing break chronologically before live decode at 30: \(delayed.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+    check(delayed.map { $0.value } == [50, nil, 80] && delayed.map(\.at) == [at(15), at(20), at(30)],
+          "Delayed idle reading at 20 with burst at 15 inserts trailing break chronologically before live decode at 30: \(delayed.map { ($0.at.timeIntervalSince(base), $0.value) })")
 
     // Regression 9 (Round 2 P2 #4): Explicit speed_source=legacy with idle phase clears native chart speeds.
     let legacySwitchPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
@@ -3638,7 +2831,7 @@ private func checkAdaptiveSpark(in directory: URL) throws {
                                 "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()])
     legacySwitchPanel.updateSpark(legacyReply, at: at(15))
     legacySwitchPanel.checkCard.now = at(15)
-    let legacyPlot = legacySwitchPanel.checkCard.sparkSamples.compactMap { $0.value?.decode }
+    let legacyPlot = legacySwitchPanel.checkCard.sparkSamples.compactMap { $0.value }
     check(legacyReply.measurement(at: at(15)) == .legacy && legacyPlot.isEmpty
           && legacyReply.headline()?.value == 21 && legacyReply.headline()?.source == .lastReading,
           "Explicit speed_source=legacy with idle phase classifies as legacy, clears native chart, and shows 21: \(legacyPlot)")
@@ -3666,21 +2859,10 @@ private func renderStates(_ states: [(String, SparkStatus, Date)], in directory:
                              resetsAt: now + 5 * 86400, observedAt: now, stateIsOK: true,
                              account: name, isWeekly: true)
             }
-            // A split window gets six slow samples taken beside prefill, then three of prefill alone.
-            let split = status.prefillSharePct != nil
             var samples: [SparkSample] = []
             for index in 0..<(status.headline() == nil ? 0 : 40) {
                 let offset: TimeInterval = Double(index - 39) * 15 - 420
-                var point = SparkPoint(decode: Double(52 + (index * 7) % 23))
-                if split, index >= 26, index < 35 {
-                    let decode = index < 32 ? Double(10 + index % 3) : 0
-                    point = SparkPoint(decode: decode, prefill: 640, prefillImpact: status.estimatedDecodeCost(forPrefill: 640))
-                }
-                // One state puts a throttled reading on the peak and latest markers.
-                if name == "throttled-now", index == 39 {
-                    point = SparkPoint(decode: 80, prefill: 640, prefillImpact: 60)
-                }
-                samples.append(SparkSample(at: now.addingTimeInterval(offset), value: point))
+                samples.append(SparkSample(at: now.addingTimeInterval(offset), value: Double(52 + (index * 7) % 23)))
             }
             let reading = account("Codex", .codex)
             for available in [CGFloat(650), 120] {
@@ -3694,7 +2876,7 @@ private func renderStates(_ states: [(String, SparkStatus, Date)], in directory:
                 meters.now = now
                 meters.readings = [reading]
                 meters.spark = status
-                let values = samples.compactMap { $0.value?.decode }
+                let values = samples.compactMap { $0.value }
                 meters.sparkAverage = values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
                 bubbles.append(render(meters, dark: dark))
             }
@@ -3718,6 +2900,13 @@ private func renderStates(_ states: [(String, SparkStatus, Date)], in directory:
                 tips.append(render(hover.card, dark: dark))
             }
         }
+        let palette = DocksidePalette(dark: dark)
+        let amber = (bubbles + tiles + narrow + zooms + tips).map { image in
+            let whole = NSRect(origin: .zero, size: image.size)
+            return amberCount(image, palette.amber, in: whole) + amberCount(image, palette.legible(palette.amber), in: whole)
+        }
+        check(amber.allSatisfy { $0 == 0 },
+              "No amber on any bubble, tile, zoom or tooltip with mixed and prefill replies (\(scheme)): \(amber)")
         try writeSheet(bubbles, columns: 2, name: "states-bubbles-\(scheme)", to: directory)
         try writeSheet(tiles, columns: 3, name: "states-tiles-\(scheme)", to: directory)
         try writeSheet(narrow, columns: 3, name: "states-narrow-\(scheme)", to: directory)
