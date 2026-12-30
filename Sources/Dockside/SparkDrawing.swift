@@ -60,36 +60,10 @@ enum SparkDrawing {
         let speedFont = NSFont.monospacedDigitSystemFont(ofSize: 10.1 * s, weight: .semibold)
         let unitFont = NSFont.systemFont(ofSize: 7.5 * s, weight: .medium)
         let unitRect = NSRect(x: cell.minX, y: floor + 9.5 * s, width: cell.width, height: 10 * s)
-        if status.effectivePhase(at: now) == .mixed {
-            // The row under the number says throttled, so the unit moves up beside the number.
-            func line(_ unit: String, shrink: CGFloat = 1) -> NSAttributedString {
-                let style = NSMutableParagraphStyle()
-                style.alignment = .center
-                func sized(_ font: NSFont) -> NSFont {
-                    NSFont(descriptor: font.fontDescriptor, size: font.pointSize * shrink) ?? font
-                }
-                let text = NSMutableAttributedString(string: digits, attributes: [
-                    .font: sized(speedFont), .foregroundColor: speedInk, .paragraphStyle: style])
-                text.append(NSAttributedString(string: " " + unit, attributes: [
-                    .font: sized(unitFont), .foregroundColor: palette.resetText, .paragraphStyle: style]))
-                return text
-            }
-            var text = line("tok/s")
-            if ceil(text.size().width) > cell.width { text = line("t/s") }
-            var shrink: CGFloat = 1
-            while shrink > 0.3, ceil(text.size().width) > cell.width {
-                shrink -= 0.02
-                text = line("t/s", shrink: shrink)
-            }
-            text.draw(in: speedRect)
-            let (word, font) = fitted(["throttled"], width: cell.width, font: unitFont)
-            drawText(word, in: unitRect, font: font, color: palette.legible(palette.amber), alignment: .center)
-        } else {
-            let (number, numberFont) = fitted([digits], width: cell.width, font: speedFont)
-            drawText(number, in: speedRect, font: numberFont, color: speedInk, alignment: .center)
-            let (unit, font) = fitted(compactUnits(status, headline: headline, at: now), width: cell.width, font: unitFont)
-            drawText(unit, in: unitRect, font: font, color: palette.resetText, alignment: .center)
-        }
+        let (number, numberFont) = fitted([digits], width: cell.width, font: speedFont)
+        drawText(number, in: speedRect, font: numberFont, color: speedInk, alignment: .center)
+        let (unit, font) = fitted(compactUnits(status, headline: headline, at: now), width: cell.width, font: unitFont)
+        drawText(unit, in: unitRect, font: font, color: palette.resetText, alignment: .center)
         drawLaneSquares(status, lanes: lanes, x: cell.midX, y: floor + 4.5 * s, size: 5 * s, gap: 2 * s,
                         palette: palette)
     }
@@ -184,10 +158,9 @@ enum SparkDrawing {
             drawText(unit, in: NSRect(x: row.maxX - unitWidth - 1, y: row.minY, width: unitWidth + 1, height: row.height),
                      font: font, color: palette.secondary, alignment: .right)
         }
-        let throttled = status.effectivePhase(at: now) == .mixed
         let (shownState, stateFont) = fitted([state], width: stateWidth, font: font)
         drawText(shownState, in: NSRect(x: row.minX, y: row.minY, width: max(0, stateWidth), height: row.height),
-                 font: stateFont, color: throttled ? palette.legible(palette.amber) : palette.secondary)
+                 font: stateFont, color: palette.secondary)
         if prefilling {
             let (text, rateFont) = fitted(rates, width: cell.width,
                                           font: .monospacedDigitSystemFont(ofSize: 7.5 * s, weight: .medium))

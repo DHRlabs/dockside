@@ -2390,8 +2390,9 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           && decoding.ageDate(of: decoding.headline()!, at: at(0)) == nil,
           "Decoding shows the active average, undimmed and without an age")
     let mixed = native(at: 15, waiting: 4, decode: 54, prefill: 742.9, phase: "mixed", average: 60, last: 60)
-    check(mixed.isLiveDecoding(at: at(15)) && mixed.bubbleStateText(at: at(15)) == "Prefill-throttled"
-          && mixed.bubbleStateText(at: at(15), short: true) == "Throttled", "Mixed reads Prefill-throttled and counts as decoding")
+    check(mixed.isLiveDecoding(at: at(15)) && mixed.bubbleStateText(at: at(15)) == "Decoding"
+          && mixed.bubbleStateText(at: at(15), short: true) == "Decode" && mixed.effectivePhase(at: at(15))?.label == "Prefill-throttled",
+          "Mixed reads Decoding on the bubble, stays Prefill-throttled elsewhere and counts as decoding")
     check(decoding.headline()?.label == "All-decode avg" && decoding.prefillDetails.isEmpty,
           "A Ladder without the split fields labels its active average All-decode avg and adds no details")
     let prefilling = native(at: 30, running: 2, decode: 0, prefill: 742.9, phase: "prefilling", average: 60, last: 60,
@@ -2821,20 +2822,46 @@ private func checkActiveDecodeContract(in directory: URL) throws {
           && SparkStatus.updated(after: nil, previous: partlyMixed, at: at(20))!.headline()?.label == "All-decode avg",
           "Only an all-mixed window is labelled Avg with prefill")
 
-    // 25. A four-digit throttled speed keeps its unit in the 46-point cell of a tall Dock.
+    // 25. Mixed traffic puts no amber on the Dock bubble, and the compact cell draws it exactly as it draws decoding.
     for dark in [true, false] {
-        let fast = native(at: 0, decode: 10.4, prefill: 812, phase: "mixed", average: 12874.5, last: 12874.5)
-        let meters = UsageMetersView(frame: NSRect(x: 0, y: 0, width: 62, height: 100))
-        meters.stage = .compact
-        meters.now = at(0)
-        meters.readings = []
-        meters.spark = fast
-        let image = render(meters, dark: dark)
-        try write(image, name: "compact-tall-\(dark ? "dark" : "light")", to: directory)
-        // The speed row sits 17.5 to 31.5 points above the bottom at the largest compact scale, 1.25.
-        let unit = amberCount(image, DocksidePalette(dark: dark).resetText,
-                              in: NSRect(x: 0, y: 100 - 31.5 * 1.25, width: 62, height: 14 * 1.25))
-        check(unit > 10, "The unit is still drawn beside a long throttled speed (\(dark ? "dark" : "light")): \(unit) pixels")
+        let scheme = dark ? "dark" : "light"
+        let palette = DocksidePalette(dark: dark)
+        func bubble(_ status: SparkStatus, _ stage: DockStage, height: CGFloat, name: String) throws -> NSBitmapImageRep {
+            // The normal cell draws nothing when the view is narrower than its layout.
+            let width = stage == .normal ? BubblePanel.normalLayout(height: height, count: 1).width : 62
+            let meters = UsageMetersView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+            meters.stage = stage
+            meters.now = at(0)
+            meters.readings = []
+            meters.spark = status
+            let image = render(meters, dark: dark)
+            try write(image, name: "\(name)-\(scheme)", to: directory)
+            return image
+        }
+        func amber(_ image: NSBitmapImageRep, height: CGFloat) -> Int {
+            let cell = NSRect(x: 0, y: 0, width: image.size.width, height: height)
+            return amberCount(image, palette.amber, in: cell) + amberCount(image, palette.legible(palette.amber), in: cell)
+        }
+        // A four-digit speed still keeps its unit row in the 46-point cell of a tall Dock.
+        for speed in [55, 12874.5] {
+            let mixed = native(at: 0, decode: 10.4, prefill: 812, phase: "mixed", average: speed, last: speed)
+            let decoding = native(at: 0, decode: 10.4, prefill: 0, phase: "decoding", average: speed, last: speed)
+            let normal = try bubble(mixed, .normal, height: 50, name: "mixed-normal-\(Int(speed))")
+            check(amber(normal, height: 50) == 0, "The normal bubble draws no amber while mixed (\(scheme), \(speed))")
+            // The phase word sits left of "tok/s", 31 to 40.5 points below the top of a 50-point cell.
+            let layout = BubblePanel.normalLayout(height: 50, count: 1)
+            let word = amberCount(normal, palette.secondary,
+                                  in: NSRect(x: layout.inset, y: 31, width: layout.columnWidth / 2, height: 9.5))
+            check(word > 10, "The normal bubble draws the phase word in secondary gray while mixed (\(scheme), \(speed)): \(word) pixels")
+            let compact = try bubble(mixed, .compact, height: 100, name: "mixed-compact-\(Int(speed))")
+            let plain = try bubble(decoding, .compact, height: 100, name: "decoding-compact-\(Int(speed))")
+            check(amber(compact, height: 100) == 0
+                  && compact.representation(using: .png, properties: [:]) == plain.representation(using: .png, properties: [:]),
+                  "The compact bubble draws mixed as decoding, digits over units, with no amber (\(scheme), \(speed))")
+            // The unit row sits 9.5 to 19.5 points above the bottom at the largest compact scale, 1.25.
+            let unit = amberCount(compact, palette.resetText, in: NSRect(x: 0, y: 100 - 19.5 * 1.25, width: 62, height: 10 * 1.25))
+            check(unit > 10, "The unit row is drawn under the number while mixed (\(scheme), \(speed)): \(unit) pixels")
+        }
     }
 
     let oldLadder = native(at: 0, decode: 66, prefill: 0, phase: "decoding", average: 62.4, last: 62.4)
