@@ -258,6 +258,9 @@ final class BubblePanel: NSPanel {
     /// Original timestamps of accepted live readings and completed bursts, so clock-skewed live readings are never
     /// double-counted as bursts and out-of-order bursts never drop or double-plot.
     private var acceptedSparkReadingTimes: Set<Date> = []
+    /// Plotted timestamps of completed bursts, so a second delayed burst landing after an earlier burst restores
+    /// the idle break between them.
+    private var sparkBurstTimes: Set<Date> = []
     /// Gaps timed by when this Mac noticed (a failed or old poll), not by a reading of Spark.
     private var sparkSyntheticGaps: Set<Date> = []
     private var closeTimer: Timer?
@@ -342,9 +345,9 @@ final class BubblePanel: NSPanel {
                 sparkModels = nil
                 sparkSpeedSource = nil
             }
-            if let explicitSource = status.speedSource {
-                if let sparkSpeedSource, sparkSpeedSource != explicitSource { clearSparkSeries() }
-                sparkSpeedSource = explicitSource
+            if let source = status.speedSourceIdentity {
+                if let sparkSpeedSource, sparkSpeedSource != source { clearSparkSeries() }
+                sparkSpeedSource = source
             }
             let models = status.modelIdentity
             if !models.isEmpty {
@@ -376,7 +379,7 @@ final class BubblePanel: NSPanel {
                     }
                 }
                 markSparkGap(status, at: now, after: burst)
-                if let burst { ensureBurstBreak(after: burst, now: now) }
+                if let burst { ensureBurstBreaks(around: burst, now: now) }
             }
         } else {
             clearSparkSeries()
@@ -387,6 +390,7 @@ final class BubblePanel: NSPanel {
         let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
         sparkSyntheticGaps = sparkSyntheticGaps.filter { now.timeIntervalSince($0) <= longest }
         acceptedSparkReadingTimes = acceptedSparkReadingTimes.filter { now.timeIntervalSince($0) <= longest }
+        sparkBurstTimes = sparkBurstTimes.filter { now.timeIntervalSince($0) <= longest }
         spark = status
         scheduleSparkRefresh()
         updateContents(at: now)
@@ -396,6 +400,7 @@ final class BubblePanel: NSPanel {
         sparkHistory.removeAll()
         lastSparkSampleTime = nil
         acceptedSparkReadingTimes = []
+        sparkBurstTimes = []
         sparkMeasurement = nil
         sparkHadServerAverage = false
         sparkSyntheticGaps = []
@@ -421,24 +426,35 @@ final class BubblePanel: NSPanel {
     }
 
     /// Inserts a completed burst chronologically while preserving surrounding idle gaps. If an idle gap already sits
-    /// at `at`, the burst takes that slot (`ensureBurstBreak` restores separation after `markSparkGap` runs).
+    /// at `at`, the burst takes that slot (`ensureBurstBreaks` restores separation after `markSparkGap` runs).
     private func plotSparkBurst(_ point: SparkPoint, at: Date) -> Bool {
         var replacedGap = false
         let inserted = sparkHistory.insert(point, at: at) { existing in
             if existing == nil { replacedGap = true; return true }
             return false
         }
-        if inserted, replacedGap { sparkSyntheticGaps.remove(at) }
+        if inserted {
+            if replacedGap { sparkSyntheticGaps.remove(at) }
+            sparkBurstTimes.insert(at)
+        }
         return inserted
     }
 
-    /// Ensures a newly inserted completed burst never connects directly to a later plotted reading without an idle break.
-    private func ensureBurstBreak(after burst: Date, now: Date) {
-        guard let following = sparkHistory.nextSample(after: burst), following.value != nil else { return }
-        let ceiling = min(now, following.at)
-        let desired = burst.addingTimeInterval(Self.burstGapMargin)
-        let gapAt = desired < ceiling ? desired : burst.addingTimeInterval(ceiling.timeIntervalSince(burst) / 2)
-        if gapAt > burst, gapAt < ceiling { _ = sparkHistory.insert(nil, at: gapAt) }
+    /// Ensures a newly inserted completed burst never connects directly to an adjacent completed burst before it or
+    /// any plotted reading after it without an idle break.
+    private func ensureBurstBreaks(around burst: Date, now: Date) {
+        if let preceding = sparkHistory.previousSample(before: burst), preceding.value != nil,
+           sparkBurstTimes.contains(preceding.at) {
+            let desired = preceding.at.addingTimeInterval(Self.burstGapMargin)
+            let gapAt = desired < burst ? desired : preceding.at.addingTimeInterval(burst.timeIntervalSince(preceding.at) / 2)
+            if gapAt > preceding.at, gapAt < burst { _ = sparkHistory.insert(nil, at: gapAt) }
+        }
+        if let following = sparkHistory.nextSample(after: burst), following.value != nil {
+            let ceiling = min(now, following.at)
+            let desired = burst.addingTimeInterval(Self.burstGapMargin)
+            let gapAt = desired < ceiling ? desired : burst.addingTimeInterval(ceiling.timeIntervalSince(burst) / 2)
+            if gapAt > burst, gapAt < ceiling { _ = sparkHistory.insert(nil, at: gapAt) }
+        }
     }
 
     /// Adds a plotted sample. A reading taken just before a failed poll was noticed belongs after that break, not

@@ -1264,7 +1264,7 @@ struct SparkStatus: Codable, Equatable {
     }
 
     /// Effective speed source provenance, falling back to the source remembered across replies that omitted it.
-    private var speedSourceIdentity: SpeedSource? { speedSource ?? carriedSpeedSource }
+    var speedSourceIdentity: SpeedSource? { speedSource ?? carriedSpeedSource }
 
     /// True when this reply names an explicit speed source that differs from `earlier`'s source provenance.
     private func switchedSpeedSource(from earlier: SparkStatus?) -> Bool {
@@ -1277,14 +1277,13 @@ struct SparkStatus: Codable, Equatable {
         activeAvgTps != nil || lastActiveAvgTps != nil || cleanAvgTps != nil || lastCleanAvgTps != nil
     }
 
-    /// True when a fresh reachable reply explicitly resets every server speed and average to null (e.g., same-mode
-    /// counter engine switch on the same model).
+    /// True when a fresh reachable reply explicitly resets every server decode speed and average to null (e.g.,
+    /// same-mode counter engine switch on the same model, even if the first new reading is prefill-only).
     func isExplicitTelemetryReset(at now: Date) -> Bool {
         reachable && !isStale(at: now)
-            && declared.contains(.tps) && declared.contains(.lastActiveAvgTps)
+            && declared.isSuperset(of: [.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
             && tps == nil && !hasServerAverage
-            && recentDecodeTps == nil && recentPrefillTps == nil
-            && liveDecodeSpeed(at: now) == nil && livePrefill(at: now) == nil
+            && recentDecodeTps == nil && liveDecodeSpeed(at: now) == nil
     }
 
     /// True when this reply omits `speed_source` and explicitly declares null native averages.

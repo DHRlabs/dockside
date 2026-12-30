@@ -3056,12 +3056,11 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     let liveAt60 = idle(60, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(60),
                              "speed_source": "counter"])
     latePoll(liveAt60, at: 60)
-    // Burst at 60 collides with live sample at 60 -> insert fails, lastSparkRecentTime stays 45.
+    // Duplicate burst at 60 is rejected by timestamp deduplication without blocking an earlier distinct burst at 55.
     latePoll(idle(65, ["speed_source": "counter", "recent_decode_tps": 72.0, "recent_at": stamp(60)]), at: 65)
-    // A subsequent burst at 55 (> 45, < 60) still succeeds because 60 was not consumed!
     latePoll(idle(70, ["speed_source": "counter", "recent_decode_tps": 68.0, "recent_at": stamp(55)]), at: 70)
     check(lateCard.sparkSamples.compactMap { $0.value?.decode } == [55, 61, 68, 80],
-          "Failed burst insertion does not advance lastSparkRecentTime: \(lateCard.sparkSamples.compactMap { $0.value?.decode })")
+          "Timestamp deduplication skips colliding burst at 60 without blocking distinct burst at 55: \(lateCard.sparkSamples.compactMap { $0.value?.decode })")
 
     // Regression 3: Offline reply after a counter reading with omitted speed_source and explicit null averages
     // does not inherit .counter and returns headline(plottedAverage: 40) == nil.
@@ -3372,6 +3371,69 @@ private func checkAdaptiveSpark(in directory: URL) throws {
           && bridged.contains(where: { $0.at > at(15) && $0.at < at(30) && $0.value == nil })
           && bridged.contains(where: { $0.at == at(30) && $0.value?.decode == 80 }),
           "Delayed burst at 15 arriving at 45 inserts trailing break before live decode at 30: \(bridged.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // Regression 14 (Round 7 P2s):
+    // 1) Incomplete reply declaring only tps: null and last_active_avg_tps: null (omitting other averages) does NOT erase chart.
+    let partialKeepPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { partialKeepPanel.stop() }
+    partialKeepPanel.updateSpark(llamaCounter, at: at(0))
+    let partialTwoNulls = raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                               "speed_source": "counter", "tps": NSNull(), "last_active_avg_tps": NSNull(),
+                               "checked_at": stamp(15)])
+    partialKeepPanel.updateSpark(partialTwoNulls, at: at(15))
+    partialKeepPanel.checkCard.now = at(15)
+    check(partialKeepPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [71],
+          "Partial reply omitting three averages does not erase chart history")
+
+    // 2) Counter engine switch whose first new reading is prefill-only clears prior decode series before plotting prefill.
+    let prefillResetPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { prefillResetPanel.stop() }
+    prefillResetPanel.updateSpark(llamaCounter, at: at(0))
+    let prefillOnlyAfterSwitch = idle(15, ["models": [model], "running": 1, "phase": "prefilling",
+                                           "decode_tps": 0.0, "prefill_tps": 420.0, "decode_at": stamp(15),
+                                           "speed_source": "counter", "tps": NSNull(),
+                                           "active_avg_tps": NSNull(), "active_samples": 0,
+                                           "last_active_avg_tps": NSNull(), "clean_avg_tps": NSNull(),
+                                           "last_clean_avg_tps": NSNull()])
+    prefillResetPanel.updateSpark(prefillOnlyAfterSwitch, at: at(15))
+    prefillResetPanel.checkCard.now = at(15)
+    let prefillPoints = prefillResetPanel.checkCard.sparkSamples.compactMap(\.value)
+    check(prefillPoints.count == 1 && prefillPoints[0].decode == 0 && prefillPoints[0].prefill == 420,
+          "Prefill-only reading after counter engine switch clears prior 71 decode series before plotting prefill: \(prefillPoints)")
+
+    // 3) Cached provenance (omitted speed_source with carriedSpeedSource == .native) clears chart on counter idle reply.
+    let provPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { provPanel.stop() }
+    let omittedNativeLive = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 1, "waiting": 0, "lanes_total": 4,
+                    "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(15), "checked_at": stamp(15)]),
+        previous: native71, at: at(15)
+    )!
+    let cachedOmittedNativeLive = try cached(omittedNativeLive)
+    provPanel.updateSpark(cachedOmittedNativeLive, at: at(15))
+    let counterIdleAfterCached = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [model], "running": 0, "waiting": 0, "lanes_total": 4,
+                    "speed_source": "counter", "checked_at": stamp(30)]),
+        previous: cachedOmittedNativeLive, at: at(30)
+    )!
+    provPanel.updateSpark(counterIdleAfterCached, at: at(30))
+    provPanel.checkCard.now = at(30)
+    check(counterIdleAfterCached.tps == nil && provPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Cached native provenance clears chart when counter idle reply arrives")
+
+    // 4) Two delayed bursts (10 at time 30, then 25 at time 45) stay separated by an idle break between 10 and 25.
+    let twoDelayedPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { twoDelayedPanel.stop() }
+    twoDelayedPanel.updateSpark(idle(30, ["speed_source": "counter", "recent_decode_tps": 50.0, "recent_at": stamp(10)]),
+                                at: at(30))
+    twoDelayedPanel.updateSpark(idle(45, ["speed_source": "counter", "recent_decode_tps": 62.0, "recent_at": stamp(25)]),
+                                at: at(45))
+    twoDelayedPanel.checkCard.now = at(45)
+    let twoDelayed = twoDelayedPanel.checkCard.sparkSamples
+    check(twoDelayed.contains(where: { $0.at == at(10) && $0.value?.decode == 50 })
+          && twoDelayed.contains(where: { $0.at > at(10) && $0.at < at(25) && $0.value == nil })
+          && twoDelayed.contains(where: { $0.at == at(25) && $0.value?.decode == 62 }),
+          "Two delayed bursts at 10 and 25 stay separated by an idle break: \(twoDelayed.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
 
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
