@@ -4,7 +4,7 @@ import AppKit
 struct SparkLanes: Equatable {
     /// Lanes the Spark reports.
     let reported: Int
-    /// Lanes drawn: the setting when it is 1...12, else the reported count (at most 12).
+    /// Lanes drawn: the setting when it is 1...16, else the reported count (at most 16).
     let shown: Int
     /// Drawn lanes that are busy.
     let lit: Int
@@ -17,7 +17,8 @@ struct SparkLanes: Equatable {
 
     init(_ status: SparkStatus, setting: Int, running: Int? = nil, at now: Date = Date()) {
         reported = status.lanesTotal
-        shown = setting > 0 ? min(12, max(1, setting)) : min(12, max(0, status.lanesTotal))
+        let most = DocksideSettings.sparkLaneRange.upperBound
+        shown = setting > 0 ? min(most, max(1, setting)) : min(most, max(0, status.lanesTotal))
         known = status.countsKnown(at: now)
         let busy = known ? min(SparkStatus.maxCount, max(0, running ?? status.busyLanes(at: now))) : 0
         lit = min(busy, shown)
@@ -152,8 +153,10 @@ enum SparkDrawing {
             drawWaitingPill(waiting, x: pillLeft, centerY: top - 11.5 * s, height: 12 * s,
                             maxRight: pillRight, fontSize: 9 * s, radius: 3.5 * s, palette: palette)
         }
+        // Many lanes give up gap before block width.
+        let laneGap: CGFloat = (lanes.shown > 12 ? 1.2 : lanes.shown > 8 ? 1.8 : 2.5) * s
         drawLaneRow(status, lanes: lanes, in: NSRect(x: cell.minX, y: top - 31 * s, width: cell.width, height: 8 * s),
-                    gap: 2.5 * s, rounded: theme == .glass || theme == .ticks, palette: palette)
+                    gap: laneGap, rounded: theme == .glass || theme == .ticks, palette: palette)
         let unit = "tok/s"
         let rates = status.prefillForms(at: now)
         let prefilling = !rates.isEmpty

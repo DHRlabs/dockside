@@ -247,6 +247,10 @@ final class BubblePanel: NSPanel {
     /// The endpoint and measurement the plotted samples came from; a change in either starts the chart over.
     private var sparkSource: String?
     private var sparkMeasurement: SparkStatus.Measurement?
+    /// The models the plotted samples came from; a different set starts the chart over.
+    private var sparkModels: Set<String>?
+    /// The newest completed burst already plotted, so a repeated poll never plots it again.
+    private var lastSparkRecentTime: Date?
     /// Gaps timed by when this Mac noticed (a failed or old poll), not by a reading of Spark.
     private var sparkSyntheticGaps: Set<Date> = []
     private var closeTimer: Timer?
@@ -327,20 +331,36 @@ final class BubblePanel: NSPanel {
                 || (measurement != nil && sparkMeasurement != nil && measurement != sparkMeasurement) {
                 clearSparkSeries()
             }
+            if status.source != sparkSource { sparkModels = nil }
+            let models = Set(status.models.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty })
+            if status.reachable, !models.isEmpty {
+                if let sparkModels, sparkModels != models { clearSparkSeries() }
+                sparkModels = models
+            }
             sparkSource = status.source
             sparkMeasurement = measurement ?? sparkMeasurement
-            // Only live decoding and prefill readings are plotted, each once; any other is a break in the line.
+            // Only live decoding, live prefill and completed bursts are plotted, each once; the rest is a break.
             if let point = status.chartPoint(at: now) {
                 let read = status.readAt ?? now
                 if lastSparkSampleTime.map({ read > $0 }) ?? true, plotSparkSample(point, at: min(now, read)) {
                     lastSparkSampleTime = read
                 }
             } else {
-                markSparkGap(status, at: now)
+                // A burst that ran between two polls goes in before the idle break at this one.
+                var burst: Date?
+                if let recent = status.recentChartPoint(at: now),
+                   lastSparkRecentTime.map({ recent.at > $0 }) ?? true {
+                    let at = min(now.addingTimeInterval(-1), recent.at)
+                    if plotSparkSample(recent.point, at: at) { burst = at }
+                    lastSparkRecentTime = recent.at
+                }
+                markSparkGap(status, at: now, after: burst)
             }
         } else {
             clearSparkSeries()
             sparkSource = nil
+            sparkModels = nil
         }
         let longest = TimeInterval((DocksideSettings.sparkHistoryRange.upperBound) * 60)
         sparkSyntheticGaps = sparkSyntheticGaps.filter { now.timeIntervalSince($0) <= longest }
@@ -352,17 +372,20 @@ final class BubblePanel: NSPanel {
     private func clearSparkSeries() {
         sparkHistory.removeAll()
         lastSparkSampleTime = nil
+        lastSparkRecentTime = nil
         sparkMeasurement = nil
         sparkSyntheticGaps = []
     }
 
     /// Every reading with neither decoding nor prefill marks a gap, the first one included, so neither the line nor the tooltip
     /// reaches across it. It is timed by its own reading when that is recent, so the next plotted one still lands after it.
-    private func markSparkGap(_ status: SparkStatus, at now: Date) {
+    /// The break after a burst plotted by the same reply always lands after it, even when the reading's time does not.
+    private func markSparkGap(_ status: SparkStatus, at now: Date, after burst: Date? = nil) {
         let readAt = status.hasActiveDecodeFields ? status.readAt : status.checkedAt
         let own = status.reachable && !status.isStale(at: now)
             ? readAt.flatMap { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) ? $0 : nil } : nil
-        let at = min(now, own ?? now)
+        let read = min(now, own ?? now)
+        let at = burst.map { max(read, $0.addingTimeInterval(1)) } ?? read
         if sparkHistory.append(nil, at: at, replacingLast: false), own == nil { sparkSyntheticGaps.insert(at) }
     }
 
@@ -763,7 +786,7 @@ final class UsageMetersView: NSView {
     /// Average over plotted decoding samples, used when an older Ladder or legacy health averages nothing.
     var sparkAverage: Double?
     var sparkMinutes = DocksideSettings.sparkHistoryDefault
-    /// The Spark Lanes setting: 0 follows the reported lanes, 1...12 shows that many.
+    /// The Spark Lanes setting: 0 follows the reported lanes, 1...16 shows that many.
     var sparkLanes = 0
     var theme: DocksideTheme = .material
     var stage: DockStage = .normal

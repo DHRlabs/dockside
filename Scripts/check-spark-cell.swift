@@ -2863,6 +2863,122 @@ private func checkActiveDecodeContract(in directory: URL) throws {
 /// Draws each state as the Dock bubble (normal and compact), the overlay tile (two and three columns) and the zoomed
 /// card, dark and light.
 @MainActor
+private func checkAdaptiveSpark(in directory: URL) throws {
+    let base = Date(timeIntervalSince1970: (Date().timeIntervalSince1970).rounded(.down))
+    func at(_ offset: TimeInterval) -> Date { base.addingTimeInterval(offset) }
+    func stamp(_ offset: TimeInterval) -> String { ISO8601DateFormatter().string(from: at(offset)) }
+    /// An idle current-Ladder reply with every average an explicit null.
+    func idle(_ offset: TimeInterval, _ extra: [String: Any] = [:]) -> SparkStatus {
+        var object: [String: Any] = [
+            "reachable": true, "models": [model], "tps": NSNull(), "running": 0, "waiting": 0, "lanes_total": 16,
+            "checked_at": stamp(offset), "decode_tps": NSNull(), "prefill_tps": NSNull(), "phase": "idle",
+            "decode_at": stamp(offset), "active_avg_tps": NSNull(), "active_samples": 0,
+            "last_active_avg_tps": NSNull(), "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull()
+        ]
+        object.merge(extra) { _, new in new }
+        return try! JSONDecoder().decode(SparkStatus.self, from: JSONSerialization.data(withJSONObject: object))
+    }
+    func cached(_ status: SparkStatus) throws -> SparkStatus {
+        try JSONDecoder().decode(SparkStatus.self, from: JSONEncoder().encode(status))
+    }
+
+    // Cold start: only a Ladder that says its speed is counter-backed or legacy may stand a reading in.
+    let reading: [String: Any] = ["tps": 42.0, "tps_at": stamp(0)]
+    for source in ["counter", "legacy"] {
+        let cold = idle(0, reading.merging(["speed_source": source]) { _, new in new })
+        check(cold.headline()?.value == 42 && cold.headline()?.source == .lastReading
+              && cold.headline(plottedAverage: 30)?.source == .plottedAverage
+              && cold.headline(plottedAverage: 30)?.value == 30,
+              "A \(source) speed source with no average yet shows its reading")
+        let started = SparkStatus.updated(after: cold, previous: nil, at: at(0))!
+        let lost = SparkStatus.updated(after: nil, previous: started, at: at(15))!
+        let bare = try JSONDecoder().decode(SparkStatus.self, from: Data(#"{"reachable":false}"#.utf8))
+        let down = SparkStatus.updated(after: bare, previous: started, at: at(15))!
+        let restored = try cached(lost)
+        for status in [started, lost, down, restored, started.normalized(at: at(400))] {
+            check(status.tps == 42 && status.tpsAt == at(0) && status.headline()?.value == 42
+                  && status.speedSource?.rawValue == source,
+                  "A \(source) reading keeps its speed, time and source offline and cached: \(String(describing: status.headline()))")
+        }
+    }
+    for extra in [["speed_source": "native"], [:]] as [[String: Any]] {
+        let native = idle(0, reading.merging(extra) { _, new in new })
+        check(native.headline(plottedAverage: 30) == nil && native.headline() == nil,
+              "A native Ladder's explicit nulls still show no speed: \(extra)")
+    }
+
+    // A completed burst is plotted once, lights no lane and is followed by the idle break.
+    let burst: [String: Any] = ["speed_source": "counter", "recent_decode_tps": 55.0, "recent_prefill_tps": 400.0,
+                                "recent_at": stamp(7)]
+    let finished = idle(15, burst)
+    let recached = try cached(finished)
+    check(recached == finished && finished.recentChartPoint(at: at(15))?.point.decode == 55
+          && finished.recentChartPoint(at: at(15))?.point.prefill == 400
+          && finished.recentChartPoint(at: at(15))?.at == at(7), "The burst fields decode and survive the cache")
+    check(finished.recentChartPoint(at: at(68)) == nil && finished.recentChartPoint(at: at(400)) == nil,
+          "An old burst is not plotted")
+    let gone = SparkStatus.updated(after: nil, previous: finished, at: at(20))!
+    let regone = try cached(gone)
+    check(gone.recentChartPoint(at: at(20)) == nil && regone.recentChartPoint(at: at(20)) == nil,
+          "A burst is never carried into an offline status")
+    check(finished.busyLanes(at: at(15)) == 0 && SparkLanes(finished, setting: 0, at: at(15)).lit == 0
+          && finished.chartPoint(at: at(15)) == nil, "A completed burst lights no lane")
+    let panel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { panel.stop() }
+    let card = panel.checkCard
+    var plotted: [Double?] { card.sparkSamples.map { $0.value?.decode } }
+    func poll(_ status: SparkStatus, at offset: TimeInterval) {
+        card.now = at(offset)
+        panel.updateSpark(status, at: at(offset))
+    }
+    poll(idle(0), at: 0)
+    poll(finished, at: 15)
+    check(plotted == [nil, 55, nil], "A burst between polls is a point followed by a break: \(plotted)")
+    poll(idle(30, burst), at: 30)
+    check(plotted.compactMap { $0 } == [55] && plotted.last == .some(nil), "A repeated burst plots once: \(plotted)")
+    // A reading timed no later than its burst, and a burst stamped ahead of this Mac's clock.
+    poll(idle(45, ["decode_at": stamp(40), "recent_decode_tps": 60.0, "recent_at": stamp(40)]), at: 45)
+    poll(idle(60, ["recent_decode_tps": 65.0, "recent_at": stamp(70)]), at: 60)
+    check(plotted == [nil, 55, nil, nil, 60, nil, 65, nil], "Every burst is followed by its own break: \(plotted)")
+
+    // A different model set starts the chart over; the same set in another order does not.
+    let pair = [model, secondModel]
+    poll(idle(75, ["models": pair, "recent_decode_tps": 70.0, "recent_at": stamp(72)]), at: 75)
+    check(plotted == [70, nil], "A model switch drops the old model's points: \(plotted)")
+    poll(idle(90, ["models": [" \(secondModel) ", model]]), at: 90)
+    poll(idle(105, ["models": [String]()]), at: 105)
+    check(plotted.compactMap { $0 } == [70], "The same models, or none named, keep the chart: \(plotted)")
+    poll(idle(120, ["models": [secondModel]]), at: 120)
+    check(plotted.compactMap { $0 }.isEmpty, "Dropping a model starts over: \(plotted)")
+
+    for (name, short) in [("DeepSeek-V4.1-Flash-1214-DERISKED-FP8", "DeepSeek V4.1 Flash"),
+                          ("NemoChonk-Flash-422B-Derisked", "NemoChonk Flash 422B"),
+                          ("Qwen/Qwen3-Coder-Next-FP8", "Qwen3 Coder Next"),
+                          ("Llama-3.3-70B-Instruct-AWQ", "Llama 3.3 70B"), ("glm-4.7-flash", "glm 4.7 flash"),
+                          ("Model_Big-4.5bpw-exl3", "Model Big"), ("Qwen3-Next-80B-A3B", "Qwen3 Next 80B"),
+                          ("mistral", "mistral"), ("org/chat", "chat")] {
+        let shown = idle(0, ["models": [name]]).shortModel
+        check(shown == short, "\(name) reads \(short): \(shown ?? "-")")
+    }
+
+    // Sixteen lanes on the bubble, the overview tile and the zoomed card, and +N past them.
+    let sixteen = idle(0, ["running": 16, "phase": "decoding", "decode_tps": 80.0, "speed_source": "counter",
+                           "models": ["DeepSeek-V4.1-Flash-1214-DERISKED-FP8"]])
+    let over = idle(0, ["running": 19, "lanes_total": 19])
+    check(SparkLanes(sixteen, setting: 0, at: at(0)).lit == 16 && SparkLanes(over, setting: 0, at: at(0)).shown == 16
+          && SparkLanes(over, setting: 0, at: at(0)).extraWaiting == 3, "Sixteen lanes draw, the rest wait as +N")
+    let hover = HoverCardPanel()
+    hover.card.now = at(0)
+    hover.update([], spark: sixteen, sparkSamples: [])
+    _ = hover.size(maxWidth: 800, maxHeight: 700)
+    hover.card.frame.size = hover.card.fit(maxWidth: 644)
+    try write(render(hover.card, dark: true), name: "lanes-16-overview", to: directory)
+    hover.card.zoomTo(.spark)
+    hover.card.frame.size = hover.card.fit(maxWidth: 644)
+    try write(render(hover.card, dark: true), name: "lanes-16-zoom", to: directory)
+}
+
+@MainActor
 private func renderStates(_ states: [(String, SparkStatus, Date)], in directory: URL) throws {
     for (dark, scheme) in [(true, "dark"), (false, "light")] {
         var bubbles: [NSBitmapImageRep] = []
@@ -2975,6 +3091,7 @@ private struct SparkCellCheck {
         try checkActiveDecodeContract(in: directory)
         try await checkSourcesAndRedraws(url: url, session: session, in: directory)
         try await checkResetsNullsAndCounts(url: url, session: session, in: directory)
+        try checkAdaptiveSpark(in: directory)
         if failures > 0 { exit(1) }
         print("Spark cell checks passed")
     }

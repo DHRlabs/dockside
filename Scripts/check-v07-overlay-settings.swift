@@ -1086,7 +1086,7 @@ private enum OverlaySettingsCheck {
 
     private static func verifySplitLanes() throws {
         let now = Date()
-        // Lane math: Auto follows the reported count, a manual count clamps to 1...12, busy sessions past the last
+        // Lane math: Auto follows the reported count, a manual count clamps to 1...16, busy sessions past the last
         // drawn lane roll into the waiting count, and an offline Spark never claims a queue.
         let auto = SparkLanes(sparkJSON(running: 2, waiting: 1, total: 6, at: now), setting: 0)
         precondition((auto.reported, auto.shown, auto.lit, auto.hiddenBusy, auto.extraWaiting) == (6, 6, 2, 0, 1), "\(auto)")
@@ -1094,9 +1094,12 @@ private enum OverlaySettingsCheck {
         precondition((fewer.shown, fewer.lit, fewer.hiddenBusy, fewer.extraWaiting) == (2, 2, 3, 4), "\(fewer)")
         let more = SparkLanes(sparkJSON(running: 2, waiting: 0, total: 4, at: now), setting: 9)
         precondition((more.shown, more.lit, more.hiddenBusy, more.extraWaiting) == (9, 2, 0, 0), "\(more)")
-        precondition(SparkLanes(sparkJSON(running: 0, waiting: 0, total: 30, at: now), setting: 0).shown == 12
-                     && SparkLanes(sparkJSON(running: 0, waiting: 0, total: 4, at: now), setting: 99).shown == 12
+        precondition(SparkLanes(sparkJSON(running: 0, waiting: 0, total: 30, at: now), setting: 0).shown == 16
+                     && SparkLanes(sparkJSON(running: 0, waiting: 0, total: 16, at: now), setting: 0).shown == 16
+                     && SparkLanes(sparkJSON(running: 0, waiting: 0, total: 4, at: now), setting: 99).shown == 16
                      && SparkLanes(sparkJSON(running: 0, waiting: 0, total: 4, at: now), setting: 1).shown == 1)
+        let over = SparkLanes(sparkJSON(running: 20, waiting: 1, total: 20, at: now), setting: 0)
+        precondition((over.shown, over.lit, over.hiddenBusy, over.extraWaiting) == (16, 16, 4, 5), "\(over)")
         let down = SparkLanes(sparkJSON(running: 3, waiting: 2, total: 6, reachable: false, at: now), setting: 2)
         precondition(down.lit == 0 && down.extraWaiting == 0 && down.hiddenBusy == 0, "\(down)")
 
@@ -1106,7 +1109,7 @@ private enum OverlaySettingsCheck {
             let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
             let palette = DocksidePalette(dark: dark)
             let scale = 4
-            for total in [4, 6, 8] {
+            for total in [4, 6, 8, 12, 16] {
                 let busy = sparkJSON(running: total, waiting: 0, total: total, at: now)
                 let cell = NSRect(x: 0, y: 0, width: 90, height: 50)
                 let normal = drawImage(size: cell.size, scale: scale, appearance: appearance) { _ in
@@ -1993,7 +1996,7 @@ private enum OverlaySettingsCheck {
         precondition(wild.tps == nil && wild.running == 100_000 && wild.waiting == 100_000 && wild.lanesTotal == 100_000
                      && wild.lanesOurs == 0, "Spark counts clamp and an absurd speed is dropped")
         let wildLanes = SparkLanes(wild, setting: 0, running: Int.max)
-        precondition(wildLanes.extraWaiting == 100_000 + 99_988 && wildLanes.lit == 12, "Lane math never overflows: \(wildLanes)")
+        precondition(wildLanes.extraWaiting == 100_000 + 99_984 && wildLanes.lit == 16, "Lane math never overflows: \(wildLanes)")
         precondition(status(#"{"reachable":true,"tps":-1,"running":-9,"waiting":2.6e0}"#).tps == nil)
         let fast = sparkJSON(running: 2, waiting: 3, total: 6, tps: 1_000_000, at: now)
         precondition(fast.tps == 1_000_000)
@@ -2757,8 +2760,8 @@ private enum OverlaySettingsCheck {
         lanesStepper.integerValue = 12
         precondition(lanesStepper.sendAction(lanesStepper.action, to: lanesStepper.target) && settings.sparkLanes == 12)
         lanesStepper.integerValue = 40
-        precondition(lanesStepper.sendAction(lanesStepper.action, to: lanesStepper.target) && settings.sparkLanes == 12,
-                     "Lane counts stop at 12")
+        precondition(lanesStepper.sendAction(lanesStepper.action, to: lanesStepper.target) && settings.sparkLanes == 16,
+                     "Lane counts stop at 16")
         let reportedCaption = SettingsWindowController.lanesCaption(setting: 2, reported: 6)
         precondition(reportedCaption.contains("2 of 6") && reportedCaption.contains("+N")
                      && SettingsWindowController.lanesCaption(setting: 9, reported: 6).contains("idle")
