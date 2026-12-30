@@ -1137,20 +1137,43 @@ private func checkDecodeChart(
                                                       live: false, now: at(0))
         check(legend == "last \(SparkStatus.speedString(29.9)) · Busy", "The legend names the last decode (\(scheme)): \(legend ?? "nil")")
 
+        // The device column an age lands in on a 2x overview plot, and the green rows in one such column.
+        func deviceColumn(_ plot: NSRect, age: Double) -> Int {
+            Int(floor((plot.maxX - plot.width * age / 7200) * 2))
+        }
+        func greenRows(_ image: NSBitmapImageRep, _ plot: NSRect, column: Int) -> [CGFloat] {
+            layerRows(image, column: (CGFloat(column) + 0.5) / 2, in: (plot.minY - 2)...(plot.maxY + 1)).green
+        }
+
         // Two readings on one device pixel: one green bar from zero to the peak, never their sum.
         let collapsed = sampleHover([
             SparkSample(at: at(-615), value: nil),
-            SparkSample(at: at(-600.4), value: 40),
-            SparkSample(at: at(-600), value: 80),
+            SparkSample(at: at(-608), value: 40),
+            SparkSample(at: at(-604), value: 80),
             SparkSample(at: at(-585), value: nil)
         ], status: now, minutes: 120, threeColumn: true)
         let cPlot = overviewPlot(collapsed)
         let cImage = render(collapsed.card, dark: dark, scale: 2)
-        let cRows = stride(from: cPlot.maxX - cPlot.width * 600 / 7200 - 1, through: cPlot.maxX - cPlot.width * 600 / 7200 + 1, by: 0.5)
-            .flatMap { layerRows(cImage, column: $0, in: (cPlot.minY - 2)...(cPlot.maxY + 1)).green }
+        let cColumn = deviceColumn(cPlot, age: 608)
+        let cRows = greenRows(cImage, cPlot, column: cColumn)
+        let cSides = [cColumn - 1, cColumn + 1].map { greenRows(cImage, cPlot, column: $0).count }
         let cTop = cPlot.maxY - cPlot.height * (80 / 92.0)
-        check(abs((cRows.min() ?? -99) - cTop) <= 1.5 && abs((cRows.max() ?? -99) - cPlot.maxY) <= 1.5,
-              "A collapsed column is one green peak bar (\(scheme)): \(cRows.min() ?? -1)...\(cRows.max() ?? -1) \(cTop)")
+        check(cColumn == deviceColumn(cPlot, age: 604) && cSides == [0, 0]
+              && abs((cRows.min() ?? -99) - cTop) <= 1.5 && abs((cRows.max() ?? -99) - cPlot.maxY) <= 1.5,
+              "A collapsed column is one green peak bar (\(scheme)): \(cRows.min() ?? -1)...\(cRows.max() ?? -1) "
+              + "\(cTop) sides=\(cSides)")
+
+        // Readings closer than a stroke keep their own heights: the line never paints a low column up to its neighbor.
+        let denseSamples = (0...8).map { SparkSample(at: at(Double($0) * 15 - 610), value: $0 % 2 == 0 ? 70 : 10) }
+        let dense = sampleHover(denseSamples, status: now, minutes: 120, threeColumn: true)
+        let dPlot = overviewPlot(dense)
+        let dImage = render(dense.card, dark: dark, scale: 2)
+        let dColumns = Dictionary(grouping: denseSamples) { deviceColumn(dPlot, age: at(0).timeIntervalSince($0.at)) }
+        let lowColumns = dColumns.filter { $0.value.allSatisfy { $0.value == 10 } }.keys.sorted()
+        let lowTops = lowColumns.map { greenRows(dImage, dPlot, column: $0).min() ?? -99 }
+        let lowTop = dPlot.maxY - dPlot.height * (10 / 80.5)
+        check(!lowColumns.isEmpty && lowTops.allSatisfy { abs($0 - lowTop) <= 1.5 },
+              "Dense 70/10 readings leave the 10 tok/s columns at 10 (\(scheme)): \(lowTops) \(lowTop)")
 
         // Sharp zero ramps: only against a break, never at an open end, and never in the figures or tooltip.
         do {
@@ -2018,10 +2041,10 @@ private func checkActiveDecodeContract(in directory: URL) throws {
             let decoding = native(at: 0, decode: 10.4, prefill: 0, phase: "decoding", average: speed, last: speed)
             let normal = try bubble(mixed, .normal, height: 50, name: "mixed-normal-\(Int(speed))")
             check(amber(normal, height: 50) == 0, "The normal bubble draws no amber while mixed (\(scheme), \(speed))")
-            // The phase word sits left of "tok/s", 31 to 40.5 points below the top of a 50-point cell.
+            // The phase word sits left of "tok/s", 36 to 47.5 points below the top of a 50-point cell.
             let layout = BubblePanel.normalLayout(height: 50, count: 1)
             let word = amberCount(normal, palette.secondary,
-                                  in: NSRect(x: layout.inset, y: 31, width: layout.columnWidth / 2, height: 9.5))
+                                  in: NSRect(x: layout.inset, y: 36, width: layout.columnWidth / 2, height: 11.5))
             check(word > 10, "The normal bubble draws the phase word in secondary gray while mixed (\(scheme), \(speed)): \(word) pixels")
             let compact = try bubble(mixed, .compact, height: 100, name: "mixed-compact-\(Int(speed))")
             let plain = try bubble(decoding, .compact, height: 100, name: "decoding-compact-\(Int(speed))")

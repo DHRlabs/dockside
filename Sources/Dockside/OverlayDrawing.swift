@@ -318,6 +318,46 @@ func drawSparkChart(_ samples: [SparkSample], now: Date, top: Double, in rect: N
             continue
         }
 
+        // A change of reading narrower than a stroke would paint over its lower neighbor, so those columns are
+        // drawn as measured bars and the curve is kept out of them.
+        let shiftThreshold = max(0.001, top * 0.05)
+        var overrideCols = Set<Int>()
+        func override(_ col: Int) {
+            if !sharedColumns.contains(col), col >= bound.left, col < bound.right { overrideCols.insert(col) }
+        }
+        var columnFirst: [Int: Double] = [:]
+        for reading in info.readings {
+            let col = pixelColumn(forAge: reading.age)
+            if let existing = columnFirst[col] {
+                if abs(reading.value - existing) > shiftThreshold { override(col) }
+            } else {
+                columnFirst[col] = reading.value
+            }
+        }
+        for (a, b) in zip(info.readings, info.readings.dropFirst())
+        where abs(b.value - a.value) > shiftThreshold && xForAge(b.age) - xForAge(a.age) < 2.0 {
+            override(pixelColumn(forAge: a.age))
+            override(pixelColumn(forAge: b.age))
+        }
+        for reading in info.readings {
+            let col = pixelColumn(forAge: reading.age)
+            if overrideCols.contains(col) { collapsedColumns[col, default: []].append(reading.value) }
+        }
+
+        // Contiguous clip rects between the override columns, so continuous fills and strokes never touch them.
+        var nonOverrideRects: [CGRect] = []
+        var runStart = bound.left
+        for col in overrideCols.sorted() + [bound.right] {
+            if col > runStart {
+                let l = runStart == bound.left ? segClipLeft : CGFloat(runStart) / deviceScale
+                let r = col == bound.right ? segClipRight : CGFloat(col) / deviceScale
+                // Vertical clip stops at `base` so horizontal ramp tails never paint below the plot baseline.
+                nonOverrideRects.append(CGRect(x: l, y: clipTop, width: r - l, height: clipBottom - clipTop))
+            }
+            runStart = col + 1
+        }
+        guard !nonOverrideRects.isEmpty else { continue }
+
         let line = CGMutablePath()
         line.move(to: points[0])
         for (left, right) in zip(points, points.dropFirst()) { addSmoothCurve(line, from: left, to: right) }
@@ -329,8 +369,7 @@ func drawSparkChart(_ samples: [SparkSample], now: Date, top: Double, in rect: N
         area.closeSubpath()
 
         ctx.saveGState()
-        // Vertical clip stops at `base` so horizontal ramp tails never paint below the plot baseline.
-        ctx.clip(to: CGRect(x: segClipLeft, y: clipTop, width: segClipRight - segClipLeft, height: clipBottom - clipTop))
+        ctx.clip(to: nonOverrideRects)
         ctx.addPath(area)
         ctx.setFillColor(palette.spark.withAlphaComponent(decodeFill).cgColor)
         ctx.fillPath()
