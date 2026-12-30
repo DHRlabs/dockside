@@ -3165,20 +3165,87 @@ private func checkAdaptiveSpark(in directory: URL) throws {
     let gapPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { gapPanel.stop() }
     gapPanel.updateSpark(idle(15, ["decode_at": stamp(15)]), at: at(15))
+    gapPanel.updateSpark(idle(22, ["running": 1, "phase": "decoding", "decode_tps": 77.0, "decode_at": stamp(22),
+                                   "speed_source": "counter"]), at: at(22))
     gapPanel.updateSpark(idle(30, ["speed_source": "counter", "recent_decode_tps": 52.0, "recent_at": stamp(15)]),
                          at: at(30))
     gapPanel.checkCard.now = at(30)
     let afterGapCollide = gapPanel.checkCard.sparkSamples
     check(afterGapCollide.contains(where: { $0.at == at(15) && $0.value?.decode == 52 })
-          && afterGapCollide.contains(where: { $0.at > at(15) && $0.value == nil }),
-          "Burst at exact idle-gap timestamp 15 replaces gap and re-inserts trailing break: \(afterGapCollide.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+          && afterGapCollide.contains(where: { $0.at > at(15) && $0.at < at(22) && $0.value == nil }),
+          "Burst at exact idle-gap timestamp 15 replaces gap and re-inserts break before live decode at 22: \(afterGapCollide.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
     gapPanel.updateSpark(idle(35, ["speed_source": "counter", "recent_decode_tps": 64.0, "recent_at": stamp(25)]),
                          at: at(35))
     gapPanel.updateSpark(idle(40, ["speed_source": "counter", "recent_decode_tps": 59.0, "recent_at": stamp(20)]),
                          at: at(40))
     gapPanel.checkCard.now = at(40)
-    check(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [52, 59, 64],
+    check(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode } == [52, 59, 77, 64],
           "Out-of-order burst at 20 after burst at 25 still plots chronologically: \(gapPanel.checkCard.sparkSamples.compactMap { $0.value?.decode })")
+
+    // Regression 10 (Round 3 P1 & P2s):
+    // 1) recall restores model identity across unnamed counter reply after poller restart.
+    var restartedUnnamed = raw(["reachable": true, "running": 0, "waiting": 0, "lanes_total": 8,
+                                "checked_at": stamp(15), "speed_source": "counter", "tps": 42.0, "tps_at": stamp(15)])
+    restartedUnnamed.recall(modelACounter.speedTimes, models: modelACounter.identityModels)
+    let restartedUnnamedMerged = SparkStatus.updated(after: restartedUnnamed, previous: nil, at: at(15))!
+    let modelBAfterRestart = SparkStatus.updated(
+        after: raw(["reachable": true, "models": [secondModel], "running": 0, "waiting": 0,
+                    "lanes_total": 8, "checked_at": stamp(30), "speed_source": "counter"]),
+        previous: restartedUnnamedMerged, at: at(30)
+    )!
+    check(restartedUnnamedMerged.models.isEmpty && restartedUnnamedMerged.modelIdentity == [model]
+          && modelBAfterRestart.tps == nil && modelBAfterRestart.headline() == nil,
+          "Recall restores model identity onto unnamed reply so subsequent Model B drops old speed")
+
+    // 2) Offline explicit speed_source=legacy clears native chart speeds.
+    let offlineLegacyPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { offlineLegacyPanel.stop() }
+    offlineLegacyPanel.updateSpark(idle(0, ["running": 1, "phase": "decoding", "decode_tps": 71.0, "decode_at": stamp(0),
+                                            "speed_source": "native"]), at: at(0))
+    let offlineLegacyReply = raw(["reachable": false, "models": [model], "speed_source": "legacy",
+                                  "tps": 21.0, "tps_at": stamp(15), "checked_at": stamp(15)])
+    offlineLegacyPanel.updateSpark(offlineLegacyReply, at: at(15))
+    offlineLegacyPanel.checkCard.now = at(15)
+    check(offlineLegacyReply.measurement(at: at(15)) == .legacy
+          && offlineLegacyPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty
+          && offlineLegacyReply.headline()?.value == 21,
+          "Offline explicit speed_source=legacy clears native chart and shows 21")
+
+    // 3) Live-sample collision at exact timestamp 15 preserves live sample and inserts idle break immediately after.
+    let liveCollidePanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { liveCollidePanel.stop() }
+    liveCollidePanel.updateSpark(idle(15, ["running": 1, "phase": "decoding", "decode_tps": 70.0, "decode_at": stamp(15),
+                                           "speed_source": "counter"]), at: at(15))
+    liveCollidePanel.updateSpark(idle(15, ["decode_at": stamp(15), "speed_source": "counter",
+                                           "recent_decode_tps": 55.0, "recent_at": stamp(15)]), at: at(30))
+    liveCollidePanel.updateSpark(idle(45, ["running": 1, "phase": "decoding", "decode_tps": 75.0, "decode_at": stamp(45),
+                                           "speed_source": "counter"]), at: at(45))
+    liveCollidePanel.checkCard.now = at(45)
+    let collidedSamples = liveCollidePanel.checkCard.sparkSamples
+    check(collidedSamples.contains(where: { $0.at == at(15) && $0.value?.decode == 70 })
+          && collidedSamples.contains(where: { $0.at > at(15) && $0.at < at(45) && $0.value == nil })
+          && collidedSamples.contains(where: { $0.at == at(45) && $0.value?.decode == 75 }),
+          "Live-sample collision at 15 preserves live sample and inserts idle break before 45: \(collidedSamples.map { ($0.at.timeIntervalSince(base), $0.value?.decode) })")
+
+    // 4) Partial offline reply omitting measurement fields preserves burst-only counter headline.
+    let burstOnlyCounter = SparkStatus.updated(
+        after: idle(0, ["models": [model], "speed_source": "counter", "tps": NSNull(),
+                        "recent_decode_tps": 55.0, "recent_at": stamp(0)]),
+        previous: nil, at: at(0)
+    )!
+    let partialOfflineSameModel = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "checked_at": stamp(15)]),
+        previous: burstOnlyCounter, at: at(15)
+    )!
+    check(partialOfflineSameModel.speedSource == .counter
+          && partialOfflineSameModel.headline(plottedAverage: 55.0)?.value == 55.0,
+          "Partial offline reply omitting measurement fields preserves counter fallback for burst-only headline")
+
+    // 5) P3: Explicit speed_source=native with null instantaneous fields classifies as native.
+    let explicitNativeNull = raw(["reachable": true, "models": [model], "speed_source": "native",
+                                  "decode_tps": NSNull(), "phase": NSNull(), "checked_at": stamp(0)])
+    check(explicitNativeNull.measurement(at: at(0)) == .native,
+          "Explicit speed_source=native classifies as native even with null instantaneous fields")
 
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }

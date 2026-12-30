@@ -19,6 +19,14 @@ struct MinuteSamples<Value> {
 
     var last: Sample? { count == 0 ? nil : storage[(next + storage.count - 1) % storage.count] }
 
+    func sample(at date: Date) -> Sample? {
+        let start = (next + storage.count - count) % storage.count
+        for offset in 0..<count {
+            if let entry = storage[(start + offset) % storage.count], entry.at == date { return entry }
+        }
+        return nil
+    }
+
     /// False when the sample is not newer than the last one and did not replace it.
     @discardableResult
     mutating func append(_ value: Value, at date: Date, replacingLast: Bool = true) -> Bool {

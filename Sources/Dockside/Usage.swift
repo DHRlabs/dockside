@@ -862,8 +862,13 @@ struct SparkStatus: Codable, Equatable {
         if !carriedModels.isEmpty { try container.encode(carriedModels, forKey: .carriedModels) }
     }
 
-    /// Takes over the speed times of a status that was dropped from the same endpoint.
-    mutating func recall(_ times: SpeedTimes) { speedTimes.merge(times) }
+    /// Takes over the speed times (and carried model identity when unnamed) of a status dropped from the same endpoint.
+    mutating func recall(_ times: SpeedTimes, models savedModels: [String] = []) {
+        speedTimes.merge(times)
+        if normalizedModels.isEmpty, carriedModels.isEmpty, !savedModels.isEmpty {
+            carriedModels = savedModels
+        }
+    }
 
     /// The number shown as Spark's speed, where it came from and when its newest sample was taken.
     struct Headline: Equatable {
@@ -1141,7 +1146,7 @@ struct SparkStatus: Codable, Equatable {
     /// A live native rate or a native average: a Ladder between live readings still holds its averages, while legacy
     /// health sends them all as null.
     private var hasNativeSpeed: Bool {
-        speedSource == .counter || decodeTps != nil || prefillTps != nil || phase != nil
+        speedSource == .native || speedSource == .counter || decodeTps != nil || prefillTps != nil || phase != nil
             || [activeAvgTps, lastActiveAvgTps, cleanAvgTps, lastCleanAvgTps, mixedAvgTps, prefillAvgTps]
                 .contains { $0 != nil }
     }
@@ -1153,7 +1158,8 @@ struct SparkStatus: Codable, Equatable {
     }
 
     func measurement(at now: Date) -> Measurement? {
-        reachable && !isStale(at: now) ? declaredMeasurement : nil
+        if let speedSource { return speedSource == .legacy ? .legacy : .native }
+        return reachable && !isStale(at: now) ? declaredMeasurement : nil
     }
 
     var speedText: String? { headline().map { Self.speedString($0.value) } }
@@ -1243,7 +1249,7 @@ struct SparkStatus: Codable, Equatable {
     }
 
     /// Raw model names to remember as identity when an intermediate reply omits `models`.
-    private var identityModels: [String] { normalizedModels.isEmpty ? carriedModels : models }
+    var identityModels: [String] { normalizedModels.isEmpty ? carriedModels : models }
 
     /// True when this reply names models that differ from `earlier`'s model identity (including carried identity).
     private func switchedModels(from earlier: SparkStatus?) -> Bool {
@@ -1436,7 +1442,8 @@ struct SparkStatus: Codable, Equatable {
             status.tpsAt = earlier.tpsAt
             carriedSpeed = true
         }
-        status.speedSource = speedSource ?? (carriedSpeed && !declaresExplicitNullAverages ? known?.speedSource : nil)
+        status.speedSource = speedSource
+            ?? ((carriedSpeed || !hasActiveDecodeFields) && !declaresExplicitNullAverages ? known?.speedSource : nil)
         status.activeWindowSeconds = status.activeWindowSeconds ?? known?.activeWindowSeconds
         status.reportedLanesTotal = reportedLanesTotal ?? known?.reportedLanesTotal
         status.reportedLanesOurs = reportedLanesOurs ?? known?.reportedLanesOurs
@@ -1454,8 +1461,9 @@ final class SparkPoller {
     private var task: Task<Void, Never>?
     private var lastURL: URL?
     private var status: SparkStatus?
-    /// The speed times of the status a stop dropped, so showing Spark again cannot accept a speed first seen idle.
-    private var remembered: (url: URL, models: Set<String>, times: SparkStatus.SpeedTimes)?
+    /// The speed times and model identity of the status a stop dropped, so showing Spark again cannot accept a speed
+    /// first seen idle or leak an earlier model's speed across an unnamed reply.
+    private var remembered: (url: URL, models: [String], identity: Set<String>, times: SparkStatus.SpeedTimes)?
 
     init(defaults: UserDefaults = .standard, session: URLSession? = nil, now: @escaping () -> Date = Date.init,
          onStatus: @escaping (SparkStatus?) -> Void) {
@@ -1475,7 +1483,9 @@ final class SparkPoller {
         timer = nil
         task?.cancel()
         task = nil
-        if let lastURL, let status { remembered = (lastURL, status.modelIdentity, status.speedTimes) }
+        if let lastURL, let status {
+            remembered = (lastURL, status.identityModels, status.modelIdentity, status.speedTimes)
+        }
         lastURL = nil
         status = nil
     }
@@ -1491,10 +1501,10 @@ final class SparkPoller {
             var next = await UsageClient.fetchSpark(from: url, session: session)
             guard let self, !Task.isCancelled else { return }
             if let saved = remembered, saved.url == url, let incoming = next {
-                if !saved.models.isEmpty, !incoming.normalizedModels.isEmpty, saved.models != incoming.normalizedModels {
+                if !saved.identity.isEmpty, !incoming.normalizedModels.isEmpty, saved.identity != incoming.normalizedModels {
                     remembered = nil
                 } else {
-                    next?.recall(saved.times)
+                    next?.recall(saved.times, models: saved.models)
                 }
             }
             task = nil

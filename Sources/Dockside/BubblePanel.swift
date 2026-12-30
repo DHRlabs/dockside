@@ -391,7 +391,14 @@ final class BubblePanel: NSPanel {
             ? readAt.flatMap { SparkStatus.speedSampleAge.contains(now.timeIntervalSince($0)) ? $0 : nil } : nil
         let read = min(now, own ?? now)
         let at = burst.map { min(now, max(read, $0.addingTimeInterval(Self.burstGapMargin))) } ?? read
-        if sparkHistory.insert(nil, at: at), own == nil { sparkSyntheticGaps.insert(at) }
+        if sparkHistory.insert(nil, at: at) {
+            if own == nil { sparkSyntheticGaps.insert(at) }
+        } else if sparkHistory.sample(at: at)?.value != nil {
+            let afterCollision = min(now, at.addingTimeInterval(Self.burstGapMargin))
+            if afterCollision > at, sparkHistory.insert(nil, at: afterCollision), own == nil {
+                sparkSyntheticGaps.insert(afterCollision)
+            }
+        }
     }
 
     /// Inserts a completed burst chronologically while preserving surrounding idle gaps. If an idle gap already sits
