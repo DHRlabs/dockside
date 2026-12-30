@@ -3564,6 +3564,32 @@ private func checkAdaptiveSpark(in directory: URL) throws {
           && modelBCounterAfterSourceSwitch.tps == nil && modelBCounterAfterSourceSwitch.headline() == nil,
           "Source switch onto unnamed counter reply retains Model A identity so Model B does not inherit 42")
 
+    // Regression 18 (Round 11 P2s):
+    // 1) Fresh unreachable explicit five-null counter engine reset clears retained chart so 71 does not survive.
+    let offlineResetPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
+    defer { offlineResetPanel.stop() }
+    offlineResetPanel.updateSpark(llamaCounter, at: at(0))
+    let offlineCounterReset = SparkStatus.updated(
+        after: raw(["reachable": false, "models": [model], "speed_source": "counter", "tps": NSNull(),
+                    "active_avg_tps": NSNull(), "active_samples": 0, "last_active_avg_tps": NSNull(),
+                    "clean_avg_tps": NSNull(), "last_clean_avg_tps": NSNull(), "checked_at": stamp(15)]),
+        previous: llamaCounter, at: at(15)
+    )!
+    offlineResetPanel.updateSpark(offlineCounterReset, at: at(15))
+    offlineResetPanel.checkCard.now = at(15)
+    check(offlineCounterReset.isExplicitTelemetryReset(at: at(15))
+          && offlineCounterReset.headline() == nil
+          && offlineResetPanel.checkCard.sparkSamples.compactMap({ $0.value?.decode }).isEmpty,
+          "Fresh unreachable five-null counter engine reset clears prior chart and drops 71")
+
+    // 2) Explicit speed_source=native with running=1 and plain tps=42 (no active-decode keys) does not plot or average 42.
+    let explicitNativePlainTps = raw(["reachable": true, "models": [model], "running": 1, "waiting": 0,
+                                      "lanes_total": 4, "speed_source": "native", "tps": 42.0,
+                                      "tps_at": stamp(0), "checked_at": stamp(0)])
+    check(explicitNativePlainTps.hasActiveDecodeFields && explicitNativePlainTps.chartPoint(at: at(0)) == nil
+          && explicitNativePlainTps.headline(plottedAverage: 42.0) == nil,
+          "Explicit speed_source=native with plain tps=42 is treated as current contract and never plots or averages 42")
+
     let delayPanel = BubblePanel(usageHistory: UsageHistory(file: nil))
     defer { delayPanel.stop() }
     delayPanel.updateSpark(idle(30, ["running": 1, "phase": "decoding", "decode_tps": 80.0, "decode_at": stamp(30),

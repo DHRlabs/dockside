@@ -656,10 +656,10 @@ struct SparkStatus: Codable, Equatable {
     private(set) var recentDecodeTps: Double?
     private(set) var recentPrefillTps: Double?
     private(set) var recentAt: Date?
-    /// True when the reply carried any active-decode key, even as an explicit null: that Ladder is the authority on
-    /// True when the reply carries any active-decode field (even as null). A native Ladder (`speed_source` omitted
-    /// or `native`) never falls back to client-side averages; `counter` and `legacy` fall back when all four averages
-    /// are empty. Only an older Ladder, which sends none of the keys, is averaged here unconditionally.
+    /// True when the reply carries any current-contract field (active-decode keys, even as null, or an explicit
+    /// `speed_source`). A native Ladder (`speed_source` omitted or `native`) never falls back to client-side averages;
+    /// `counter` and `legacy` fall back when all four averages are empty. Only an older Ladder, which sends none of
+    /// those keys, is averaged here unconditionally.
     private(set) var hasActiveDecodeFields = false
     /// The endpoint this reading was fetched from. Kept in memory only, so the chart never joins two sources.
     var source: String?
@@ -799,8 +799,9 @@ struct SparkStatus: Codable, Equatable {
         recentDecodeTps = Self.speed(container, .recentDecodeTps, positiveOnly: true)
         recentPrefillTps = Self.speed(container, .recentPrefillTps, positiveOnly: true)
         recentAt = UsageDate.parse(try? container.decodeIfPresent(String.self, forKey: .recentAt))
-        hasActiveDecodeFields = [.decodeTps, .prefillTps, .phase, .decodeAt, .laneTps, .activeAvgTps, .activeSamples,
-                                 .lastActiveAvgTps, .lastActiveAt, .cleanAvgTps, .lastCleanAvgTps]
+        hasActiveDecodeFields = speedSource != nil
+            || [.decodeTps, .prefillTps, .phase, .decodeAt, .laneTps, .activeAvgTps, .activeSamples,
+                .lastActiveAvgTps, .lastActiveAt, .cleanAvgTps, .lastCleanAvgTps]
             .contains { container.contains($0) }
         // A window average stands on a positive sample count; without one it is never shown, kept or restored.
         if (activeSamples ?? 0) == 0 { (activeAvgTps, activeAvgLaneTps) = (nil, nil) }
@@ -1297,10 +1298,11 @@ struct SparkStatus: Codable, Equatable {
         activeAvgTps != nil || lastActiveAvgTps != nil || cleanAvgTps != nil || lastCleanAvgTps != nil
     }
 
-    /// True when a fresh reachable reply explicitly resets every server decode speed and average to JSON null (e.g.,
-    /// same-mode counter engine switch on the same model, even if the first new reading is prefill-only).
+    /// True when a fresh reply (reachable or unreachable) explicitly resets every server decode speed and average to
+    /// JSON null (e.g., same-mode counter engine switch on the same model, even if `/v1/models` failed or the first
+    /// new reading is prefill-only).
     func isExplicitTelemetryReset(at now: Date) -> Bool {
-        reachable && !isStale(at: now)
+        !usageStale && !isStale(at: now)
             && explicitNulls.isSuperset(of: [.tps, .activeAvgTps, .lastActiveAvgTps, .cleanAvgTps, .lastCleanAvgTps])
             && tps == nil && !hasServerAverage
             && recentDecodeTps == nil && liveDecodeSpeed(at: now) == nil
